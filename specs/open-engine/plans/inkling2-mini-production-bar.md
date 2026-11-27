@@ -5547,6 +5547,33 @@ context. What is left, in order: old chunks carry 3,072 bytes of row bias that i
 relative extent (a 4/4 record without it is 5,120 B), a launch covers only 4,096 keys, and the int32 to FP32
 conversions are about 25 of the 65 bundles of a PV step.
 
+**Static tier (after the commit above).** Decode and verify rows of a full-attention visit read keys that lie
+1,024 or more positions back through static records: no bias bytes (8,960 B for 8/8, 5,120 B for 4/4) and 256 or
+512 chunks a launch instead of 128. A row's static range depends on its position alone, and verify ends a row group
+where the range changes, so a token walks the same tiles in verify and decode. Partial accept on a padded context
+(`partial_accept.py --pad-context`): 8/8 and 4/4 across the first static boundary (padded to 17,397) 10 of 10 each,
+4/4 at 70,000 10 of 10, 4/4 unpadded 10 of 10. Static against ordinary tiles on the same padded cache: mean KL
+0.0019 at 131K and 0.0014 at 262K, same top token 23 of 24 (the level of any numeric change). Decode, same method
+as the table above (load average 27-30, NOISY):
+
+| Context | BF16 | 4/4, ordinary tiles | 4/4, static tier | 8/8, static tier |
+| ---: | ---: | ---: | ---: | ---: |
+| 131,072 ms/token | 583 | 473 | 461 | 410 |
+| 131,072 attention ms | 343 | 236 | 192 | 206 |
+| 262,144 ms/token | 1,340 | 695 | 545 | 644 |
+| 262,144 attention ms | 1,078 | 439 | 310 | 408 |
+
+At 262K the 4/4 cache with the static tier decodes 2.5x faster than BF16. A 512-chunk static launch takes about
+2.1 ms against four 128-chunk launches at 0.76 ms: the launch overhead and the bias bytes are gone, and what is
+left is core arithmetic at about 2,500 cycles a chunk (2,000 in the row kernel, of which the PV step is half, and
+the frame copies). The other stages of a token (experts, dense, controller, head) are about 240 ms.
+
+**Fitted step for 4-bit values.** With the step of a block chosen for the least squared error instead of from the
+peak, 16K fake-quant mean KL went from 0.0177 to 0.0083 and 0.0104 (two bridges) for 8/4, and from 0.0163 to 0.0124
+and 0.0148 for 4/4. The same fit on 4-bit keys went from 0.0051 to 0.0111 for 4/8. The encoder fits value rows at
+4 bits and keeps the peak step for keys. Two runs of one setting on bridges that differ in prefill rounding are
+0.002 apart, so 64 positions do not resolve differences below about 0.003.
+
 ### Prefill expert and dense arithmetic
 
 - **Branch-free row tiles.** Zeroing the sums before the column loop removes the `first` branch from the row tiles

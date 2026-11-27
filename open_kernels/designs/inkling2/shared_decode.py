@@ -19,7 +19,8 @@ sys.path.insert(0, str(HERE.parents[1]))
 from gguf_pool import IQ4_NL_VALUES  # noqa: E402
 from ironutil import include_dirs  # noqa: E402
 from recipes.inkling2_attention import (  # noqa: E402
-    GROUP, KV_BYTES, KV_FORMAT, KV_KEY_BITS, KV_VALUE_BITS, OUT_FLOATS, QUERY_BYTES, SHARED_FRAME_FLOATS as FRAME_VALUES,
+    GROUP, KV_BYTES, KV_FORMAT, KV_KEY_BITS, KV_STATIC_BYTES, KV_STATIC_CHUNKS, KV_VALUE_BITS, OUT_FLOATS, QUERY_BYTES,
+    SHARED_FRAME_FLOATS as FRAME_VALUES,
     SHARED_FRAMES as OUT_FRAMES, SHARED_ROWS as ROWS, TK, TQ, shared_query_frames, shared_weight_bytes,
 )
 from recipes.inkling2_block import TN  # noqa: E402
@@ -34,14 +35,17 @@ UP_K, DOWN_K, PAIRS = 2304, 1152, BANDS // 2
 @iron.jit(aiecc_flags=["--dynamic-objFifos", "--alloc-scheme=basic-sequential"])
 def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime[bool],
                   chunks: CompileTime[int], singleton: CompileTime[bool] = False,
-                  bands: CompileTime[int] = BANDS, moe: CompileTime[bool] = False, source_hash: CompileTime[int] = 0):
+                  bands: CompileTime[int] = BANDS, moe: CompileTime[bool] = False,
+                  static: CompileTime[bool] = False, source_hash: CompileTime[int] = 0):
     if moe:
         # Gate/up, SiTU and down of one token in one launch; the down leg sets the band geometry.
         if not singleton or chunks or bands != BANDS:
             raise ValueError("the fused expert stream needs the singleton image")
         k = DOWN_K
+    if static and (k or not singleton or not KV_STATIC_BYTES or chunks != KV_STATIC_CHUNKS):
+        raise ValueError("the static attention tier needs the singleton image of a quantized K/V cache")
     if k == 0:
-        if not 1 <= chunks <= 128 or bands != OUT_FRAMES:
+        if not 1 <= chunks <= (KV_STATIC_CHUNKS if static else 128) or bands != OUT_FRAMES:
             raise ValueError("invalid shared attention tier")
     elif (chunks or k not in ((1152, 2304, 3072) if singleton else (1152, 2304))
           or not 1 <= bands <= BANDS or (not singleton and bands != BANDS)
@@ -50,7 +54,9 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
     tiles = k // TK
     a_frame = ACT_GROUP * ACT_BYTES
     b_frame = TN * 36 if singleton else shared_weight_bytes(iq4)
-    a_bytes = tiles * ACT_BYTES if k else chunks * KV_BYTES
+    # A static tier's records end after the scales (recipes/inkling2_attention.py).
+    record_bytes = KV_STATIC_BYTES if static else KV_BYTES
+    a_bytes = tiles * ACT_BYTES if k else chunks * record_bytes
     nfq = (QUERY_BYTES + b_frame - 1) // b_frame if singleton else shared_query_frames(iq4)
     records = tiles // 2 if singleton and iq4 else tiles
     stripe = (bands * records if k else nfq) * b_frame
@@ -191,7 +197,8 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                 if is_query_head:
                     init_fn(query, result)
                 for chunk in range_(count):
-                    for i in range_(KV_BYTES // a_frame):
+                    # The singleton stream says how many frames a chunk record has (a static one is shorter).
+                    for i in range_(band_count if singleton else KV_BYTES // a_frame):
                         frame = a.acquire(1)
                         if is_query_head:
                             copy_k(frame, kv, i)
@@ -242,7 +249,7 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
             if singleton:
                 mode[0] = int(not k)
                 mode[1] = count
-                mode[2] = bands
+                mode[2] = bands if k else record_bytes // a_frame
                 mode[3] = 2 * int(iq4)
                 mode[4] = int(moe)
             else:
@@ -320,6 +327,7 @@ SPECIALIZE = {
     "singleton": bool(int(os.environ.get("INKLING2_SHARED_SINGLETON", "0"))),
     "bands": int(os.environ.get("INKLING2_SHARED_BANDS", str(BANDS))),
     "moe": bool(int(os.environ.get("INKLING2_SHARED_MOE", "0"))),
+    "static": bool(int(os.environ.get("INKLING2_SHARED_STATIC", "0"))),
     "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + os.environ.get("INKLING2_SHARED_NULL", "").encode()
                                       + KV_FORMAT.encode()
                                       + b"".join(p.read_bytes() for p in (

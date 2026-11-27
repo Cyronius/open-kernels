@@ -23,12 +23,17 @@ ap.add_argument('--ids', type=Path, required=True)
 ap.add_argument('--prefixes', type=int, nargs='+', default=[5, 1021])
 ap.add_argument('--width', type=int, default=4)
 ap.add_argument('--threads', type=int, default=6)
+ap.add_argument('--pad-context', type=int, default=0,
+                help='INKLING2_TEST_PAD_CONTEXT: the host repeats the K/V rows of the prefix up to this position '
+                     'at the first verify or decode pass, so the cases run at a long context after a short prefill')
 ap.add_argument('--reference', choices=('direct', 'trial'), default='direct',
                 help='trial: wide passes use block arithmetic, so compare the changed suffix with a full trial')
 args = ap.parse_args()
 ids = list(map(int, args.ids.read_text(encoding='utf-8-sig').split()))
 env = dict(os.environ, OMP_NUM_THREADS=str(args.threads), OMP_WAIT_POLICY='PASSIVE', INKLING2_OLD_QUERY_GROUPS='0')
 env['PATH'] = r'C:\Windows\System32\AMD' + os.pathsep + env['PATH']
+if args.pad_context:
+    env['INKLING2_TEST_PAD_CONTEXT'] = str(args.pad_context)
 width, follow_count = args.width, 2
 cases = list(range(width + 1))
 
@@ -62,15 +67,17 @@ def run_arm(process, prefix, arm):
         follow = ids[start + width:start + width + follow_count]
         if arm == 'direct':
             kept = [send(process, 'decode_logits', token=token)[1] for token in original[:accepted]]
+            position = max(position, args.pad_context)
         else:
             header, rows = send(process, 'verify_logits', tokens=changed if arm == 'changed_suffix' else original)
+            position = max(position, args.pad_context)  # the host pads on this pass, before it reports
             assert header['position'] == position, header
             kept = list(rows.reshape(width, VOCAB)[:accepted])
             header, _ = send(process, 'accept', n=accepted)
             assert header['position'] == position + accepted, header
         position += accepted
         after = [send(process, 'decode_logits', token=token)[1] for token in follow]
-        position += follow_count
+        position = max(position, args.pad_context) + follow_count
         output.append((np.array(kept, dtype=np.float32).reshape(accepted, VOCAB), np.array(after, dtype=np.float32)))
     return output
 
@@ -81,7 +88,7 @@ with device_lock(lock), subprocess.Popen([args.bridge.resolve()], env=env, stdin
                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
     try:
         assert reply(process)[0].get('protocol') == 2
-        need = max(args.prefixes) + len(cases) * (width + follow_count) + 8
+        need = max(max(args.prefixes), args.pad_context) + len(cases) * (width + follow_count) + 8
         ready, _ = send(process, 'init', model_dir=str(args.model_dir.resolve()), kernel_dir=str(args.bundle.resolve()),
                         max_ctx=math.ceil(need / 256) * 256, prefill_route='block', prefill_mode='fast',
                         dispatch_timeout_ms=60000)

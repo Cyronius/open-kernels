@@ -22,10 +22,16 @@ KV_KEY_BITS, KV_VALUE_BITS = KV_FORMATS[KV_FORMAT]
 DECODE_ROWS, KV_SCALE_BLOCKS, KV_FRAME = 8, 4, 1280
 
 
-def quantized_kv_bytes(key_bits, value_bits):
+def quantized_kv_bytes(key_bits, value_bits, bias=True):
     """Codes, their scales and the row bias of a chunk record, padded to whole activation frames."""
-    used = TK * HD * (key_bits + value_bits) // 8 + 2 * KV_SCALE_BLOCKS * TK * 2 + 4 * DECODE_ROWS * GROUP * TK
+    used = TK * HD * (key_bits + value_bits) // 8 + 2 * KV_SCALE_BLOCKS * TK * 2
+    used += 4 * DECODE_ROWS * GROUP * TK if bias else 0
     return -(-used // KV_FRAME) * KV_FRAME
+
+
+def static_kv_chunks(key_bits, value_bits):
+    """Chunks of the static tier: the most that keep a column's K/V transfer within the largest BF16 one."""
+    return 512 if quantized_kv_bytes(key_bits, value_bits, False) * 512 <= 128 * 20480 else 256
 
 
 if KV_KEY_BITS:
@@ -35,9 +41,15 @@ if KV_KEY_BITS:
     assert 128 + 2 * 16 * 32 * 2 + 4 * DECODE_ROWS <= QUERY_BYTES
     # 12,800 B for q8, 10,240 with one side at 4 bits, 7,680 for k4v4 (20,480 for BF16).
     KV_BYTES = quantized_kv_bytes(KV_KEY_BITS, KV_VALUE_BITS)
+    # A static record is a chunk whose keys all lie past the relative extent of every query row in a full
+    # attention visit: its bias is zero, so the record ends after the scales (8,960, 7,680 or 5,120 B). The
+    # static tier walks 256 or 512 of them in one launch.
+    KV_STATIC_BYTES = quantized_kv_bytes(KV_KEY_BITS, KV_VALUE_BITS, False)
+    KV_STATIC_CHUNKS = static_kv_chunks(KV_KEY_BITS, KV_VALUE_BITS)
 else:
     QUERY_BYTES = 128 + 4 * (HD + RD) * TQ
     KV_BYTES = 4 * (TK * HD + RD * STRIP)
+    KV_STATIC_BYTES = KV_STATIC_CHUNKS = 0
 OUT_FLOATS = TQ * (HD + 2)
 SHARED_ROWS, SHARED_FRAME_FLOATS = 4, 4 * TN
 SHARED_FRAMES = (OUT_FLOATS + SHARED_FRAME_FLOATS - 1) // SHARED_FRAME_FLOATS

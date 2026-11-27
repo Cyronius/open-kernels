@@ -99,6 +99,9 @@ Audit: `spec.md` OPEN-FAMILY-GPTOSS, "Production bar: gpt-oss:20b" (2026-11-21).
   width; mean KL at 16K is 0.0025 for 8/8, 0.0051 for 4/8 and 0.016-0.018 with V at 4 bits. Decode at a padded 262K
   context: 1,234 ms a token with BF16, 845 with 8/8, 774 with 4/4 (NOISY). Prefill experts and dense projections can
   keep int32 sums (`--prefill-int-sums`) and IQ4_NL decodes two codes a lookup: +8% prefill at 1,536 tokens.
+  A static tier for keys past the relative extent (no bias bytes, 256 or 512 chunks a launch) takes 4/4 decode at
+  the padded 262K context to 545 ms a token, 2.5x faster than BF16 (NOISY); partial accept across the static
+  boundary is exact.
   [Section](specs/open-engine/plans/inkling2-mini-production-bar.md#quantized-kv-cache-and-prefill-arithmetic-2026-11-27).
 - IQ4_NL and Q8_0 experts run on the NPU during block prefill and decode, alongside the Q8 logits head.
   The version-4 five-token block followed by NPU decode matched 64 llama.cpp greedy IDs on the Ryzen AI 9 HX PRO 370.

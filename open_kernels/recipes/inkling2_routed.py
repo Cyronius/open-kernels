@@ -25,6 +25,13 @@ GATE_UP_ORDER = "paired-v1"
 KV_QUANT_FORMAT = "inkling2-kvq-v1"
 # --kv-format: K and V code bits (recipes/inkling2_attention.py KV_FORMATS).
 KV_FORMATS = {"bf16": (0, 0), "q8": (8, 8), "k4v8": (4, 8), "k8v4": (8, 4), "k4v4": (4, 4)}
+
+
+def static_kv_chunks(key_bits, value_bits):
+    """Chunks of the static attention tier (the same rule as recipes/inkling2_attention.py; the reader checks the
+    stream's K/V transfer against chunks times the static record)."""
+    record = -(-(32 * 128 * (key_bits + value_bits) // 8 + 512) // 1280) * 1280
+    return 512 if record * 512 <= 128 * 20480 else 256
 PREFILL_INT_SUMS = "int32-pair-shift-v1"
 
 
@@ -266,6 +273,8 @@ def main():
             names = (*STREAMS, *(FUSED_EXPERTS if args.fused_experts else ()), "fused", "output")
             singleton = {name: args.singleton_decode / f"singleton-{name}" for name in names}
             singleton.update({f"attention-{n}": root for n, root in tiers.items()})
+            if args.kv_format != "bf16":
+                singleton["static-attention"] = args.singleton_decode / "singleton-static-attention"
             if check_image(singleton) != 32 or not aligned_attention_image(singleton["iq4-up"]):
                 raise ValueError("singleton decode requires one aligned 32-worker image")
         q8_prefill = [grouped[name] for name in ("q8-up", "q8-down")] if grouped else []
@@ -410,7 +419,8 @@ def main():
             # rows read them.
             key_bits, value_bits = KV_FORMATS[args.kv_format]
             manifest["kv_cache"] = {"format": KV_QUANT_FORMAT, "key_bits": key_bits, "value_bits": value_bits,
-                                    "scale_block": 32}
+                                    "scale_block": 32, "static_chunks": static_kv_chunks(key_bits, value_bits)}
+            manifest["singleton_decode"]["static_attention"] = streams["static-attention"]
     elif args.kv_format != "bf16":
         raise ValueError("a quantized K/V cache needs --singleton-decode")
     if args.loop_controller:

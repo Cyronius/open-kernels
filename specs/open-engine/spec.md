@@ -6373,6 +6373,15 @@ so every decode and verify block goes through it in groups of up to 8 rows. The 
 singleton decode and decode attention, and with retired wide-attention keys. A bundle without the field keeps
 BF16 rows.
 
+With `static_chunks` (256 or 512) in the field and `singleton_decode.static_attention` naming
+`singleton-static-attention.bin`, decode and verify rows of a full-attention visit read their oldest keys through
+a static tier. A static chunk lies past the relative extent of the row, so its bias is zero: its record ends after
+the scales (8,960, 7,680 or 5,120 bytes), query header word 8 tells the kernel to read no bias, and one launch walks
+`static_chunks` records. A row's static range is the largest multiple of `static_chunks * 32` keys that ends at
+least 1,024 keys before the row, so it depends on the row's position alone: verify ends a row group where the range
+changes, and a token walks the same tiles in verify and in decode. The singleton stream's third control word gives
+the frames of a chunk record. The reader keeps static tiles resident and releases the ordinary tiles they replace.
+
 **Acceptance criteria:** A contiguous prompt and a prompt split across block boundaries preserve the committed
 visit state and match the reference within the measured route tolerances. Report host stages and device timings
 separately during prefill and single-token decode. Verify long prefixes, the sliding boundary and incomplete tails.

@@ -51,7 +51,7 @@ def instrument_host(src):
                   '        const auto qkv_start = perf::Clock::now();\n'
                   '        for (size_t t = 0; t < x.count(); ++t) {\n'
                   '            const float tau = l.sliding ? 1.0f :')
-    host = insert(host, '        encode_kv(v, next.value, next.value_scale, kv.value_bits, kv.block);', '        perf::add(perf::qkv_post, qkv_start);')
+    host = insert(host, '        encode_kv(v, next.value, next.value_scale, kv.value_bits, kv.block, true);', '        perf::add(perf::qkv_post, qkv_start);')
     host = change(host, '            a = attend(l, q, r, sinks, pos, state, next);',
                   '            perf::Measure measure{perf::attention_host};\n'
                   '            a = attend(l, q, r, sinks, pos, state, next);')
@@ -159,7 +159,7 @@ def instrument_npu(src):
                    '            if (used == tier.chunks) attn.kv.sync(XCL_BO_SYNC_BO_TO_DEVICE, kv_heads * used * bytes, 0);\n'):
         indent = anchor[:len(anchor) - len(anchor.lstrip())]
         npu = change(npu, anchor, f'{indent}perf::Measure kv_sync{{perf::attention_kv_sync}};\n' + anchor)
-    npu = insert(npu, 'const auto attend_tile = [&](size_t token, size_t rows, size_t first, size_t last, bool sink, const Tier& tier,\n                                     const xrt::bo& kv) {',
+    npu = insert(npu, 'const auto attend_tile = [&](size_t token, size_t rows, size_t first, size_t last, bool sink, const Tier& tier,\n                                     const xrt::bo& kv, bool fixed = false) {',
                  '            const auto query_start = perf::Clock::now();')
     npu = insert(npu, '            attn.query.sync(XCL_BO_SYNC_BO_TO_DEVICE, query_size, 0);',
                  '            perf::add(perf::attention_query, query_start);\n'

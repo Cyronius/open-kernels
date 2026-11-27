@@ -275,6 +275,8 @@ struct SingletonDecode {
             contract["attention"][std::to_string(tier)] = "singleton-attention-" + std::to_string(tier) + ".bin";
         for (const std::string name : {"fused", "output"})
             contract["dense"][name] = "singleton-" + name + ".bin";
+        // The tier of static chunk records of a quantized K/V cache (manifest kv_cache static_chunks).
+        if (manifest.contains("static_attention")) contract["static_attention"] = "singleton-static-attention.bin";
         if (contract != manifest) fail("invalid Inkling 2 singleton decode manifest");
 
         const xrt::xclbin image((root / "singleton-decode.xclbin").string());
@@ -356,8 +358,12 @@ struct KvRecord {
         return q8() ? (bias_at() + q8_rows * 3 * key_rows * sizeof(float) + q8_frame - 1) / q8_frame * q8_frame
                     : key_words * sizeof(uint16_t);
     }
+    // A static record ends after the scales: its chunk lies past the relative extent of every row, so its bias
+    // is zero and the kernel does not read one (query header word 8).
+    constexpr size_t static_bytes() const { return (bias_at() + q8_frame - 1) / q8_frame * q8_frame; }
 };
 static_assert(KvRecord{8, 8}.bytes() == 12800 && KvRecord{4, 8}.bytes() == 10240 && KvRecord{4, 4}.bytes() == 7680);
+static_assert(KvRecord{8, 8}.static_bytes() == 8960 && KvRecord{4, 4}.static_bytes() == 5120);
 constexpr size_t shared_rows = 4, shared_frame = 4 * block_layout::tile_n;
 constexpr size_t shared_frames = (result_values + shared_frame - 1) / shared_frame;
 constexpr size_t shared_output_column = shared_rows * shared_frame * shared_frames;
@@ -398,15 +404,26 @@ void pack_query(const Inkling2AttentionView& view, size_t token, size_t rows, co
 }
 
 // Row queries of a Q8 K/V image: int16 Q with one power-of-two scale per row, and the sinks.
-void pack_query_q8(const Inkling2AttentionView& view, size_t token, size_t rows, const QueryHeader& header,
-                   uint8_t* dst, size_t stride, size_t rows_per_column) {
-    constexpr float scale = 0.08838834764831844f; // 1/sqrt(128)
-    std::memset(dst, 0, kv_heads * rows_per_column * stride);
+// The header of every head's query record: the tile's key range, the head in its group and whether the
+// tile's chunks are static records.
+void pack_query_header_q8(const QueryHeader& header, bool fixed, uint8_t* dst, size_t stride, size_t rows_per_column) {
     for (size_t head = 0; head < heads; ++head) {
         auto* record = query_record(dst, head, stride, rows_per_column);
         QueryHeader own = header;
         own[5] = static_cast<int32_t>(head % group);
         std::memcpy(record, own.data(), sizeof(own));
+        const int32_t flag = fixed;
+        std::memcpy(record + sizeof(own), &flag, sizeof(flag));
+    }
+}
+
+void pack_query_q8(const Inkling2AttentionView& view, size_t token, size_t rows, const QueryHeader& header,
+                   bool fixed, uint8_t* dst, size_t stride, size_t rows_per_column) {
+    constexpr float scale = 0.08838834764831844f; // 1/sqrt(128)
+    std::memset(dst, 0, kv_heads * rows_per_column * stride);
+    pack_query_header_q8(header, fixed, dst, stride, rows_per_column);
+    for (size_t head = 0; head < heads; ++head) {
+        auto* record = query_record(dst, head, stride, rows_per_column);
         auto* sinks = reinterpret_cast<float*>(record + 64);
         auto* codes = reinterpret_cast<int16_t*>(record + q8_query_at);
         auto* scales = reinterpret_cast<float*>(record + q8_query_scale_at);
@@ -755,6 +772,17 @@ void pack_kv_rows_q8(const Inkling2AttentionView& view, size_t query, size_t row
     }
 }
 
+// The static records of committed keys first to first + chunks * key_rows: codes and scales, no bias.
+void pack_kv_static(const Inkling2AttentionView& view, size_t first, size_t chunks, uint8_t* dst, KvRecord record) {
+    const size_t end = first + chunks * key_rows;
+#pragma omp parallel for schedule(static)
+    for (long long item = 0; item < static_cast<long long>(chunks * kv_heads); ++item) {
+        const size_t chunk = static_cast<size_t>(item) / kv_heads, head = static_cast<size_t>(item) % kv_heads;
+        auto* block = dst + (head * chunks + chunk) * record.static_bytes();
+        for (size_t j = 0; j < key_rows; ++j) pack_kv_slot_q8(view, first + chunk * key_rows + j, end, head, j, block, record);
+    }
+}
+
 // Decode and verify kept in a resident K/V buffer: committed keys are packed once, and only keys at or past
 // the committed end, the pending rows and the bias of non-static chunks are rewritten. A static chunk lies more
 // than the relative extent before every query of a full-attention visit, so its bias is 0 for every row and
@@ -861,9 +889,11 @@ struct Attention {
     std::array<std::vector<uint16_t>, layers> table;
 
     KvRecord record;
+    // Static chunk records of a quantized cache: one launch walks static_tier->chunks of them.
+    std::unique_ptr<Tier> static_tier;
 
     Attention(xrt::device& device, const std::filesystem::path& root, const std::vector<size_t>& chunks,
-              const DecodeFormats* decode, bool unified, KvRecord format)
+              const DecodeFormats* decode, bool unified, KvRecord format, size_t static_chunks)
         : shared(decode != nullptr), singleton(unified), record(format) {
         if (!shared) {
             const xrt::xclbin image((root / "relative-attention.xclbin").string());
@@ -889,6 +919,10 @@ struct Attention {
                 mode.tiers.emplace_back(device, mode.kernel.group_id(1), root / stream, n, query_column,
                                         mode.output_column, record.bytes());
             }
+            if (static_chunks)
+                static_tier = std::make_unique<Tier>(device, mode.kernel.group_id(1),
+                                                     root / "singleton-static-attention.bin", static_chunks,
+                                                     query_column, mode.output_column, record.static_bytes());
             q_bytes = std::max(q_bytes, kv_heads * query_column);
             out_values = std::max(out_values, kv_heads * mode.output_column);
         }
@@ -1485,10 +1519,12 @@ public:
             if (const auto kv = info.find("kv_cache"); kv != info.end()) {
                 // The singleton image then has the row kernel only, with int8 K/V codes and BF16 scales.
                 const int key_bits = kv->value("key_bits", 0), value_bits = kv->value("value_bits", 0);
-                if (kv->value("format", std::string()) != "inkling2-kvq-v1" || kv->size() != 4 ||
+                kv_static_chunks_ = kv->value("static_chunks", size_t{0});
+                if (kv->value("format", std::string()) != "inkling2-kvq-v1" || kv->size() != (kv_static_chunks_ ? 5 : 4) ||
                     (key_bits != 4 && key_bits != 8) || (value_bits != 4 && value_bits != 8) ||
                     kv->value("scale_block", size_t{0}) != attention_layout::q8_scale_dims ||
-                    !decode_attention_ || retire_wide_keys_)
+                    (kv_static_chunks_ != 0) != info.at("singleton_decode").contains("static_attention") ||
+                    kv_static_chunks_ % 128 || kv_static_chunks_ > 1024 || !decode_attention_ || retire_wide_keys_)
                     fail("unsupported K/V cache format");
                 kv_record_ = {key_bits, value_bits};
             }
@@ -1522,7 +1558,7 @@ public:
         if (relative_attention) {
             attention_ = std::make_unique<attention_layout::Attention>(device_, root_, attention_tiers,
                                                                     shared_attention ? &decode_formats_ : nullptr, singleton_ != nullptr,
-                                                                    kv_record_);
+                                                                    kv_record_, kv_static_chunks_);
         }
         if (head) head_ = std::make_unique<Head>(device_, root, "head", 1);
         if (dense) dense_ = std::make_unique<dense_layout::Dense>(device_, root);
@@ -1898,7 +1934,7 @@ public:
                            attn.packed_queries.data() + token / query_rows * query_size,
                            mode.stride, mode.rows_per_column);
         }
-        size_t resident_query = view.rows;
+        size_t resident_query = view.rows, resident_rows = 0;
         // Single-tile decode and verify use the keys-as-lanes kernel mode.
         const bool row_mode = q8 || (decode_attention_ && aligned_chunks_ && attn.shared && view.rows <= decode_rows &&
                                      !(wide_old_ && wide_old_->packed_keys.has_retired()));
@@ -1929,12 +1965,16 @@ public:
             return attn.kv;
         };
         const auto attend_tile = [&](size_t token, size_t rows, size_t first, size_t last, bool sink, const Tier& tier,
-                                     const xrt::bo& kv) {
+                                     const xrt::bo& kv, bool fixed = false) {
             const QueryHeader header{static_cast<int32_t>(view.position + token), static_cast<int32_t>(first),
                                      static_cast<int32_t>(last), static_cast<int32_t>(view.window), sink,
                                      0, row_mode ? static_cast<int32_t>(rows) : 0, aligned_chunks_};
             if (q8) {
-                pack_query_q8(view, token, rows, header, query, mode.stride, mode.rows_per_column);
+                // The codes of a row group are packed once; later tiles of the group rewrite the headers.
+                if (resident_query == token && resident_rows == rows)
+                    pack_query_header_q8(header, fixed, query, mode.stride, mode.rows_per_column);
+                else pack_query_q8(view, token, rows, header, fixed, query, mode.stride, mode.rows_per_column);
+                resident_rows = rows;
             } else if (resident_query != token && !shared_end) {
                 pack_query(view, token, rows, header, query, mode.stride, mode.rows_per_column);
             } else {
@@ -1970,12 +2010,34 @@ public:
                 attend_tile(token, rows, first, last, first == 0, tier, *kv);
             }
         }
-        for (size_t token = 0; token < view.rows; token += group_rows) {
-            const size_t rows = std::min(group_rows, view.rows - token);
-            const size_t position = view.position + token, end = position + rows;
+        // Decode and verify rows of a quantized cache read whole static tiles first: keys that lie past the
+        // relative extent of the row (the bias is zero) in records without a bias. A row's static range depends
+        // on its own position only, so verify and decode walk the same tiles for a token: a group ends where
+        // the range of its rows would differ.
+        const Tier* fixed_tier = q8 && !view.window && view.rows <= decode_rows && !static_kv_off_
+                                     ? attn.static_tier.get() : nullptr;
+        const size_t fixed_keys = fixed_tier ? fixed_tier->chunks * key_rows : 1;
+        const auto fixed_range = [&](size_t position) {
+            return fixed_tier && position + 1 >= extent ? (position + 1 - extent) / fixed_keys * fixed_keys : 0;
+        };
+        for (size_t token = 0, rows = 0; token < view.rows; token += rows) {
+            rows = std::min(group_rows, view.rows - token);
+            const size_t position = view.position + token;
+            size_t fixed_end = fixed_range(position);
+            while (rows > 1 && fixed_range(position + rows - 1) != fixed_end) --rows;
+            const size_t end = position + rows;
             const size_t visible_first = view.window && position + 1 > view.window ? position + 1 - view.window : 0;
             const size_t first_key = aligned_chunks_ ? visible_first / key_rows * key_rows : visible_first;
-            for (size_t first = std::max(first_key, shared_end); first < end;) {
+            for (size_t first = 0; first < fixed_end; first += fixed_keys) {
+                const auto* tile = static_tile(view, first);
+                if (!tile) {
+                    // No room under the resident cap: the ordinary tiles take over from here.
+                    fixed_end = first;
+                    break;
+                }
+                attend_tile(token, rows, first, first + fixed_keys, first == 0, *fixed_tier, tile->bo, true);
+            }
+            for (size_t first = std::max({first_key, shared_end, fixed_end}); first < end;) {
                 const size_t last = std::min(end, first + tier_keys);
                 const size_t chunks = (last - first + key_rows - 1) / key_rows;
                 const auto& tier = *std::lower_bound(mode.tiers.begin(), mode.tiers.end(), chunks,
@@ -2478,6 +2540,8 @@ private:
     struct ResidentVisit {
         uint64_t sequence = UINT64_MAX;
         std::vector<ResidentTile> tiles;
+        // Static tiles of a quantized cache: `packed` is set once the tile holds its keys.
+        std::vector<ResidentTile> fixed;
     };
 
     // The resident K/V buffer for this visit's key tile, or null to pack into the shared buffer. Sliding visits
@@ -2491,6 +2555,7 @@ private:
         if (visit.sequence != view.sequence) {
             visit.sequence = view.sequence;
             for (auto& tile : visit.tiles) tile.first = SIZE_MAX;
+            for (auto& tile : visit.fixed) tile.first = SIZE_MAX;
         }
         const size_t index = view.window ? 0 : first / tier_keys;
         if (!view.window && first % tier_keys) return nullptr;
@@ -2509,6 +2574,44 @@ private:
             tile.chunks = tier.chunks;
             tile.packed = tile.fixed = 0;
         }
+        return &tile;
+    }
+
+    // The resident static tile of committed keys first to first + static tier keys of a full-attention visit,
+    // packed and synced on first use, or null when the memory cap has no room for it. The ordinary tiles of the
+    // same keys are released.
+    ResidentTile* static_tile(const Inkling2AttentionView& view, size_t first) {
+        using namespace attention_layout;
+        const auto& tier = *attention_->static_tier;
+        const size_t keys = tier.chunks * key_rows, tier_keys = attention_->modes[0].tiers.back().chunks * key_rows;
+        if (resident_kv_off_ || view.window || first % keys) return nullptr;
+        if (resident_kv_.size() <= view.visit) resident_kv_.resize(view.visit + 1);
+        auto& visit = resident_kv_[view.visit];
+        if (visit.sequence != view.sequence) {
+            visit.sequence = view.sequence;
+            for (auto& tile : visit.tiles) tile.first = SIZE_MAX;
+            for (auto& tile : visit.fixed) tile.first = SIZE_MAX;
+        }
+        if (visit.fixed.size() <= first / keys) visit.fixed.resize(first / keys + 1);
+        auto& tile = visit.fixed[first / keys];
+        if (tile.first == first && tile.packed) return &tile;
+        const size_t bytes = padded_bo(kv_heads * tier.chunks * attention_->record.static_bytes());
+        if (!tile.bytes) {
+            size_t freed = 0;
+            for (size_t at = first / tier_keys; at < (first + keys) / tier_keys && at < visit.tiles.size(); ++at)
+                freed += visit.tiles[at].bytes;
+            if (resident_kv_bytes_ - freed + bytes > resident_kv_budget_) return nullptr;
+            for (size_t at = first / tier_keys; at < (first + keys) / tier_keys && at < visit.tiles.size(); ++at)
+                visit.tiles[at] = {};
+            tile.bo = xrt::ext::bo(device_, bytes);
+            tile.bytes = bytes;
+            resident_kv_bytes_ += bytes - freed;
+        }
+        pack_kv_static(view, first, tier.chunks, tile.bo.map<uint8_t*>(), attention_->record);
+        tile.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, kv_heads * tier.chunks * attention_->record.static_bytes(), 0);
+        tile.first = first;
+        tile.chunks = tier.chunks;
+        tile.packed = keys;
         return &tile;
     }
 
@@ -2620,6 +2723,7 @@ private:
     bool decode_attention_ = false;
     // Decode and verify rows read K/V codes of these widths with BF16 scales (0: BF16 rows).
     attention_layout::KvRecord kv_record_;
+    size_t kv_static_chunks_ = 0;
     // The separate grouped prefill legs return int32 sums, and this side applies the exponents.
     bool prefill_int_sums_ = false;
     // The same for the block dense projections (manifest prefill_dense_sums).
@@ -2639,6 +2743,8 @@ private:
     size_t resident_kv_bytes_ = 0;
     // Test-only: INKLING2_TEST_NO_RESIDENT_KV repacks every call. INKLING2_RESIDENT_KV_MIB caps the memory.
     const bool resident_kv_off_ = std::getenv("INKLING2_TEST_NO_RESIDENT_KV") != nullptr;
+    // Test-only: INKLING2_TEST_NO_STATIC_KV keeps every chunk in the ordinary tiles.
+    const bool static_kv_off_ = std::getenv("INKLING2_TEST_NO_STATIC_KV") != nullptr;
     const size_t resident_kv_budget_ = [] {
         const char* value = std::getenv("INKLING2_RESIDENT_KV_MIB");
         return (value ? std::strtoull(value, nullptr, 10) : 8192ull) << 20;

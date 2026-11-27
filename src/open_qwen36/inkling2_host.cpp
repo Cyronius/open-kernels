@@ -747,7 +747,12 @@ const KvQuant& kv_quant_override() {
     return parsed;
 }
 
-void encode_kv(const Rows& rows, std::vector<uint16_t>& out, std::vector<uint16_t>& scales, int bits, size_t block) {
+// Rounds rows to codes of `bits` bits with one BF16 step per `block` values and keeps BF16 of code * step. The
+// step is the block's peak over the largest code. Value rows at 4 bits or fewer take the step with the least
+// squared error instead (down to 0.4 of that one): at 16K it halved their cost (mean KL 0.0177 to 0.0083 with K
+// at 8 bits). The same fit on key rows doubled theirs (0.0051 to 0.0111), so keys keep the peak step.
+void encode_kv(const Rows& rows, std::vector<uint16_t>& out, std::vector<uint16_t>& scales, int bits, size_t block,
+               bool values) {
     out.resize(rows.data.size());
     scales.clear();
     if (!bits) {
@@ -756,20 +761,20 @@ void encode_kv(const Rows& rows, std::vector<uint16_t>& out, std::vector<uint16_
     }
     scales.resize(rows.data.size() / block);
     const float top = static_cast<float>((1 << (bits - 1)) - 1);
-    // Test-only: INKLING2_TEST_KV_FIT=<bits> fits the step of rows stored at up to that many bits.
-    static const int fit_bits = [] {
+    // Test-only: INKLING2_TEST_KV_FIT=0 keeps the peak step everywhere, 1 fits key rows too.
+    static const int fit_mode = [] {
         const char* text = std::getenv("INKLING2_TEST_KV_FIT");
-        return text ? std::atoi(text) : 0;
+        return text ? std::atoi(text) : -1;
     }();
-    const bool fit = bits <= fit_bits;
+    const bool fit = bits <= 4 && fit_mode != 0 && (values || fit_mode == 1);
     for (size_t at = 0; at < rows.data.size(); at += block) {
         const float* x = rows.data.data() + at;
         float peak = 0;
         for (size_t j = 0; j < block; ++j) peak = std::max(peak, std::fabs(x[j]));
         uint16_t packed = f32_to_bf16(peak / top);
         if (fit && peak > 0) {
-            // The step with the least squared error: a block's peak is a few times its typical value, so at
-            // few bits a smaller step that clips the peak costs less than it saves on the rest.
+            // A block's peak is a few times its typical value, so at few bits a smaller step that clips the
+            // peak costs less than it saves on the rest.
             float best = std::numeric_limits<float>::infinity();
             for (int step = 0; step <= 12; ++step) {
                 const uint16_t candidate = f32_to_bf16(peak / top * (1.0f - 0.05f * static_cast<float>(step)));
@@ -995,8 +1000,8 @@ struct Inkling2Host::Impl {
                 rms(v[t] + h * dim, dim, eps);
             }
         }
-        encode_kv(k, next.key, next.key_scale, kv.key_bits, kv.block);
-        encode_kv(v, next.value, next.value_scale, kv.value_bits, kv.block);
+        encode_kv(k, next.key, next.key_scale, kv.key_bits, kv.block, false);
+        encode_kv(v, next.value, next.value_scale, kv.value_bits, kv.block, true);
         if (!projected_inputs) sinks = host_projection(l.sink, q_input);
         Rows a;
         if (expert_projector) {
@@ -1139,8 +1144,8 @@ struct Inkling2Host::Impl {
     }
 
     // Test-only: INKLING2_TEST_PAD_CONTEXT=<positions> repeats the committed K/V rows up to that position
-    // before the first single-row pass, so a decode at a long context can be timed after a short prefill.
-    // The logits after it are not the model's.
+    // before the first single-row or verify pass, so decode and verify at a long context can be timed and
+    // compared after a short prefill. The logits after it are not the model's.
     void pad_context() {
         static const size_t target = [] {
             const char* text = std::getenv("INKLING2_TEST_PAD_CONTEXT");
@@ -1174,7 +1179,7 @@ struct Inkling2Host::Impl {
     std::vector<float> append_rows(Rows x, bool want_logits, const VisitObserver& observe, bool verify,
                                    std::vector<float>* draft_features) {
         const size_t count = x.count();
-        if (count == 1 && !verify) pad_context();
+        if (count == 1 || verify) pad_context();
         constexpr std::array<size_t, 3> tap_visits{5, 23, 41};
         static_assert(visits == 48);
         static_assert(draft_feature_width == (tap_visits.size() + 1) * hidden);

@@ -9,8 +9,8 @@ import subprocess
 import sys
 import tempfile
 
-from recipes.inkling2_routed import (FORMATS, NEAR_ATTENTION_CHUNKS, VISION_ATTENTION_ROWS, VISION_PROJECTIONS,
-                                     WIDE_OLD_ATTENTION_KEYS)
+from recipes.inkling2_routed import (FORMATS, KV_FORMATS, NEAR_ATTENTION_CHUNKS, VISION_ATTENTION_ROWS,
+                                     VISION_PROJECTIONS, WIDE_OLD_ATTENTION_KEYS, static_kv_chunks)
 
 
 HERE = Path(__file__).resolve().parent
@@ -21,7 +21,7 @@ SPECIALIZATION_PREFIXES = ("INKLING2_", "LMHEAD_", "AF_")
 
 
 def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=False, near_attention=False,
-                  int_sums=False):
+                  int_sums=False, kv_format="bf16"):
     for quant in FORMATS:
         for leg, width in (("up", 2304), ("down", 1152)):
             yield f"shared-{quant}-{leg}", "inkling2/shared_decode.py", dict(
@@ -54,6 +54,11 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
             yield f"singleton-attention-{chunks}", "inkling2/shared_decode.py", dict(
                 INKLING2_SHARED_SINGLETON=1, INKLING2_SHARED_FORMAT="q8", INKLING2_SHARED_K=0,
                 INKLING2_SHARED_CHUNKS=chunks)
+        if kv_format != "bf16":
+            # Chunks past the relative extent of a full-attention visit: shorter records, more of them a launch.
+            yield "singleton-static-attention", "inkling2/shared_decode.py", dict(
+                INKLING2_SHARED_SINGLETON=1, INKLING2_SHARED_FORMAT="q8", INKLING2_SHARED_K=0,
+                INKLING2_SHARED_CHUNKS=static_kv_chunks(*KV_FORMATS[kv_format]), INKLING2_SHARED_STATIC=1)
         for name, width, bands in (("fused", 2304, 3), ("output", 3072, 1)):
             yield f"singleton-{name}", "inkling2/shared_decode.py", dict(
                 INKLING2_SHARED_SINGLETON=1, INKLING2_SHARED_FORMAT="q8", INKLING2_SHARED_K=width,
@@ -92,7 +97,7 @@ def build_kernels(build_dir: Path, wide_old_attention=False, head_pair=False, si
                   kv_format="bf16", int_sums=False):
     env = {name: value for name, value in os.environ.items() if not name.startswith(SPECIALIZATION_PREFIXES)}
     for name, design, settings in kernel_builds(wide_old_attention, head_pair, singleton_decode, near_attention,
-                                                int_sums):
+                                                int_sums, kv_format):
         print(f"Building {name}", flush=True)
         stream_env = dict(env, **{key: str(value) for key, value in settings.items()})
         # Every stream of the singleton image is built for the same K/V cache format.

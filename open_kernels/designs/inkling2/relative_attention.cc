@@ -10,7 +10,9 @@
 // scale per 32 dims of a key), FP32 bias [row 8][head in group 3][32 keys] with -1e30 on hidden keys. A code
 // is an int8, or with INKLING2_KV_KEY_BITS / INKLING2_KV_VALUE_BITS of 4 a signed nibble, the first of a
 // pair in the low half of its byte.
-// Query record: header (word 5 head in group, word 6 rows), FP32 sinks at +64, int16 Q
+// A static chunk (header word 8 set) lies past the relative extent of every row: its record ends after the
+// scales and its bias is zero.
+// Query record: header (word 5 head in group, word 6 rows, word 8 static chunks), FP32 sinks at +64, int16 Q
 // [row tile 2][d step 16][4 rows x 8 d] at +128, then one FP32 power-of-two scale per row.
 // Result: FP32 sums [row tile 2][d tile 16][4 rows x 8 d], then peak and mass per row at the BF16 layout's offsets.
 namespace {
@@ -46,6 +48,7 @@ __attribute__((noinline)) void decode_rows(const uint8_t* __restrict query, cons
                                            uint8_t* __restrict scratch) {
     const auto* info = reinterpret_cast<const int32_t*>(query);
     const int32_t rows = info[6], head = info[5];
+    const bool fixed = info[8] != 0;
     const auto* q = reinterpret_cast<const int16_t*>(query + q_at);
     const auto* q_scale = reinterpret_cast<const float*>(query + q_scale_at);
     const uint8_t* kb = kv + k_at;
@@ -98,8 +101,10 @@ __attribute__((noinline)) void decode_rows(const uint8_t* __restrict query, cons
                 sum = aie::mac(sum, hi, scale);
                 sum = aie::mac(sum, lo, scale);
             }
+            // A zero bias adds nothing, so a static chunk gives the bits of the same chunk in a full record.
+            const v32f offset = fixed ? aie::zeros<float, 32>() : aie::load_v<32>(bias + (row * group + head) * tk);
             const v32f s = faddN<32>(fmulN<32>(sum.to_vector<float>(), aie::broadcast<float, 32>(q_scale[row])),
-                                     aie::load_v<32>(bias + (row * group + head) * tk));
+                                     offset);
             const v32f peak_old = aie::broadcast<float, 32>(out[peak_at + row]);
             const v32f top = aie::broadcast<float, 32>(aie::reduce_max(s));
             if (aie::le(top, hidden).test(0)) continue;
