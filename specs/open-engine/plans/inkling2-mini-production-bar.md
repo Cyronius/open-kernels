@@ -5716,7 +5716,7 @@ Artlite published an NPU port of this model for the same machine class (Strix Ha
 | Prefill at 1K | 472 tok/s | 71 tok/s (development sweep) |
 | Prefill at 32K | 578 tok/s (56.7 s) | 58-59 tok/s (556-562 s) |
 | Weights read a decode token | 2.95 GB (dense 1.09, experts 1.86; head screened) | 3.78 GB (dense 1.44, experts 1.85, head 0.49) |
-| KL against llama.cpp CPU, same file | 0.0025 decode; 0.0017 and 0.0025 after 1,024 and 2,560 prompt tokens | 0.0021 near position 512 (BF16 K/V); 0.026 at 1,026 (open) |
+| KL against llama.cpp CPU, same file | 0.0025 decode; 0.0017 and 0.0025 after 1,024 and 2,560 prompt tokens | BF16 K/V: 0.0024, 0.0009 and 0.0014 after 1,024, 2,048 and 2,560; K4/V4 default: 0.0098, 0.0081 and 0.0123 (below) |
 | Longest prompt tested | 64K | 262K (exact recall) |
 | K/V cache | 16-bit (3.4 GB at 33K positions) | K4/V4 by default (KL 0.011-0.016 against BF16 K/V) |
 
@@ -5736,9 +5736,32 @@ What its description says it does differently, as leads and not as measurements 
 
 Consequences for this plan: the "near optimal" row cannot stand as done (a factor of 2.3 on decode and 7 to 10 on prefill
 is on the table on the same hardware); the Unsloth file it runs is the one with the lower KL in our own quant
-comparison and needs the NVFP4 kernels; and its agreement with llama.cpp at 1,024 and 2,560 prompt tokens says
-llama.cpp is probably right at the sliding-window boundary, where ours is still 0.026 away. That boundary check
-should be rerun on the current engine against a current llama.cpp before anything else is tuned.
+comparison and needs the NVFP4 kernels. Its agreement with llama.cpp at 1,024 and 2,560 prompt tokens raised the
+question whether our open 0.026 nats at the sliding-window boundary was our error. It was not: see the next section.
+
+### Against current llama.cpp past the window boundary (2026-11-27)
+
+llama.cpp mainline `8e23278` (CPU build, 16 threads, F16 K/V, the same IQ4_NL GGUF), a small dumper over `llama.h`
+(`.plans/inkling2-tools/llama_dump.cpp`: the prefix as prompt batches of 512, then 64 teacher-forced single-token
+steps), against the NPU dumps of `decode_dump.py` on the same WikiText-2 ids. KL(llama.cpp || ours) over the 64 decode
+rows, and the top token over the prefill row and those 64:
+
+| Prefix | Bundle | Mean KL | Median | Largest | Same top token |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1,024 | BF16 K/V | 0.0024 | 0.0005 | 0.048 | 63 of 65 (margins 0.03, 0.04) |
+| 2,048 | BF16 K/V | 0.0009 | 0.0005 | 0.008 | 64 of 65 (margin 0.11) |
+| 2,560 | BF16 K/V | 0.0014 | 0.0010 | 0.006 | 65 of 65 |
+| 1,024 | K4/V4 default | 0.0098 | 0.0041 | 0.096 | 62 of 65 (margins 0.03-0.17) |
+| 2,048 | K4/V4 default | 0.0081 | 0.0044 | 0.080 | 61 of 65 (margins 0.06-0.55) |
+| 2,560 | K4/V4 default | 0.0123 | 0.0083 | 0.063 | 60 of 65 (margins 0.03-0.28) |
+
+With a BF16 cache the engine is as close to llama.cpp as llama.cpp's prompt graph is to its own decode by Artlite's
+count (0.0015-0.0022), and NLL over the 64 tokens after 2,048 is 1.634 against 1.635. The 0.026-0.046 nats at 1,026
+tokens recorded earlier were against llama.cpp `29b52d3`; upstream has since changed the Inkling graph
+(#32669 "fix correctness", #33053 "indexed bias"), and the boundary question is closed. The K4/V4 cache is what
+separates the default from llama.cpp now: 0.008-0.012 nats, four to nine times the BF16 figure, at every context
+length, while its speed gain starts at long context (15% of a decode token at 32K, 2.5x at a padded 262K).
+`gates/llama-cmp`, `gates/phaseL.log`, `llama-ref/`.
 
 ### Reorientation: Artlite's ideas (planned 2026-11-27)
 
@@ -5779,8 +5802,8 @@ Decode (the 2.3x gap), in order:
 
 Accuracy:
 
-1. Rerun the 1,026-token boundary comparison against a current llama.cpp (ours was 0.026 nats away, Artlite reports
-   0.0017-0.0025 at 1,024 and 2,560 prompt tokens).
+1. Done: against current llama.cpp the engine with a BF16 cache is at 0.0009-0.0024 nats after 1,024 to 2,560
+   prompt tokens ("Against current llama.cpp past the window boundary").
 2. NVFP4 block and decode kernels for the Unsloth file (lower KL in our comparison, preferred by AGENTS.md).
 3. Revisit K4/V4 as the default once long-context attention is cheaper: Artlite keeps a 16-bit cache.
 
