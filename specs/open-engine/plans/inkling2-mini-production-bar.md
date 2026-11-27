@@ -5879,7 +5879,21 @@ sums above): single-panel bfp16 activations in the prefill GEMMs cost nothing th
 weight side is not measured yet: IQ4_NL values and Q8_0 codes are 8-bit already, but their block scale is not a
 power of two, so a bfp16 weight is the scaled value rounded to an 8-bit mantissa per 8 inputs.
 
-Order of work that follows from the two measurements:
+`gemm_bfp16` as it is in this repository, standalone on this machine (`open_kernels/harness/run_kernel`, random
+Gaussian operands, 12 runs, power mode `default`, load average 5-6; `inkling2/gemm-bfp16`):
+
+| Shape (rows x K x N) | ms a run, runs 2-12 | Median | Against today's dense kernels |
+| --- | --- | ---: | --- |
+| 256 x 2,304 x 3,072 | 0.30-0.53 | 0.46 | 7.9 TFLOPS at the median against about 1.1 |
+| 256 x 2,304 x 1,024 | 0.20-0.28 | 0.23 | - |
+
+The output equals the product of the decoded bfp16 operands bit for bit, and is 8.7e-3 (relative Frobenius) from the
+product of the unrounded operands. A visit's attention projections are about 8,600 outputs on the input side and
+2,304 on the output side: about 1.3 + 0.5 ms with this kernel against 8.6 + 5.3 ms today, which would take the
+dense stage of a 256-row block from 0.67 s to about 0.09 s. At the same rate the experts' 783 G multiply-adds a
+block are about 0.2 s of arithmetic against 0.88 s today.
+
+Order of work that follows from the measurements:
 
 1. Dense prefill projections on `gemm_bfp16` (an existing design, one image for every shape): Q8_0 tensors packed as
    bfp16 once at load (about 0.7 GB for 24 layers), activations as bfp16 rows. Gate: standalone timing at
