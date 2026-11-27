@@ -30,6 +30,8 @@ constexpr size_t experts = 128, top = 8;
 constexpr size_t heads = 24, kv_heads = 8, dim = 128, rel_dim = 16;
 constexpr size_t q_width = heads * dim, kv_width = kv_heads * dim;
 constexpr size_t taps = 4, rank = 64, window = 1024, extent = 1024;
+// Query rows of one block-attention launch: a longer prefill chunk attends this many rows at a time.
+constexpr size_t attention_block = 256;
 constexpr size_t core_start = 6, core_end = 18, passes = 3, block_size = 6;
 // Decode and verify passes keep the host loop controller; the NPU one runs whole 256-row blocks.
 constexpr size_t device_controller_rows = 64;
@@ -917,7 +919,7 @@ struct Inkling2Host::Impl {
 
     Rows layer(size_t i, size_t visit, const Rows& x, std::vector<Rows>& blocks,
                const std::vector<Rows>& previous, const Rows& previous_end,
-               const VisitCache& state, Pending& next, bool verify) const {
+               const VisitCache& state, Pending& next, bool verify) {
         const Layer& l = weights[i];
         auto inputs = i ? mix(blocks, x, l.attn_query, eps) : std::vector<Rows>{x};
         std::vector<Rows> messages;
@@ -1053,13 +1055,29 @@ struct Inkling2Host::Impl {
         if (!projected_inputs) sinks = host_projection(l.sink, q_input);
         Rows a;
         if (expert_projector) {
-            a.data = expert_projector->project_attention({i, pos, x.count(), state.ring, l.sliding ? window : 0,
-                q.data.data(), r.data.data(), sinks.data.data(), l.rel_bias.data(),
-                state.key.data(), state.value.data(), next.key.data(), next.value.data(),
-                l.gate_up.file->tensor(l.gate_up.name).type == GgufFile::Type::IQ4_NL, visit, sequence,
-                &state.key, state.key.can_retire_keys() ? CachedKvRows::retire_key_rows : nullptr,
-                kv_scales ? state.key_scale.data() : nullptr, kv_scales ? state.value_scale.data() : nullptr,
-                kv_scales ? next.key_scale.data() : nullptr, kv_scales ? next.value_scale.data() : nullptr});
+            // A prefill chunk longer than an attention block attends a block at a time. The K and V rows of the
+            // chunk's earlier blocks go into this visit's cache first, so each block is the view a separate
+            // prefill call would have built; the chunk commits the same rows again at its end.
+            const size_t step = !verify && x.count() > attention_block ? attention_block : x.count();
+            const bool iq4 = l.gate_up.file->tensor(l.gate_up.name).type == GgufFile::Type::IQ4_NL;
+            for (size_t t = 0; t < x.count(); t += step) {
+                const size_t rows = std::min(step, x.count() - t);
+                if (t) publish_keys(visit, next, l.sliding ? std::min(window, capacity) : 0, t - step, step);
+                auto part = expert_projector->project_attention({i, pos + t, rows, state.ring, l.sliding ? window : 0,
+                    q[t], r[t], sinks[t], l.rel_bias.data(),
+                    state.key.data(), state.value.data(), next.key.data() + t * kv_width,
+                    next.value.data() + t * kv_width, iq4, visit, sequence,
+                    &state.key, state.key.can_retire_keys() ? CachedKvRows::retire_key_rows : nullptr,
+                    kv_scales ? state.key_scale.data() : nullptr, kv_scales ? state.value_scale.data() : nullptr,
+                    kv_scales ? next.key_scale.data() + t * kv_scale_width : nullptr,
+                    kv_scales ? next.value_scale.data() + t * kv_scale_width : nullptr});
+                if (step == x.count()) {
+                    a.data = std::move(part);
+                    break;
+                }
+                if (part.size() != rows * q_width) fail("chunked prefill needs attention on the NPU for every block");
+                a.data.insert(a.data.end(), part.begin(), part.end());
+            }
         }
         if (a.data.empty()) {
             if (state.key.keys_retired()) fail("the NPU owns archived attention keys");
@@ -1292,6 +1310,32 @@ struct Inkling2Host::Impl {
         else commit(pending, count);
         if (draft_features) *draft_features = std::move(features);
         return logits;
+    }
+
+    // The K and V rows [first, first + count) of an uncommitted chunk, written where commit() will put them.
+    void publish_keys(size_t visit, const Pending& next, size_t ring, size_t first, size_t count) {
+        auto& c = cache[visit];
+        c.ring = ring;
+        const size_t limit = ring ? ring : capacity, end = pos + first + count;
+        const size_t rows = ring ? std::min(ring, end) : end;
+        for (auto* lanes : {&c.key, &c.value}) {
+            lanes->prepare(rows * kv_width, limit * kv_width);
+            lanes->resize(rows * kv_width);
+        }
+        if (kv_scales) {
+            c.key_scale.resize(rows * kv_scale_width);
+            c.value_scale.resize(rows * kv_scale_width);
+        }
+        for (size_t t = first; t < first + count; ++t) {
+            const size_t offset = c.offset(pos + t);
+            std::copy_n(next.key.data() + t * kv_width, kv_width, c.key.data() + offset);
+            std::copy_n(next.value.data() + t * kv_width, kv_width, c.value.data() + offset);
+            if (kv_scales) {
+                const size_t at = offset / kv_scale_block;
+                std::copy_n(next.key_scale.data() + t * kv_scale_width, kv_scale_width, c.key_scale.data() + at);
+                std::copy_n(next.value_scale.data() + t * kv_scale_width, kv_scale_width, c.value_scale.data() + at);
+            }
+        }
     }
 
     void commit(PendingBlock& pending, size_t count) {

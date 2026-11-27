@@ -2264,13 +2264,13 @@ private:
     }
 
     // Prefill blocks only: a verify pass (a few rows) has to stay bit-equal to decode.
-    bool bfp_block(size_t rows) const { return bfp_dense_ && rows >= 16 && rows <= bfp_dense_layout::rows; }
+    bool bfp_block(size_t rows) const { return bfp_dense_ && rows >= 16; }
 
     void project_bfp_dense(const GgufFile& file, size_t layer, dense_layout::Role role, size_t count,
                            const float* input, std::initializer_list<dense_layout::Part> parts) {
         using namespace bfp_dense_layout;
         if (failed_) fail("the previous dispatch failed; recreate the projector");
-        if (layer >= layers || !count || count > rows) fail("invalid bfp16 dense projection layer or row count");
+        if (layer >= layers || !count) fail("invalid bfp16 dense projection layer or row count");
         const size_t index = dense_layout::stream_index[role];
         const auto& shape = shapes[index];
         auto& stream = bfp_dense_->streams[index];
@@ -2317,13 +2317,17 @@ private:
             packed.sync(XCL_BO_SYNC_BO_TO_DEVICE, bytes, 0);
             weights = std::move(packed);
         }
+        // A chunk longer than the image's 256 rows goes out in launches of 256.
+        for (size_t base = 0; base < count; base += rows) {
+        const size_t valid = std::min(rows, count - base);
+        const float* source = input + base * shape.inputs;
         auto* a = stream.input.map<uint8_t*>();
 #pragma omp parallel for schedule(static)
         for (long long r = 0; r < static_cast<long long>(rows); ++r)
             for (size_t cb = 0; cb < blocks; ++cb) {
                 auto* block = a + bfp16_a_offset(static_cast<size_t>(r), cb, shape.inputs, tiling);
-                if (static_cast<size_t>(r) < count)
-                    bfp16_encode_block(input + static_cast<size_t>(r) * shape.inputs + 8 * cb, block);
+                if (static_cast<size_t>(r) < valid)
+                    bfp16_encode_block(source + static_cast<size_t>(r) * shape.inputs + 8 * cb, block);
                 else std::memset(block, 0, BFP16_BLOCK_BYTES);
             }
         stream.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, rows * blocks * BFP16_BLOCK_BYTES, 0);
@@ -2349,8 +2353,8 @@ private:
         bool finite = true;
         for (const auto& part : parts) {
 #pragma omp parallel for schedule(static) reduction(&& : finite)
-            for (long long r = 0; r < static_cast<long long>(count); ++r) {
-                float* to = part.dst + static_cast<size_t>(r) * part.outputs;
+            for (long long r = 0; r < static_cast<long long>(valid); ++r) {
+                float* to = part.dst + (base + static_cast<size_t>(r)) * part.outputs;
                 for (size_t at = 0; at < part.outputs; at += tiling.n)
                     std::memcpy(to + at, c + bfp16_c_offset(static_cast<size_t>(r), first + at, rows, shape.outputs, tiling),
                                 std::min(tiling.n, part.outputs - at) * sizeof(float));
@@ -2359,6 +2363,7 @@ private:
             first += step(part.outputs);
         }
         if (!finite) fail("non-finite output from " + prefix + shape.name);
+        }
     }
 
     void project_dense(const GgufFile& file, size_t layer, dense_layout::Role role, size_t count, const float* input,

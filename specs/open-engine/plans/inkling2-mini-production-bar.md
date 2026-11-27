@@ -5940,6 +5940,47 @@ of work becomes:
 2. Attention and the controller on that image, or the visit's launches ordered so that an image is entered once.
 3. Larger chunks, then the host stages.
 
+### Prefill chunks longer than the attention block (2026-11-27)
+
+The engine now takes a prefill call of any length. Attention still runs 256 rows at a time (the near and older-key
+kernels are 256-row images): the K and V rows of a chunk's earlier blocks are written into the visit's cache
+before the next block attends, so each block is the view a separate call would have built, and the chunk commits
+the same rows at its end. The dense projections, the controllers, the convolutions and the experts run over the
+whole chunk. Phlegm's bridge sends 256-token calls unless `INKLING2_TEST_PREFILL_CHUNK` (a multiple of 256) says
+otherwise; the larger chunk is a test setting until recall and serve have run with it.
+
+8,192 WikiText-2 tokens, BF16 K/V bundle with the bfp16 dense streams (`bundle-bd`), bridge `inkling2-prof-x`,
+power mode `default`, load average about 1 (the machine was idle, so these are also the first quiet-machine
+figures); medians of the second half of each run, ms per 256 tokens (`gates/chunk`, `gates/phaseC2.log`):
+
+| | Chunk 256 | Chunk 2,048 | Chunk 4,096 | Chunk 2,048, Q8 dense |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill of 8,192 tokens, s (first chunk cold) | 100.2 | 72.8 | 71.4 | 77.0 |
+| Steady prefill, tok/s | 93.2 | 133.4 | 136.8 | 125.1 |
+| Per 256 tokens | 2,747 | 1,919 | 1,871 | 2,046 |
+| Experts | 1,308 | 852 | 823 | 854 |
+| Expert launches / launch to completion | 2,250 / 1,219 | 1,631 / 796 | 1,584 / 767 | 1,631 / 796 |
+| Dense input and output | 356 | 137 | 120 | 255 |
+| Attention | 555 | 480 | 479 | 483 |
+| Convolutions / residual mix / route / K/V encode | 96 / 71 / 44 / 24 | 97 / 76 / 33 / 25 | 105 / 73 / 33 / 26 | 99 / 77 / 35 / 25 |
+
+Quality at 2,048 tokens then 64 decode steps, against llama.cpp: chunk 256 0.0018 (bfp16 dense), chunk 2,048
+0.0009 with bfp16 dense and 0.0013 with Q8 dense; the top token agrees on 64 or 65 of 65 rows in every arm
+(`gates/phaseC.log`). Nothing the 64 positions can resolve.
+
+What it shows:
+
+- Chunks give 1.43x at 2,048 and 1.47x at 4,096 with the kernels as they are. The expert launches fill their
+  16-row slots (2,250 to 1,584 launches for the same rows), an image is entered once a visit and not once a
+  256-row block, and the dense projections on `gemm_bfp16` come down to 120 ms from 356.
+- A block at chunk 256 is 2.75 s on the idle machine against 3.9-4.6 s earlier the same day at load averages of
+  4-12: the many small launches make the route very sensitive to host load, and larger chunks make fewer of them.
+- The experts are now bound by their arithmetic: 0.48 ms a launch against the 0.39 ms a launch of one pass
+  measured above. More rows a weight pass would gain little; the multiply-add rate is what is left (the bfp16
+  multiply, as for the dense projections).
+- What remains of 1,871 ms: experts 823 (launches 767; pack, unpack, gather, SiTU and reduce on the host 340,
+  overlapped with them), attention 479, dense 120, convolutions and mixes 250, the rest about 200.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools
