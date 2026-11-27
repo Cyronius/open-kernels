@@ -107,6 +107,30 @@ void situ_row(const float* both, float gate_cap, float up_cap, float* inner) {
 #endif
 }
 
+// Test-only: INKLING2_TEST_BFP_ACT=<mask> rounds the activation rows of a prefill block (16 rows or more) as a
+// bfp16ebs8 operand would hold them: an 8-bit mantissa a value, one power-of-two step per 8 values. Bits: 1 expert
+// gate and up inputs, 2 expert down inputs, 4 attention projection inputs, 8 attention output inputs. It sizes
+// what a bfp16 GEMM would cost in quality before one is built; the kernels are unchanged.
+int bfp_act_mask() {
+    static const int mask = [] {
+        const char* text = std::getenv("INKLING2_TEST_BFP_ACT");
+        return text ? std::atoi(text) : 0;
+    }();
+    return mask;
+}
+
+void bfp_round(float* data, size_t count) {
+    for (size_t at = 0; at + 8 <= count; at += 8) {
+        float peak = 0;
+        for (size_t j = 0; j < 8; ++j) peak = std::max(peak, std::fabs(data[at + j]));
+        if (!(peak > 0) || !std::isfinite(peak)) continue;
+        int exponent;
+        std::frexp(peak / 127.0f, &exponent);
+        const float step = std::ldexp(1.0f, exponent);
+        for (size_t j = 0; j < 8; ++j) data[at + j] = std::nearbyint(data[at + j] / step) * step;
+    }
+}
+
 Rows situ(const Rows& both, float gate_cap, float up_cap) {
     Rows inner(both.count(), ff);
     for (size_t i = 0; i < both.count(); ++i)
@@ -460,6 +484,13 @@ struct Layer {
         struct Routed { size_t token; float weight; };
         std::array<std::vector<Routed>, experts> by_expert;
         Rows scores = router.apply(x);
+        Rows rounded;
+        const Rows* gathered = &x;
+        if ((bfp_act_mask() & 1) && x.count() >= 16) {
+            rounded = x;
+            bfp_round(rounded.data.data(), rounded.data.size());
+            gathered = &rounded;
+        }
         for (size_t t = 0; t < x.count(); ++t) {
             std::array<size_t, experts> ids;
             std::iota(ids.begin(), ids.end(), 0);
@@ -536,7 +567,7 @@ struct Layer {
                 const Group& group = groups[g];
                 for (size_t slot = 0; slot < group.slots; ++slot)
                     for (size_t row = 0; row < group.counts[slot]; ++row)
-                        std::copy_n(x[group.routes[slot][row].token], hidden, input[slot * block_rows + row]);
+                        std::copy_n((*gathered)[group.routes[slot][row].token], hidden, input[slot * block_rows + row]);
                 projector->stage_grouped(*gate_up.file, gate_up.name, layer, false, g & 1, group.ids, group.counts,
                                          input.data.data());
             };
@@ -547,8 +578,10 @@ struct Layer {
                 for (size_t slot = 0; slot < group.slots; ++slot)
                     for (size_t row = 0; row < group.counts[slot]; ++row) live[active++] = slot * block_rows + row;
 #pragma omp parallel for schedule(static)
-                for (long long i = 0; i < static_cast<long long>(active); ++i)
+                for (long long i = 0; i < static_cast<long long>(active); ++i) {
                     situ_row(both[live[i]], gate_cap, up_cap, inner[live[i]]);
+                    if ((bfp_act_mask() & 2) && x.count() >= 16) bfp_round(inner[live[i]], ff);
+                }
                 projector->stage_grouped(*down.file, down.name, layer, true, g & 1, group.ids, group.counts,
                                          inner.data.data());
             };
@@ -579,7 +612,7 @@ struct Layer {
                     const Group& group = groups[g];
                     for (size_t slot = 0; slot < group.slots; ++slot)
                         for (size_t row = 0; row < group.counts[slot]; ++row)
-                            std::copy_n(x[group.routes[slot][row].token], hidden, input[slot * block_rows + row]);
+                            std::copy_n((*gathered)[group.routes[slot][row].token], hidden, input[slot * block_rows + row]);
                     projector->stage_grouped_routed(*gate_up.file, gate_up.name, *down.file, down.name, layer, g & 1,
                                                     group.ids, group.counts, input.data.data());
                 };
@@ -631,7 +664,7 @@ struct Layer {
                     counts[slots] = count;
                     routes[slots] = routed.data() + at;
                     for (size_t row = 0; row < count; ++row)
-                        std::copy_n(x[routed[at + row].token], hidden, input[slots * block_rows + row]);
+                        std::copy_n((*gathered)[routed[at + row].token], hidden, input[slots * block_rows + row]);
                     at += count;
                     ++slots;
                 }
@@ -643,6 +676,7 @@ struct Layer {
                     for (size_t row = 0; row < counts[slot]; ++row) {
                         const size_t index = slot * block_rows + row;
                         situ_row(both[index], gate_cap, up_cap, inner[index]);
+                        if ((bfp_act_mask() & 2) && x.count() >= 16) bfp_round(inner[index], ff);
                     }
                 if (!projector->project_grouped_blocks(*down.file, down.name, layer, true, ids, counts,
                                                        inner.data.data(), input.data.data()))
@@ -964,9 +998,23 @@ struct Inkling2Host::Impl {
                             {q[t], k[t], v[t], r[t], sinks[t], gate[t]}))
                         fail("singleton verification input projection is unavailable");
                 }
-            } else if (!expert_projector->project_attention_inputs(file, i, count, normalized,
-                           {q.data.data(), k.data.data(), v.data.data(), r.data.data(), sinks.data.data(), gate.data.data()})) {
-                fail("dense attention input projection is unavailable");
+            } else {
+                std::array<Rows, 3> coarse;
+                auto sources = normalized;
+                if ((bfp_act_mask() & 4) && count >= 16) {
+                    coarse[0] = q_input;
+                    if (!shared_input) {
+                        coarse[1] = k_input;
+                        coarse[2] = v_input;
+                    }
+                    for (size_t leg = 0; leg < 3; ++leg) {
+                        bfp_round(coarse[leg].data.data(), coarse[leg].data.size());
+                        sources[leg] = coarse[shared_input ? 0 : leg].data.data();
+                    }
+                }
+                if (!expert_projector->project_attention_inputs(file, i, count, sources,
+                        {q.data.data(), k.data.data(), v.data.data(), r.data.data(), sinks.data.data(), gate.data.data()}))
+                    fail("dense attention input projection is unavailable");
             }
             k = l.conv[0].run(k, l.sliding ? nullptr : &k_input, next.conv[0], tape(0));
             v = l.conv[1].run(v, l.sliding ? nullptr : &v_input, next.conv[1], tape(1));
@@ -1037,9 +1085,11 @@ struct Inkling2Host::Impl {
                 for (size_t t = 0; t < x.count(); ++t)
                     if (!expert_projector->project_attention_output(file, i, 1, a[t], attention_output[t]))
                         fail("singleton verification output projection is unavailable");
-            } else if (!expert_projector->project_attention_output(file, i, x.count(), a.data.data(),
-                                                                   attention_output.data.data())) {
-                fail("dense attention output projection is unavailable");
+            } else {
+                if ((bfp_act_mask() & 8) && x.count() >= 16) bfp_round(a.data.data(), a.data.size());
+                if (!expert_projector->project_attention_output(file, i, x.count(), a.data.data(),
+                                                                attention_output.data.data()))
+                    fail("dense attention output projection is unavailable");
             }
         } else {
             attention_output = host_projection(l.output, a);

@@ -5847,6 +5847,48 @@ bound by arithmetic at a similar rate to the experts (0.67 s a block for 1.38 G 
 transfer), so larger chunks do not help them. Larger chunks are necessary for the rest and sufficient for none
 of it; the multiply-add rate of the kernels is the first-order term.
 
+### The fast matrix unit and what it costs in quality (2026-11-27)
+
+The expert and dense prefill kernels of this port multiply int16 activations by int8 weights and scale every
+32-input block on its own. `~/code/xdna2-notes` R-0009 says only 8-bit operands reach the fast matrix unit (int8 and
+bfp16ebs8: an 8-bit mantissa a value, one exponent per 8 values), and R-0012 records what that unit gives in this
+repository's own designs: `gemm_bfp16` 10.6-12.1 TFLOPS on the whole array at 256 tokens (F-0300), `dit_gemm`
+17-19.5 at 1,024 rows or more (F-0301); `moe_batch` streams an expert once for up to NT of a block's tokens. Those
+figures are from other machines and stacks and are not carried over as numbers. Ours, measured above: the expert
+arithmetic is 28 G multiply-adds a core a second (1.8 TFLOPS on 32 cores) and the dense projections about 1.1.
+So the gap to Artlite is mostly this: its notes name the same bfp16 8 x 8 x 8 multiply. Inkling's prefill kernels
+were written for exact agreement with decode and never used it.
+
+What a bfp16 operand would cost was measured before building anything: `INKLING2_TEST_BFP_ACT=<mask>` rounds the
+activation rows of a prefill block on the host (8-bit mantissa, a power-of-two step per 8 values; bits: 1 expert
+gate and up inputs, 2 down inputs, 4 attention projection inputs, 8 attention output inputs) and the kernels stay
+as they are. Decode keeps its exact rows. 2,048 WikiText-2 tokens through block prefill, then 64 forced decode
+steps, BF16 K/V bundle, bridge `inkling2-prof-u` (`gates/bfp-act`, `gates/phaseA.log`):
+
+| Rounded activations | Mean KL against llama.cpp | Mean KL against the unrounded run | Same top token as llama.cpp |
+| --- | ---: | ---: | ---: |
+| None | 0.0009 | - | 64 of 65 |
+| All four | 0.0013 | 0.0015 | 65 of 65 |
+| Expert gate and up inputs | 0.0008 | 0.0010 | 65 of 65 |
+| Expert down inputs | 0.0014 | 0.0015 | 65 of 65 |
+| Attention projection inputs | 0.0009 | 0.0014 | 65 of 65 |
+| Attention output inputs | 0.0015 | 0.0010 | 64 of 65 |
+
+Every arm is at the level any numeric change of prefill reaches at these positions (0.0005-0.002, see the int32
+sums above): single-panel bfp16 activations in the prefill GEMMs cost nothing these 64 positions can resolve. The
+weight side is not measured yet: IQ4_NL values and Q8_0 codes are 8-bit already, but their block scale is not a
+power of two, so a bfp16 weight is the scaled value rounded to an 8-bit mantissa per 8 inputs.
+
+Order of work that follows from the two measurements:
+
+1. Dense prefill projections on `gemm_bfp16` (an existing design, one image for every shape): Q8_0 tensors packed as
+   bfp16 once at load (about 0.7 GB for 24 layers), activations as bfp16 rows. Gate: standalone timing at
+   256 x 2,304 x {3,072, 1,024, 384} on this machine against today's 8.6 ms (inputs) and 5.3 ms (output) a visit,
+   then KL against llama.cpp with the weight side included.
+2. Experts on the same multiply with the weight tile converted in the core from IQ4_NL codes (as `GB_B=mx4` does
+   for MXFP4), an expert streamed once for all of its rows of a chunk, and chunks larger than 256 tokens.
+3. Then the stages that remain: attention, gather and combine, SiTU.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools
