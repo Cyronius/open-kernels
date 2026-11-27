@@ -30,6 +30,7 @@ ap.add_argument('--ids', type=Path, required=True)
 ap.add_argument('--prefix', type=int, default=896)
 ap.add_argument('--positions', type=int, default=256)
 ap.add_argument('--threads', type=int, default=6)
+ap.add_argument('--max-ctx', type=int, default=0, help='context to open; default: the prefix and positions')
 args = ap.parse_args()
 bridge, out = args.bridge.resolve(), args.output.resolve()
 ids = list(map(int, args.ids.read_text(encoding='utf-8-sig').split()))
@@ -84,7 +85,7 @@ with device_lock(lock), (out / 'bridge.stderr.log').open('wb') as errors, subpro
 
         assert reply(process)[0].get('protocol') == 2
         send(process, 'init', model_dir=str(args.model_dir.resolve()), kernel_dir=str(args.bundle.resolve()),
-             max_ctx=math.ceil((P + N + 8) / 256) * 256, prefill_route='block', prefill_mode='fast',
+             max_ctx=args.max_ctx or math.ceil((P + N + 8) / 256) * 256, prefill_route='block', prefill_mode='fast',
              dispatch_timeout_ms=60000)
         send(process, 'reset', dspark=False)
         sample('loaded')

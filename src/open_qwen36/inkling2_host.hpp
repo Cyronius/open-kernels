@@ -31,6 +31,10 @@ struct Inkling2AttentionView {
     // Optional ownership hook for immutable, page-backed full-attention keys.
     const void* key_storage = nullptr;
     bool (*retire_key_rows)(const void*, size_t, size_t) noexcept = nullptr;
+    // Quantized cache only (kv_cache_bits): one BF16 scale per 32 dims of a head, 32 a row. A K or V word is
+    // then the BF16 rounding of code * scale, and round(word / scale) is its code.
+    const uint16_t *cached_key_scale = nullptr, *cached_value_scale = nullptr;
+    const uint16_t *pending_key_scale = nullptr, *pending_value_scale = nullptr;
 };
 
 class Inkling2ExpertProjector {
@@ -78,6 +82,8 @@ public:
     virtual bool block_experts_available() const { return false; }
     virtual bool dense_attention_available() const { return false; }
     virtual bool singleton_attention_available() const { return false; }
+    // Signed code bits of the K and V cache the kernel set reads, or 0 for BF16 rows.
+    virtual std::array<int, 2> kv_cache_bits() const { return {0, 0}; }
     virtual bool aligned_attention_chunks() const { return false; }
     // Normalized Q, K and V inputs share a pointer when the same rows feed all three.
     virtual bool project_attention_inputs(const GgufFile&, size_t, size_t, const std::array<const float*, 3>&,

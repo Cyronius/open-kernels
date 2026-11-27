@@ -6352,6 +6352,27 @@ one launch per overlapped group of 8 slots x 16 rows, with the same core SiTU an
 singleton stream. Verify rows on IQ4_NL layers then match direct decode bit for bit; Q8_0 layers verify row by row
 on the singleton stream because grouped Q8 keeps the one-scale prefill arithmetic.
 
+The optional `prefill_expert_sums: int32-pair-shift-v1` field says the separate grouped prefill legs
+(`prefill-*-up`, `prefill-*-down`) return int32 sums; `prefill_dense_sums` with the same value says it of the
+dense block projections. The recipe sets each field when every core ELF of the image has the entry point
+`inkling_block_expert_int`. The reader packs activations as int16 codes with one power of two per row and one more
+per K tile of each pair of rows. Word 0 of every activation K tile's header holds the matrix's scale shift and
+words 8 to 15 hold each row pair's sum shift. A core rounds each BF16 block scale to an int16 at the matrix shift
+and adds `(dot * scale) >> sum shift` to the int32 sum of a row and output; the reader multiplies the returned sums
+by `2^(18 - row shift - matrix shift)`. The reader picks each pair's sum shift so that its largest possible sum
+stays inside int32. The fused prefill and verify streams keep FP32 sums, and so does a bundle without the fields.
+
+The optional `kv_cache` field (`format: inkling2-kvq-v1`, `key_bits` and `value_bits` of 4 or 8,
+`scale_block: 32`) says the singleton image reads a quantized K/V cache. The host rounds every committed K and V
+row to signed codes of those widths with one BF16 scale per 32 dims of a KV head (the largest magnitude of the
+block over the largest code). It keeps the BF16 rounding of `code * scale` and the scales, so block prefill,
+decode and verify read one cache. A decode chunk record holds the K and V codes of 32 keys (int8, or two signed
+nibbles a byte), the scales and the FP32 row bias in whole 1,280-byte frames: 12,800 bytes at 8 and 8 bits,
+10,240 with one side at 4 bits and 7,680 at 4 and 4, against 20,480 for BF16. The image has the row kernel only,
+so every decode and verify block goes through it in groups of up to 8 rows. The reader rejects the field without
+singleton decode and decode attention, and with retired wide-attention keys. A bundle without the field keeps
+BF16 rows.
+
 **Acceptance criteria:** A contiguous prompt and a prompt split across block boundaries preserve the committed
 visit state and match the reference within the measured route tolerances. Report host stages and device timings
 separately during prefill and single-token decode. Verify long prefixes, the sliding boundary and incomplete tails.

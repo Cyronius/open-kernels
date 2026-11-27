@@ -584,6 +584,26 @@
         "src/open_qwen36/inkling2_host.hpp": "7c73d9394765f2c80dfe015e1522308694e98c04108b4f9b7bd1b238ff976c48",
         "src/open_qwen36/inkling2_singleton_io.hpp": "4d7d58db3916b4a224e3fd51cd3ec008494bbc1219b01346a81d52771c6062b7"
       }
+    },
+    {
+      "id": "inkling2-prefill-int-sums",
+      "origin": "open-kernels: the separate grouped prefill legs and the dense block projections read int32 sums when the manifest says so (prefill_expert_sums, prefill_dense_sums: int32-pair-shift-v1): activations go out as int16 codes with a power of two per row and per K tile of a row pair, the matrix scale shift and each pair's sum shift ride in the activation K tile header, and the host applies the exponents; the host SiTU is vectorized (AVX2)",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "2111554d0ade3226ba7ffdd966fa976c8c0b800d1c4515c5c4d3437e196c6fdc",
+        "src/open_qwen36/inkling2_host.cpp": "49adeeea919c095e7a4df12a1243c2d6532317851e3ed5560c88f6d6c1b47227",
+        "src/open_qwen36/pools.cpp": "8ceaccbc5601d8ebcf893dbcb160ec6a5de07bd0990b024c324ea1cca62c0c62",
+        "src/open_qwen36/pools.hpp": "2a898802da583f3a1d0ce20cdfc09cef7af346d1093f0ca3df9be3dc2a461a00",
+        "src/open_qwen36/pools_test.cpp": "58d35ec6936b5faf694d3cbe6a8c0ee31810f45916bd066c53bbfac3a2420650"
+      }
+    },
+    {
+      "id": "inkling2-kv-quant",
+      "origin": "open-kernels: quantized K/V cache (manifest kv_cache inkling2-kvq-v1, key_bits and value_bits of 4 or 8): the host rounds committed K and V rows to codes with one BF16 scale per 32 dims and keeps BF16 of code * scale plus the scales; decode and verify pack int8 or nibble records for the row kernel (INKLING2_TEST_KV_QUANT, INKLING2_TEST_KV_FIT, INKLING2_TEST_PAD_CONTEXT)",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "2111554d0ade3226ba7ffdd966fa976c8c0b800d1c4515c5c4d3437e196c6fdc",
+        "src/open_qwen36/inkling2_host.cpp": "49adeeea919c095e7a4df12a1243c2d6532317851e3ed5560c88f6d6c1b47227",
+        "src/open_qwen36/inkling2_host.hpp": "570cceb256eab78cf3685b8058832a6d93d870831b1f824d264d2340bdb95567"
+      }
     }
   ]
 }

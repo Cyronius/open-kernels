@@ -1,6 +1,8 @@
 """Buffer layout for the Inkling relative-attention stream."""
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 from recipes.gptoss_pack import bf16_bits, bf16_value
@@ -9,8 +11,33 @@ from recipes.inkling2_block import TN
 TQ, TK, HD, RD, STRIP = 16, 32, 128, 16, 64
 KV_HEADS, GROUP, EXTENT = 8, 3, 1024
 HEADS = KV_HEADS * GROUP
-QUERY_BYTES = 128 + 4 * (HD + RD) * TQ
-KV_BYTES = 4 * (TK * HD + RD * STRIP)
+# K/V cache format of the image being built: "bf16", or int8 / signed-nibble codes with one BF16 scale per 32
+# dims: "q8" (K and V at 8 bits), "k4v8", "k8v4", "k4v4". Decode and verify rows only; relative_attention.cc
+# documents the records.
+KV_FORMATS = {"bf16": (0, 0), "q8": (8, 8), "k4v8": (4, 8), "k8v4": (8, 4), "k4v4": (4, 4)}
+KV_FORMAT = os.environ.get("INKLING2_KV_FORMAT", "bf16")
+if KV_FORMAT not in KV_FORMATS:
+    raise ValueError("INKLING2_KV_FORMAT must be one of " + ", ".join(KV_FORMATS))
+KV_KEY_BITS, KV_VALUE_BITS = KV_FORMATS[KV_FORMAT]
+DECODE_ROWS, KV_SCALE_BLOCKS, KV_FRAME = 8, 4, 1280
+
+
+def quantized_kv_bytes(key_bits, value_bits):
+    """Codes, their scales and the row bias of a chunk record, padded to whole activation frames."""
+    used = TK * HD * (key_bits + value_bits) // 8 + 2 * KV_SCALE_BLOCKS * TK * 2 + 4 * DECODE_ROWS * GROUP * TK
+    return -(-used // KV_FRAME) * KV_FRAME
+
+
+if KV_KEY_BITS:
+    # Header, int16 Q for two row tiles and the row scales take 2,208 B. The record keeps the BF16 size: the
+    # worker's loop over the further query frames fails the aie.objectfifo check with fewer than two trips.
+    QUERY_BYTES = 128 + 4 * (HD + RD) * TQ
+    assert 128 + 2 * 16 * 32 * 2 + 4 * DECODE_ROWS <= QUERY_BYTES
+    # 12,800 B for q8, 10,240 with one side at 4 bits, 7,680 for k4v4 (20,480 for BF16).
+    KV_BYTES = quantized_kv_bytes(KV_KEY_BITS, KV_VALUE_BITS)
+else:
+    QUERY_BYTES = 128 + 4 * (HD + RD) * TQ
+    KV_BYTES = 4 * (TK * HD + RD * STRIP)
 OUT_FLOATS = TQ * (HD + 2)
 SHARED_ROWS, SHARED_FRAME_FLOATS = 4, 4 * TN
 SHARED_FRAMES = (OUT_FLOATS + SHARED_FRAME_FLOATS - 1) // SHARED_FRAME_FLOATS

@@ -15,7 +15,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
-from gguf_pool import IQ4_NL_VALUES  # noqa: E402
+from gguf_pool import IQ4_NL_PAIRS, IQ4_NL_VALUES  # noqa: E402
 from ironutil import include_dirs  # noqa: E402
 
 N, TN, TK, SLOTS = 2304, 96, 32, 8
@@ -26,7 +26,8 @@ UP_K, DOWN_K, PAIRS = 2304, 1152, 3
 def compact_decode(w: In, x: In, y: Out, *,
                    k: CompileTime[int], iq4: CompileTime[bool], rows: CompileTime[int],
                    token_rows: CompileTime[int] = 4, split_scale: CompileTime[bool] = False,
-                   moe: CompileTime[bool] = False, source_hash: CompileTime[int] = 0):
+                   moe: CompileTime[bool] = False, int_sums: CompileTime[bool] = False,
+                   source_hash: CompileTime[int] = 0):
     if moe:
         # Gate/up, SiTU and down of 16 rows per slot in one launch; the down leg sets the band geometry.
         if rows != 4 or token_rows != 16:
@@ -54,19 +55,26 @@ def compact_decode(w: In, x: In, y: Out, *,
         return np.ndarray[(count,), np.dtype[np.float32]]
 
     a_ty, b_ty, c_ty = byte_type(tile_a), byte_type(tile_b), float_type(tile_c)
-    table_ty = np.ndarray[(32,), np.dtype[np.int16]]
-    lookup = np.tile(IQ4_NL_VALUES, 2).astype(np.int16)
+    # Two IQ4_NL codes a lookup (267 to 206 bundles a column step, the same values). INKLING2_IQ4_PAIR_LUT=0
+    # keeps the nibble table.
+    pair_lut = os.environ.get("INKLING2_IQ4_PAIR_LUT", "1") == "1"
+    lookup = IQ4_NL_PAIRS if pair_lut else np.tile(IQ4_NL_VALUES, 2).astype(np.int16)
+    table_ty = np.ndarray[(len(lookup),), np.dtype[np.int16]]
     rtp_ty = np.ndarray[(2,), np.dtype[np.int32]]
     project = ExternalFunction("inkling_block_expert", source_file=str(HERE / "grouped_expert.cc"),
                                arg_types=[a_ty, b_ty, table_ty, table_ty, c_ty, np.int32],
                                include_dirs=include_dirs(),
                                compile_flags=[os.environ.get("INKLING2_EXPERT_OPT", "-O2"), f"-DIQ4_WEIGHTS={int(iq4)}", f"-DBLOCK_ROWS={token_rows}",
-                                              "-DVECMATH_COMPACT",
+                                              "-DVECMATH_COMPACT", f"-DIQ4_PAIR_LUT={int(pair_lut)}",
                                               f"-DEXPERT_ROW_UNROLL={os.environ.get('INKLING2_EXPERT_UNROLL', 1)}",
                                               f"-DEXPERT_SKIP_EMPTY={os.environ.get('INKLING2_EXPERT_SKIP', 0)}"] +
                                              (["-DEXPERT_NULL"] if os.environ.get("INKLING2_EXPERT_NULL") else []) +
+                                             (["-DEXPERT_INT_SUMS=1"] if int_sums else []) +
                                              (["-DSPLIT_SCALE=1", "-DSPLIT_SCALE_HIGH_ONLY=1"] if split_scale else []))
     situ = Kernel("inkling_grouped_situ", project.object_file_name, [c_ty, c_ty, c_ty])
+    # The separate legs keep int32 sums (the host applies the exponents); the fused stream's SiTU reads FP32.
+    plain = (Kernel("inkling_block_expert_int", project.object_file_name,
+                    [a_ty, b_ty, table_ty, table_ty, c_ty, np.int32]) if int_sums else project)
 
     def band(a, b, out, count, gemv, lut0, lut1):
         x = a.acquire(1)
@@ -81,20 +89,20 @@ def compact_decode(w: In, x: In, y: Out, *,
             a.release(1)
             b.release(1)
 
-    def compute(a, b, c, lut0, lut1, ctrl, gemv, situ_fn, gate, up):
+    def compute(a, b, c, lut0, lut1, ctrl, gemv, situ_fn, gate, up, leg):
         first_x = a.acquire(1)
         first_w = b.acquire(1)
         # The first records arrive after the RTP writes, so the control words are read after them.
         remaining, fused = ctrl[0] - 1, ctrl[1]
         for _ in range_(1 - fused):
             first_out = c.acquire(1)
-            gemv(first_x, first_w, lut0, lut1, first_out, 1)
+            leg(first_x, first_w, lut0, lut1, first_out, 1)
             a.release(1)
             b.release(1)
             for _ in range_(remaining):
                 x = a.acquire(1)
                 w = b.acquire(1)
-                gemv(x, w, lut0, lut1, first_out, 0)
+                leg(x, w, lut0, lut1, first_out, 0)
                 a.release(1)
                 b.release(1)
             c.release(1)
@@ -141,7 +149,7 @@ def compact_decode(w: In, x: In, y: Out, *,
                 a_core.cons(), b_core[row].cons(), c_core[row].prod(),
                 Buffer(table_ty, initial_value=lookup, address=0xA000),
                 Buffer(table_ty, initial_value=lookup, address=0xC000), chunks, project, situ,
-                Buffer(c_ty), Buffer(c_ty),
+                Buffer(c_ty), Buffer(c_ty), plain,
             ]))
         a_prods.append(a.prod(tile=shim))
         b_prods.append(b.prod(tile=shim))
@@ -218,7 +226,10 @@ SPECIALIZE = {
     "token_rows": int(os.environ.get("INKLING2_COMPACT_TOKENS", 4)),
     "split_scale": os.environ.get("INKLING2_COMPACT_SPLIT_SCALE", "0") == "1",
     "moe": os.environ.get("INKLING2_COMPACT_MOE", "0") == "1",
-    "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + b"".join((HERE / name).read_bytes() for name in (
+    "int_sums": os.environ.get("INKLING2_COMPACT_INT_SUMS", "0") == "1",
+    "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + IQ4_NL_PAIRS.tobytes()
+                                      + os.environ.get("INKLING2_IQ4_PAIR_LUT", "1").encode()
+                                      + b"".join((HERE / name).read_bytes() for name in (
         "iq4_lut.h", "block_expert.cc", "grouped_expert.cc", "situ.h")) + (HERE.parents[1] / "include/vecmath.h").read_bytes()
     ).hexdigest()[:8], 16),
 }

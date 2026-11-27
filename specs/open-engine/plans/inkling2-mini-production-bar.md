@@ -5478,6 +5478,129 @@ Phlegm: `~/code/phlegm-inkling2`, branch `feat/inkling2-phlegm` (handoff patch, 
   adapter.
 - A SIGTERM'd `phlegm serve` leaves `/tmp/phlegm-npu.lock` behind; the next tool refuses to start until it is removed.
 
+## Quantized K/V cache and prefill arithmetic (2026-11-27)
+
+Linux, Strix Halo, the stack of the section above. Other agent sessions held 28 or more cores all night (load
+average 30-52), so every timing here is NOISY: two runs of one bundle differed by up to 1.8x. The arithmetic gates
+(bit-equality, KL, partial accept) do not depend on load. Gates use the WikiText-2 test ids
+(`inkling2/fixtures/wikitext2-test.ids`): a prefix through block prefill, then forced decode of the next positions,
+compared as full logits (`tools/decode_dump.py`). Evidence is under `phlegm/target/npu-dev/inkling2/gates/`.
+
+### 262K recall
+
+`phlegm serve`, shipped bundle, BF16 K/V: 256,016 prompt tokens, key `ZIRCON-4566` at 90% depth recalled exactly,
+225 completion tokens, 9,535 s for the request, bridge RSS peak 13.9 GB. The mean 256-token block went from 5.0 s
+at 131K to 9.2 s at 262K, so a 1M prefill extrapolates to 18-39 h depending on the fit. The position-dependent
+prefill term has to shrink before a 1M run is practical.
+
+### K/V cache quantization
+
+Fake quantization first (`INKLING2_TEST_KV_QUANT=k<bits>v<bits>[:block]` rounds every committed row on the host and
+keeps BF16 of the result, so the BF16 kernels read it on every route). One BF16 scale per 32 dims of a KV head,
+scale = block peak / largest code. Mean KL against the BF16 cache over 64 decode positions:
+
+| K bits / V bits | 4,096-token prefix | 16,384-token prefix | Same top token at 16K |
+| --- | ---: | ---: | ---: |
+| 8 / 8 | 0.0012 | 0.0025 | 63 of 64 |
+| 4 / 8 | - | 0.0051 | 62 |
+| 8 / 6 | 0.0023 | - | - |
+| 6 / 6 | 0.0032 | - | - |
+| 8 / 4 | 0.0101 | 0.0177 | 63 |
+| 4 / 4 | 0.0107 | 0.0163 | 59 |
+| 4 / 4, 16-dim scale blocks | - | 0.0183 | 60 |
+
+V at 4 bits carries the loss and K at 4 bits is nearly free. Smaller scale blocks do not help. For scale, the
+shipped IQ4_NL weights are 0.0062 from BF16 weights on the 8K comparison.
+
+The kernel (`relative_attention.cc`, `INKLING2_KV_Q8`) computes QK and PV as int16 x int8 products: the query as
+int16 with a power-of-two row scale, the softmax weights times each V block scale as int16. The image has the row
+kernel only (14.8 KB of text against 15.8 KB for the two BF16 modes). Codes are int8, or signed nibbles unpacked
+on the core (`INKLING2_KV_KEY_BITS`, `INKLING2_KV_VALUE_BITS`; +80 B of text). Chunk records are 12,800 B (8/8),
+10,240 B (one side at 4 bits) and 7,680 B (4/4) against 20,480 B for BF16.
+
+| Gate | Result |
+| --- | --- |
+| Q8 kernel against fake-quant 8/8 on the BF16 kernels, 2,048 + 64 | mean KL 0.00068; against BF16 0.00165 (fake-quant 0.00162), NLL 1.6421 against 1.6377 |
+| Q8 kernel at 16,384 + 32 | mean KL 0.0044 against BF16, same top token 31 of 32 |
+| Packed 4/4, 4/8 and 8/4 records against the Q8 records holding the same codes, 2,048 + 32 | prefill logits and 32 of 32 decode rows bit-equal, each |
+| Partial accept (prefixes 5, 1,021, 3,000) | 30 of 30 for each of 8/8, 4/8, 8/4 and 4/4 |
+
+One defect on the way: a row with no visible key in a chunk went through the PV stage's high/low BF16 split, which
+does not return the same bits, and verify sends a row through chunks that decode of the same token never reads
+(14 of 30 partial-accept cases failed). The kernel now keeps every bit of such a row's sums.
+
+Decode time against context, measured after a 2,048-token prefill with `INKLING2_TEST_PAD_CONTEXT` (the host
+repeats the committed K/V rows up to the target position, so the traffic and launch counts are those of a real
+context and the logits are not). 24 decode tokens, medians, load average 25-29 (NOISY):
+
+| Context | BF16 ms/token | 8/8 | 4/4 | Full-attention dispatch, BF16 / 8/8 / 4/4 (ms) |
+| ---: | ---: | ---: | ---: | --- |
+| 32,768 | 385 | 370 | 371 | 77 / 63 / 52 |
+| 131,072 | 611 | 557 | 485 | 300 / 244 / 195 |
+| 262,144 | 1,234 | 845 | 774 | 597 / 493 / 404 |
+
+At 262K the BF16 resident tiles (10.7 GB) pass the 8 GiB cap and every token repacks them on the host (379 ms);
+the 8/8 tiles (6.7 GB) and 4/4 tiles (4.0 GB) stay resident. A 128-chunk launch costs 1.17 / 0.95 / 0.76 ms:
+about 0.58 ms that does not depend on the record size (0.3 ms of core arithmetic for 128 chunks and 0.28 ms of
+launch overhead) plus the bytes at about 34 GB/s. So the record size alone gives 1.2x to 1.6x on decode at long
+context. What is left, in order: old chunks carry 3,072 bytes of row bias that is zero for every key past the
+relative extent (a 4/4 record without it is 5,120 B), a launch covers only 4,096 keys, and the int32 to FP32
+conversions are about 25 of the 65 bundles of a PV step.
+
+### Prefill expert and dense arithmetic
+
+- **Branch-free row tiles.** Zeroing the sums before the column loop removes the `first` branch from the row tiles
+  of `block_expert.cc`, so a column is one basic block: IQ4_NL 346 to 267 bundles a column step, Q8 split-scale
+  223 to 172. Prefill logits and 16 decode rows are bit-equal to the shipped bundle (ABBA).
+- **Pair lookup table.** One 256-entry int16 lookup decodes two IQ4_NL codes: 267 to 206 bundles (prefill),
+  code 1,472 to 1,040 B. Prefill logits are bit-equal. On AIE2P a four-access table needs its two copies of each
+  bank alternating every 16 int16 entries (32 bytes): a single copy and two back-to-back copies both ran and gave
+  wrong weights (NLL 2.23 and 2.01 against 1.64).
+- **int32 sums** (manifest `prefill_expert_sums`, `prefill_dense_sums`). The FP epilogue's cost is the int32 to FP32
+  conversion, which Peano emulates. The core now rounds each BF16 block scale to int16 and keeps
+  `(dot * scale) >> shift` as int32; the host applies the exponents. IQ4_NL 206 to 144 bundles a column step, dense
+  172 to 98. With one power of two per activation row the dense projections cost mean KL 0.0013 at 2,048 + 64; a
+  boost per K tile of each row pair and a per-pair sum shift (free in the kernel) bring experts, dense and both
+  together to 0.00050, 0.00047 and 0.00042, same top token 64 of 64. Three different changes landing on the same
+  value suggests that is the level any numeric change of prefill reaches at these positions. Partial accept with
+  all three changes: 30 of 30.
+
+- **Host SiTU.** `situ_row` is AVX2 now (Cephes exp and tanh): 2.6 ns a value against 17.5 with libm, both within
+  3.6e-7 of the FP64 result. The native block-against-chunked check still passes bit for bit with the pinned top
+  five ids, and partial accept is 30 of 30. It changes prefill bits on every bundle: the FP32 kernels with only
+  this change are 0.0019 mean KL from themselves (same top token 63 of 64), which says how little a KL near 0.001
+  means at these positions.
+
+Profile at 1,536 tokens, alternating the FP32 bundle and the bundle with all three kernel changes on one bridge
+(vector SiTU in both arms; load average 26-28, NOISY; medians of a 256-row block in ms):
+
+| Stage | FP32 sums | int32 sums + pair table |
+| --- | ---: | ---: |
+| Block | 7,663 / 7,668 | 7,081 / 7,030 / 7,137 |
+| Prefill tok/s | 33.2 / 33.6 | 36.2 / 35.9 |
+| Expert stage | 3,991 / 4,029 | 3,578 / 3,525 / 3,600 |
+| Expert device wait | 1,182 / 1,194 | 617 / 623 / 614 |
+| Finite scan + unpack of the launch output | 797 / 746 | 822 / 831 / 841 |
+| Dense input projections | 787 / 751 | 686 / 704 / 697 |
+
+Expert device wait halved. The read of each launch's output did not get cheaper: the finite scan had been the
+first read of those 1.2 MB, and without it the unpack pays for it. The unpack now reads each band front to back
+(0.14-0.20 ms a launch against 0.20-0.22 for the FP32 copy on cache-cold data, bit-equal values); its profile is
+`gates/prof6`. The grouped launches are now bound by the host work around them: gather, pack, the output read,
+SiTU and the reduce were about 2.0 s of a block in this profile against 0.6 s of device wait.
+
+Failed or dropped on the way:
+
+- Fused prefill groups (`INKLING2_TEST_FUSED_PREFILL_GROUPS=1`): the same speed and mean KL 0.0036 against the
+  two-launch route. They stay off.
+- MachinePipeliner on the column loop: it refuses a minimum II above 27, and with the limit raised finds II 148 for
+  the 172-bundle body. A row-outer loop with separate sum buffers still lands at 38 a step.
+- OpenMP regions around the int pack and unpack: on the loaded machine a parallel region cost 0.8-2.0 ms against
+  0.15 ms serial. Both are single-threaded, as the FP32 path.
+- A profiler staging defect cost several hours: `stage.py` replaced an indented `unpack_grouped_output(` call under
+  an `else`, so the profiled bridge ran the FP32 unpack over int32 sums and reported non-finite activations. The
+  kernels were right. The replacement is anchored at the line start now.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools
@@ -5664,8 +5787,8 @@ worktree files and left 10 ignored build outputs outside the audited source tree
 | Gate | Current evidence | Remaining work |
 | --- | --- | --- |
 | Block prefill | Phlegm selected 256-token layer-major blocks with IQ4_NL and Q8_0 experts, relative attention, and Q8 dense projections on the NPU. The 8,225-token comparison checked 32 full blocks and a 33-token tail. The 131K recall completed 512 blocks with zero host attention fallbacks. Linux (Strix Halo): 32K and 131K recall through `phlegm serve` on the block route | Repeat the route checks on the release bundle |
-| Near-optimal prefill and decode | Decode reads about 3.78 GB of weights a token; on Linux its 179 ms of device wait is 21 GB/s in NPU power mode `default` (Strix Point: 35 GB/s). Host work left a token: controller ~20 ms, K/V ~13 ms after the resident K/V buffers, route ~4 ms. A 256-row prefill block is 6.6-6.8 s: expert device wait 1.78 s against a 1.4 s DMA floor, about 1.9 s of host work around the grouped launches, dense 1.09 s, attention 0.60 s. Linux development sweep 35.9-51.8 tok/s prefill, 3.45-4.71 tok/s decode (NOISY) | Done for the bar: profiled, decode at the DMA rate, what is left named. Further work: measure in NPU power mode `performance` (needs root), cut the host work around grouped prefill launches |
-| Real context | `phlegm serve` passed all three depths at 8K, 32K and 131K on the baseline. The packed-key candidate returned the exact 90% needle at 131K with 89 min 27 s of profiled prefill, no host attention fallback, and zero power or PCI context events. Linux: 32K at 50% depth (`ZIRCON-7429`, 542 s) and 131K at 90% depth (`ONYX-7549`, 128,981 prompt tokens, 2,533 s for the request) exact | Measure 1M Phlegm memory, prefill, and recall (about 20 h of prefill at the fitted block cost) |
+| Near-optimal prefill and decode | Decode reads about 3.78 GB of weights a token; on Linux its 179 ms of device wait is 21 GB/s in NPU power mode `default` (Strix Point: 35 GB/s). Host work left a token: controller ~20 ms, K/V ~13 ms after the resident K/V buffers, route ~4 ms. A 256-row prefill block is 6.6-6.8 s: expert device wait 1.78 s against a 1.4 s DMA floor, about 1.9 s of host work around the grouped launches, dense 1.09 s, attention 0.60 s. Linux development sweep 35.9-51.8 tok/s prefill, 3.45-4.71 tok/s decode (NOISY). 2026-11-27: int32 sums and the pair IQ4_NL table halve the expert device wait (1.19 to 0.62 s a block; +8% prefill at 1,536 tokens); a quantized K/V cache takes decode at a padded 262K context from 1,234 to 845 (8/8) or 774 ms (4/4) | Done for the bar: profiled, decode at the DMA rate, what is left named. Further work: measure in NPU power mode `performance` (needs root); the host work around grouped prefill launches (about 2 s a block) now bounds them; long-context decode still pays for zero bias bytes and 4,096-key launches |
+| Real context | `phlegm serve` passed all three depths at 8K, 32K and 131K on the baseline. The packed-key candidate returned the exact 90% needle at 131K with 89 min 27 s of profiled prefill, no host attention fallback, and zero power or PCI context events. Linux: 32K at 50% depth (`ZIRCON-7429`, 542 s), 131K at 90% depth (`ONYX-7549`, 128,981 prompt tokens, 2,533 s for the request) and 262K at 90% depth (`ZIRCON-4566`, 256,016 prompt tokens, 9,535 s) exact | Measure 1M Phlegm memory, prefill, and recall (18-39 h of prefill extrapolated from the 131K and 262K block costs; the quantized K/V cache and a faster old-key prefill term come first) |
 | NPU coverage | Routed experts, relative-position attention, dense attention projections (block and singleton), the prefill loop controller and Q8 logits run on the NPU. Host stages named in the Linux section: decode controller (~20 ms), K/V packing (~13 ms), routing (~4 ms); prefill SiTU, gather, reduce and grouped-launch packing (~1.9 s a 256-row block) | Prefill SiTU on the NPU (open item 3); decode controller has no room in the singleton image |
 | Speculative decoding | DSpark and prompt lookup are bit-equal to direct decode (partial accept 30 of 30 on Linux; 18 of 18 forced-acceptance cases on Strix Point). After the cheaper verify (`3485bfa`: 2/4/8 rows 304/514/957 ms against 190-207 ms decode), the Linux survey over six prompts gave DSpark -8% to +17% wall (tokens a cycle 1.37-2.76) and prompt lookup slower on all six. Measured reason: each extra verify row costs ~0.6 decode tokens because the routed experts (8 of 128) differ per token and decode is weight-DMA-bound | Shipped opt-in, off by default; multi-token separate-input dense launches would move the break-even down |
 | Quantized GGUF | ggml-org IQ4_NL with late Q8_0 layers has mean KL 0.006193 and 96.288% top-ID agreement on the 8K BF16 WikiText comparison. All three quants and Phlegm NPU IQ4_NL matched all 48 BF16 ARC choices. Unsloth had lower WikiText KL and needs native NVFP4 block and decode kernels | Keep the audited IQ4_NL candidate for the release evidence |

@@ -100,6 +100,8 @@ struct Stream {
 struct Pool {
     xrt::bo bo;
     std::bitset<experts> packed;
+    // block_layout::scale_shift of each packed expert, for the integer sums of grouped prefill.
+    std::array<int16_t, experts> shift{};
 };
 
 struct CompactStream {
@@ -334,6 +336,28 @@ constexpr size_t query_bytes = 128 + 2 * query_words * sizeof(uint16_t);
 constexpr size_t matrix_words = key_rows * dim, strip_words = relative_dim * strip;
 constexpr size_t key_words = 2 * (matrix_words + strip_words);
 constexpr size_t result_values = query_rows * (dim + 2);
+// Quantized K/V cache (manifest kv_cache inkling2-kvq-v1): the decode and verify chunk record holds K and V
+// codes (int8, or signed nibbles at 4 bits), a BF16 scale per 32 dims of each key for K then V, and the FP32
+// row bias, padded to whole 1,280-byte frames. relative_attention.cc documents the layouts.
+constexpr size_t q8_scale_blocks = 4, q8_scale_dims = dim / q8_scale_blocks, q8_frame = 1280;
+constexpr size_t q8_query_at = 128, q8_query_scale_at = q8_query_at + 2 * 16 * 32 * sizeof(int16_t);
+constexpr size_t q8_rows = 8;
+
+struct KvRecord {
+    int key_bits = 0, value_bits = 0;   // 0: BF16 words
+    constexpr bool q8() const { return key_bits != 0; }
+    constexpr size_t value_at() const { return key_rows * dim * static_cast<size_t>(key_bits) / 8; }
+    constexpr size_t k_scale_at() const { return value_at() + key_rows * dim * static_cast<size_t>(value_bits) / 8; }
+    constexpr size_t v_scale_at() const { return k_scale_at() + q8_scale_blocks * key_rows * 2; }
+    constexpr size_t bias_at() const {
+        return q8() ? v_scale_at() + q8_scale_blocks * key_rows * 2 : 2 * matrix_words * sizeof(uint16_t);
+    }
+    constexpr size_t bytes() const {
+        return q8() ? (bias_at() + q8_rows * 3 * key_rows * sizeof(float) + q8_frame - 1) / q8_frame * q8_frame
+                    : key_words * sizeof(uint16_t);
+    }
+};
+static_assert(KvRecord{8, 8}.bytes() == 12800 && KvRecord{4, 8}.bytes() == 10240 && KvRecord{4, 4}.bytes() == 7680);
 constexpr size_t shared_rows = 4, shared_frame = 4 * block_layout::tile_n;
 constexpr size_t shared_frames = (result_values + shared_frame - 1) / shared_frame;
 constexpr size_t shared_output_column = shared_rows * shared_frame * shared_frames;
@@ -373,8 +397,42 @@ void pack_query(const Inkling2AttentionView& view, size_t token, size_t rows, co
     }
 }
 
+// Row queries of a Q8 K/V image: int16 Q with one power-of-two scale per row, and the sinks.
+void pack_query_q8(const Inkling2AttentionView& view, size_t token, size_t rows, const QueryHeader& header,
+                   uint8_t* dst, size_t stride, size_t rows_per_column) {
+    constexpr float scale = 0.08838834764831844f; // 1/sqrt(128)
+    std::memset(dst, 0, kv_heads * rows_per_column * stride);
+    for (size_t head = 0; head < heads; ++head) {
+        auto* record = query_record(dst, head, stride, rows_per_column);
+        QueryHeader own = header;
+        own[5] = static_cast<int32_t>(head % group);
+        std::memcpy(record, own.data(), sizeof(own));
+        auto* sinks = reinterpret_cast<float*>(record + 64);
+        auto* codes = reinterpret_cast<int16_t*>(record + q8_query_at);
+        auto* scales = reinterpret_cast<float*>(record + q8_query_scale_at);
+        for (size_t row = 0; row < rows; ++row) {
+            const size_t at = (token + row) * heads + head;
+            const float* q = view.query + at * dim;
+            sinks[row] = view.sinks[at];
+            float peak = 0;
+            for (size_t d = 0; d < dim; ++d) peak = std::max(peak, std::fabs(q[d]));
+            peak *= scale;
+            if (!(peak > 0) || !std::isfinite(peak)) continue;
+            int exponent;
+            std::frexp(peak, &exponent);
+            const float up = std::ldexp(scale, 15 - exponent);
+            scales[row] = std::ldexp(1.0f, exponent - 15);
+            auto* tile = codes + row / 4 * 16 * 32 + row % 4 * 8;
+            for (size_t d = 0; d < dim; ++d)
+                tile[d / 8 * 32 + d % 8] =
+                    static_cast<int16_t>(std::clamp(std::nearbyint(q[d] * up), -32767.0f, 32767.0f));
+        }
+    }
+}
+
 template <bool Shared>
-void merge_attention_tile(const float* partial, size_t token, size_t rows, float* out, float* peaks, float* masses) {
+void merge_attention_tile(const float* partial, size_t token, size_t rows, float* out, float* peaks, float* masses,
+                          bool q8 = false) {
     static_assert(shared_frame % dim == 0);
     constexpr size_t state_offset = query_rows * dim;
     static_assert(state_offset % shared_frame + query_rows * 2 <= shared_frame);
@@ -397,9 +455,18 @@ void merge_attention_tile(const float* partial, size_t token, size_t rows, float
             const float old_scale = masses[lane] ? std::exp(peaks[lane] - merged) : 0.0f;
             const float new_scale = std::exp(peak - merged);
             auto* dest = out + lane * dim;
-            const auto* numerator = result_at(row * dim);
-            for (size_t d = 0; d < dim; ++d)
-                dest[d] = old_scale * dest[d] + new_scale * numerator[d];
+            if (q8) {
+                // Sums [row tile][d tile][4 rows x 8 d].
+                for (size_t d = 0; d < dim; d += 8) {
+                    const auto* numerator = result_at((row / 4 * 16 + d / 8) * 32 + row % 4 * 8);
+                    for (size_t j = 0; j < 8; ++j)
+                        dest[d + j] = old_scale * dest[d + j] + new_scale * numerator[j];
+                }
+            } else {
+                const auto* numerator = result_at(row * dim);
+                for (size_t d = 0; d < dim; ++d)
+                    dest[d] = old_scale * dest[d] + new_scale * numerator[d];
+            }
             peaks[lane] = merged;
             masses[lane] = old_scale * masses[lane] + new_scale * mass;
         }
@@ -619,13 +686,87 @@ inline void pack_kv_slot(const Inkling2AttentionView& view, size_t key, size_t e
     for (size_t d = 0; d < dim; ++d) keys_t[d * key_rows + j] = k[index + d];
 }
 
+// Code `at` of a K or V plane: an int8, or at 4 bits a signed nibble, the even code in the low half of its byte.
+inline void put_code(uint8_t* plane, size_t at, int bits, long code) {
+    if (bits == 8) {
+        plane[at] = static_cast<uint8_t>(static_cast<int8_t>(code));
+        return;
+    }
+    const unsigned shift = (at & 1) * 4;
+    plane[at / 2] = static_cast<uint8_t>((plane[at / 2] & ~(15u << shift)) | ((static_cast<unsigned long>(code) & 15u) << shift));
+}
+
+// One key slot of a quantized record: the codes of K (keys as lanes) and V, and their four scales each. A
+// cached or pending word is the BF16 rounding of code * scale (inkling2_host.cpp encode_kv), so the division
+// recovers the code. Keys at or past end are zero.
+inline void pack_kv_slot_q8(const Inkling2AttentionView& view, size_t key, size_t end, size_t head, size_t j,
+                            uint8_t* block, KvRecord record) {
+    auto* k_codes = block;
+    auto* v_codes = block + record.value_at();
+    auto* k_scales = reinterpret_cast<uint16_t*>(block + record.k_scale_at());
+    auto* v_scales = reinterpret_cast<uint16_t*>(block + record.v_scale_at());
+    const size_t key_tile = j / 8, lane = j % 8;
+    if (key >= end) {
+        for (size_t b = 0; b < q8_scale_blocks; ++b) k_scales[b * key_rows + j] = v_scales[b * key_rows + j] = 0;
+        for (size_t d = 0; d < dim; ++d) {
+            put_code(k_codes, (key_tile * 16 + d / 8) * 64 + d % 8 * 8 + lane, record.key_bits, 0);
+            put_code(v_codes, (d / 8 * 4 + key_tile) * 64 + lane * 8 + d % 8, record.value_bits, 0);
+        }
+        return;
+    }
+    const uint16_t *k = view.pending_key, *v = view.pending_value;
+    const uint16_t *ks = view.pending_key_scale, *vs = view.pending_value_scale;
+    size_t index;
+    if (key < view.position) {
+        k = view.cached_key;
+        v = view.cached_value;
+        ks = view.cached_key_scale;
+        vs = view.cached_value_scale;
+        index = view.ring ? key % view.ring : key;
+    } else {
+        index = key - view.position;
+    }
+    const size_t scale_at = index * (kv_width / q8_scale_dims) + head * q8_scale_blocks;
+    index = index * kv_width + head * dim;
+    for (size_t b = 0; b < q8_scale_blocks; ++b) {
+        k_scales[b * key_rows + j] = ks[scale_at + b];
+        v_scales[b * key_rows + j] = vs[scale_at + b];
+        const float k_scale = bf16_to_f32(ks[scale_at + b]), v_scale = bf16_to_f32(vs[scale_at + b]);
+        const float k_inv = k_scale > 0 ? 1.0f / k_scale : 0.0f, v_inv = v_scale > 0 ? 1.0f / v_scale : 0.0f;
+        for (size_t d = b * q8_scale_dims; d < (b + 1) * q8_scale_dims; ++d) {
+            put_code(k_codes, (key_tile * 16 + d / 8) * 64 + d % 8 * 8 + lane, record.key_bits,
+                     std::lrint(bf16_to_f32(k[index + d]) * k_inv));
+            put_code(v_codes, (d / 8 * 4 + key_tile) * 64 + lane * 8 + d % 8, record.value_bits,
+                     std::lrint(bf16_to_f32(v[index + d]) * v_inv));
+        }
+    }
+}
+
+void pack_kv_rows_q8(const Inkling2AttentionView& view, size_t query, size_t rows, size_t first, size_t end,
+                     size_t chunks, uint8_t* dst, KvRecord record) {
+    const size_t used = used_chunks(first, end);
+#pragma omp parallel for schedule(static)
+    for (long long item = 0; item < static_cast<long long>(used * kv_heads); ++item) {
+        const size_t chunk = static_cast<size_t>(item) / kv_heads, head = static_cast<size_t>(item) % kv_heads;
+        const size_t at = first + chunk * key_rows;
+        auto* block = dst + (head * chunks + chunk) * record.bytes();
+        for (size_t j = 0; j < key_rows; ++j) pack_kv_slot_q8(view, at + j, end, head, j, block, record);
+        pack_row_bias(view, query, rows, at, end, head, reinterpret_cast<float*>(block + record.bias_at()));
+    }
+}
+
 // Decode and verify kept in a resident K/V buffer: committed keys are packed once, and only keys at or past
 // the committed end, the pending rows and the bias of non-static chunks are rewritten. A static chunk lies more
 // than the relative extent before every query of a full-attention visit, so its bias is 0 for every row and
 // stays 0. Returns the first chunk this call changed (used when nothing changed). Every byte the kernel reads
 // equals what pack_kv_rows writes for the same call.
 size_t pack_kv_rows_resident(const Inkling2AttentionView& view, size_t query, size_t rows, size_t first, size_t end,
-                             size_t chunks, uint16_t* dst, size_t& packed, size_t& static_chunks, size_t max_rows) {
+                             size_t chunks, uint8_t* dst, size_t& packed, size_t& static_chunks, size_t max_rows,
+                             KvRecord record) {
+    const auto block_at = [&](size_t head, size_t chunk) { return dst + (head * chunks + chunk) * record.bytes(); };
+    const auto bias_at = [&](size_t head, size_t chunk) {
+        return reinterpret_cast<float*>(block_at(head, chunk) + record.bias_at());
+    };
     const size_t used = used_chunks(first, end);
     const size_t committed = std::min(std::max(view.position, first), end) - first;
     const size_t start = std::min(packed, committed);
@@ -639,13 +780,13 @@ size_t pack_kv_rows_resident(const Inkling2AttentionView& view, size_t query, si
     };
     if (!start) {
         // A new tile: the vectorized full pack, then zero every row of the static chunks' bias.
-        pack_kv_rows(view, query, rows, first, end, chunks, dst);
+        if (record.q8()) pack_kv_rows_q8(view, query, rows, first, end, chunks, dst, record);
+        else pack_kv_rows(view, query, rows, first, end, chunks, reinterpret_cast<uint16_t*>(dst));
         packed = committed;
         static_chunks = settle(0);
         for (size_t chunk = 0; chunk < static_chunks; ++chunk)
             for (size_t head = 0; head < kv_heads; ++head)
-                std::fill_n(reinterpret_cast<float*>(dst + (head * chunks + chunk) * key_words + 2 * matrix_words),
-                            max_rows * group * key_rows, 0.0f);
+                std::fill_n(bias_at(head, chunk), max_rows * group * key_rows, 0.0f);
         return 0;
     }
     size_t lowest = std::min(static_chunks, start / key_rows);
@@ -653,8 +794,9 @@ size_t pack_kv_rows_resident(const Inkling2AttentionView& view, size_t query, si
 #pragma omp parallel for schedule(static) if ((used * key_rows - start) * kv_heads >= 4096)
     for (long long item = 0; item < static_cast<long long>((used * key_rows - start) * kv_heads); ++item) {
         const size_t slot = start + static_cast<size_t>(item) / kv_heads, head = static_cast<size_t>(item) % kv_heads;
-        pack_kv_slot(view, first + slot, end, head, slot % key_rows,
-                     dst + (head * chunks + slot / key_rows) * key_words);
+        auto* block = block_at(head, slot / key_rows);
+        if (record.q8()) pack_kv_slot_q8(view, first + slot, end, head, slot % key_rows, block, record);
+        else pack_kv_slot(view, first + slot, end, head, slot % key_rows, reinterpret_cast<uint16_t*>(block));
     }
     packed = committed;
     const size_t fixed = settle(static_chunks);
@@ -663,7 +805,7 @@ size_t pack_kv_rows_resident(const Inkling2AttentionView& view, size_t query, si
     for (long long item = 0; item < static_cast<long long>(live * kv_heads); ++item) {
         const size_t chunk = static_chunks + static_cast<size_t>(item) / kv_heads;
         const size_t head = static_cast<size_t>(item) % kv_heads;
-        auto* bias = reinterpret_cast<float*>(dst + (head * chunks + chunk) * key_words + 2 * matrix_words);
+        auto* bias = bias_at(head, chunk);
         if (chunk < fixed) std::fill_n(bias, max_rows * group * key_rows, 0.0f);
         else pack_row_bias(view, query, rows, first + chunk * key_rows, end, head, bias);
     }
@@ -677,10 +819,10 @@ struct Tier {
     xrt::bo insts;
 
     Tier(xrt::device& device, uint32_t dma_group, const std::filesystem::path& path, size_t capacity,
-         size_t query_column, size_t output_column)
+         size_t query_column, size_t output_column, size_t record_bytes)
         : chunks(capacity) {
         const auto words = read_stream(path);
-        const std::array<size_t, 3> per_column{query_column, chunks * key_words * sizeof(uint16_t),
+        const std::array<size_t, 3> per_column{query_column, chunks * record_bytes,
                                                output_column * sizeof(float)};
         std::array<size_t, 3> covered{};
         size_t bd = 0;
@@ -718,8 +860,11 @@ struct Attention {
     std::vector<uint8_t> packed_queries;
     std::array<std::vector<uint16_t>, layers> table;
 
+    KvRecord record;
+
     Attention(xrt::device& device, const std::filesystem::path& root, const std::vector<size_t>& chunks,
-              const DecodeFormats* decode, bool unified) : shared(decode != nullptr), singleton(unified) {
+              const DecodeFormats* decode, bool unified, KvRecord format)
+        : shared(decode != nullptr), singleton(unified), record(format) {
         if (!shared) {
             const xrt::xclbin image((root / "relative-attention.xclbin").string());
             context = xrt::hw_context(device, device.register_xclbin(image));
@@ -741,7 +886,8 @@ struct Attention {
             const size_t query_column = mode.stride * mode.rows_per_column;
             for (size_t n : chunks) {
                 const auto stream = prefix + "attention-" + std::to_string(n) + ".bin";
-                mode.tiers.emplace_back(device, mode.kernel.group_id(1), root / stream, n, query_column, mode.output_column);
+                mode.tiers.emplace_back(device, mode.kernel.group_id(1), root / stream, n, query_column,
+                                        mode.output_column, record.bytes());
             }
             q_bytes = std::max(q_bytes, kv_heads * query_column);
             out_values = std::max(out_values, kv_heads * mode.output_column);
@@ -1068,6 +1214,8 @@ struct Dense {
     xrt::kernel kernel;
     std::vector<CompactStream> streams;
     std::array<std::array<xrt::bo, Count>, layers> weights;
+    // block_layout::scale_shift of each packed tensor, for integer sums.
+    std::array<std::array<int, Count>, layers> shifts{};
     std::vector<float> unpacked = std::vector<float>(rows * shapes.front().outputs);
 
     Dense(xrt::device& device, const std::filesystem::path& root) {
@@ -1228,6 +1376,10 @@ public:
         if (grouped_prefill) {
             grouped_rows_ = info.at("grouped_block_rows").get<size_t>();
             if (grouped_rows_ != block_layout::tile_m) fail("unsupported grouped expert block row count");
+            if (const auto sums = info.find("prefill_expert_sums"); sums != info.end()) {
+                if (*sums != "int32-pair-shift-v1") fail("unsupported grouped expert sums");
+                prefill_int_sums_ = true;
+            }
         } else if (block) {
             block_rows_ = info.at("block_rows").get<size_t>();
             if (block_rows_ != 16 && block_rows_ != 32 && block_rows_ != 64)
@@ -1312,6 +1464,10 @@ public:
             if (dense) {
                 if (info.at("dense_q8_format") != "split-scale" || contexts.at("dense-q8") != "dense-q8.xclbin")
                     fail("invalid dense projection format or image path");
+                if (const auto sums = info.find("prefill_dense_sums"); sums != info.end()) {
+                    if (*sums != "int32-pair-shift-v1") fail("unsupported dense projection sums");
+                    dense_int_sums_ = true;
+                }
                 for (const auto& shape : dense_layout::shapes)
                     if (kernels.at(shape.name).at("insts") != std::string(shape.name) + ".bin")
                         fail("invalid dense projection stream path");
@@ -1320,10 +1476,22 @@ public:
         shared_prefill_q8_ = info.value("shared_prefill_q8", false);
         if (shared_prefill_q8_ && (!info.contains("singleton_decode") || !grouped_rows_ || block_rows_))
             fail("shared grouped Q8 needs grouped prefill and singleton decode");
+        if (info.contains("kv_cache") && !info.contains("singleton_decode"))
+            fail("a quantized K/V cache needs singleton decode");
         if (info.contains("singleton_decode")) {
             if (abi != "inkling2-routed-v11" || !aligned_chunks_)
                 fail("singleton decode requires an aligned v11 bundle");
             singleton_ = std::make_unique<SingletonDecode>(device_, root_, info.at("singleton_decode"), attention_tiers);
+            if (const auto kv = info.find("kv_cache"); kv != info.end()) {
+                // The singleton image then has the row kernel only, with int8 K/V codes and BF16 scales.
+                const int key_bits = kv->value("key_bits", 0), value_bits = kv->value("value_bits", 0);
+                if (kv->value("format", std::string()) != "inkling2-kvq-v1" || kv->size() != 4 ||
+                    (key_bits != 4 && key_bits != 8) || (value_bits != 4 && value_bits != 8) ||
+                    kv->value("scale_block", size_t{0}) != attention_layout::q8_scale_dims ||
+                    !decode_attention_ || retire_wide_keys_)
+                    fail("unsupported K/V cache format");
+                kv_record_ = {key_bits, value_bits};
+            }
             paired_gate_up_ = !singleton_->fused.empty();
             grouped_fused_ = info.value("prefill_fused_experts", false);
             if (grouped_fused_ && (!paired_gate_up_ || !grouped_rows_))
@@ -1353,7 +1521,8 @@ public:
         }
         if (relative_attention) {
             attention_ = std::make_unique<attention_layout::Attention>(device_, root_, attention_tiers,
-                                                                    shared_attention ? &decode_formats_ : nullptr, singleton_ != nullptr);
+                                                                    shared_attention ? &decode_formats_ : nullptr, singleton_ != nullptr,
+                                                                    kv_record_);
         }
         if (head) head_ = std::make_unique<Head>(device_, root, "head", 1);
         if (dense) dense_ = std::make_unique<dense_layout::Dense>(device_, root);
@@ -1456,9 +1625,20 @@ public:
         for (size_t slot = 0; slot < slots; ++slot) {
             if (counts[slot]) pack_compact_expert(pool, stream, file, tensor, iq4, cols, ids[slot], split);
             else ids[slot] = ids.front();
-            block_layout::pack_input(input + slot * grouped_rows_ * cols, counts[slot], tile_m, cols,
-                                     activation + slot * a_bytes);
         }
+        if (prefill_int_sums_) {
+            for (size_t slot = 0; slot < slots; ++slot) {
+                lane.weight_shifts[slot] = pool.shift[ids[slot]];
+                block_layout::pack_input_rows(input + slot * grouped_rows_ * cols, counts[slot], block_layout::tile_m,
+                                              cols, lane.weight_shifts[slot], activation + slot * a_bytes,
+                                              lane.row_shifts.data() + slot * block_layout::tile_m);
+            }
+        } else {
+            for (size_t slot = 0; slot < slots; ++slot)
+                block_layout::pack_input(input + slot * grouped_rows_ * cols, counts[slot], tile_m, cols,
+                                         activation + slot * a_bytes);
+        }
+        lane.int_sums = prefill_int_sums_;
         lane.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, slots * a_bytes, 0);
         // The stream takes these expert addresses in launch(), between launches.
         lane.patch = &stream;
@@ -1487,9 +1667,15 @@ public:
 
     void read_grouped(bool down, size_t index, const ExpertRows& counts, float* output) override {
         if (index > 1) fail("invalid overlapped expert lane");
-        const float* result = fetch(lanes_[(down ? 2 : 0) + index]);
-        block_layout::unpack_grouped_output(result, counts.data(), slots, grouped_rows_, decode_core_rows_, width,
-                                            output, paired_gate_up_ && !down);
+        auto& lane = lanes_[(down ? 2 : 0) + index];
+        const float* result = fetch(lane);
+        if (lane.int_sums)
+            block_layout::unpack_grouped_sums(result, counts.data(), slots, decode_core_rows_, width,
+                                              lane.row_shifts.data(), lane.weight_shifts.data(), output,
+                                              paired_gate_up_ && !down);
+        else
+            block_layout::unpack_grouped_output(result, counts.data(), slots, grouped_rows_, decode_core_rows_, width,
+                                                output, paired_gate_up_ && !down);
     }
 
     bool grouped_routed(const GgufFile& gate_up_file, const std::string& gate_up, const GgufFile& down_file,
@@ -1554,6 +1740,7 @@ public:
         lane.floats = slots * grouped_rows_ * width;
         lane.tensor = "fused experts " + down;
         lane.expert = true;
+        lane.int_sums = false;
         lane.staged = true;
     }
 
@@ -1569,6 +1756,7 @@ public:
     size_t grouped_block_rows() const override { return grouped_rows_; }
     bool dense_attention_available() const override { return dense_ != nullptr; }
     bool singleton_attention_available() const override { return singleton_ != nullptr; }
+    std::array<int, 2> kv_cache_bits() const override { return {kv_record_.key_bits, kv_record_.value_bits}; }
     bool aligned_attention_chunks() const override { return aligned_chunks_; }
 
     void reset_attention_cache(uint64_t sequence) noexcept override {
@@ -1698,9 +1886,12 @@ public:
         const size_t shared_end = !view.window && view.rows > query_rows ? old_keys / tier_keys * tier_keys : 0;
         const size_t wide_end = project_wide_old(view, shared_end, out.data(), peaks.data(), masses.data());
         auto* query = attn.query.map<uint8_t*>();
+        // A Q8 K/V image has row mode only: every block goes through it, at most decode_rows rows a dispatch.
+        const bool q8 = attn.record.q8();
+        const size_t group_rows = q8 ? decode_rows : query_rows;
         // A query group's BF16 payload is independent of the K/V tier. With interleaved
         // groups, retain each packed payload on the host and write the tier header on use.
-        if (shared_end) {
+        if (shared_end && !q8) {
             attn.packed_queries.resize((view.rows + query_rows - 1) / query_rows * query_size);
             for (size_t token = 0; token < view.rows; token += query_rows)
                 pack_query(view, token, std::min(query_rows, view.rows - token), {},
@@ -1709,14 +1900,17 @@ public:
         }
         size_t resident_query = view.rows;
         // Single-tile decode and verify use the keys-as-lanes kernel mode.
-        const bool row_mode = decode_attention_ && aligned_chunks_ && attn.shared && view.rows <= decode_rows &&
-                              !(wide_old_ && wide_old_->packed_keys.has_retired());
-        const auto upload_keys = [&](size_t position, size_t first, size_t last, const Tier& tier) -> xrt::bo& {
-            const size_t used = used_chunks(first, last), bytes = key_words * sizeof(uint16_t);
+        const bool row_mode = q8 || (decode_attention_ && aligned_chunks_ && attn.shared && view.rows <= decode_rows &&
+                                     !(wide_old_ && wide_old_->packed_keys.has_retired()));
+        if (q8 && wide_old_ && wide_old_->packed_keys.has_retired())
+            fail("a Q8 K/V cache cannot read retired attention keys");
+        const auto upload_keys = [&](size_t position, size_t rows, size_t first, size_t last,
+                                     const Tier& tier) -> xrt::bo& {
+            const size_t used = used_chunks(first, last), bytes = attn.record.bytes();
             if (auto* tile = row_mode ? resident_tile(view, first, tier_keys, tier) : nullptr) {
-                const size_t lowest = pack_kv_rows_resident(view, position, view.rows, first, last, tier.chunks,
-                                                            tile->bo.map<uint16_t*>(), tile->packed, tile->fixed,
-                                                            decode_rows);
+                const size_t lowest = pack_kv_rows_resident(view, position, rows, first, last, tier.chunks,
+                                                            tile->bo.map<uint8_t*>(), tile->packed, tile->fixed,
+                                                            decode_rows, attn.record);
                 if (lowest < used) {
                     if (!lowest && used == tier.chunks) tile->bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, kv_heads * used * bytes, 0);
                     else for (size_t head = 0; head < kv_heads; ++head)
@@ -1726,7 +1920,8 @@ public:
                 return tile->bo;
             }
             const auto* archive = wide_old_ && wide_old_->packed_keys.has_retired() ? &wide_old_->packed_keys : nullptr;
-            if (row_mode) pack_kv_rows(view, position, view.rows, first, last, tier.chunks, attn.kv.map<uint16_t*>());
+            if (q8) pack_kv_rows_q8(view, position, rows, first, last, tier.chunks, attn.kv.map<uint8_t*>(), attn.record);
+            else if (row_mode) pack_kv_rows(view, position, rows, first, last, tier.chunks, attn.kv.map<uint16_t*>());
             else pack_kv(view, table, position, first, last, tier.chunks, attn.kv.map<uint16_t*>(), archive);
             if (used == tier.chunks) attn.kv.sync(XCL_BO_SYNC_BO_TO_DEVICE, kv_heads * used * bytes, 0);
             else for (size_t head = 0; head < kv_heads; ++head)
@@ -1738,7 +1933,9 @@ public:
             const QueryHeader header{static_cast<int32_t>(view.position + token), static_cast<int32_t>(first),
                                      static_cast<int32_t>(last), static_cast<int32_t>(view.window), sink,
                                      0, row_mode ? static_cast<int32_t>(rows) : 0, aligned_chunks_};
-            if (resident_query != token && !shared_end) {
+            if (q8) {
+                pack_query_q8(view, token, rows, header, query, mode.stride, mode.rows_per_column);
+            } else if (resident_query != token && !shared_end) {
                 pack_query(view, token, rows, header, query, mode.stride, mode.rows_per_column);
             } else {
                 if (resident_query != token)
@@ -1754,7 +1951,8 @@ public:
             attn.query.sync(XCL_BO_SYNC_BO_TO_DEVICE, query_size, 0);
             const auto* partial = dispatch(mode.kernel, tier.insts, tier.count, attn.query, kv, attn.result,
                                            kv_heads * mode.output_column, "relative attention");
-            if (attn.shared) merge_attention_tile<true>(partial, token, rows, out.data(), peaks.data(), masses.data());
+            if (attn.shared)
+                merge_attention_tile<true>(partial, token, rows, out.data(), peaks.data(), masses.data(), q8);
             else merge_attention_tile<false>(partial, token, rows, out.data(), peaks.data(), masses.data());
         };
 
@@ -1764,12 +1962,16 @@ public:
         for (size_t first = wide_end; first < shared_end; first += tier_keys) {
             const size_t last = first + tier_keys;
             const auto& tier = mode.tiers.back();
-            const auto& kv = upload_keys(view.position, first, last, tier);
-            for (size_t token = 0; token < view.rows; token += query_rows)
-                attend_tile(token, std::min(query_rows, view.rows - token), first, last, first == 0, tier, kv);
+            const xrt::bo* kv = q8 ? nullptr : &upload_keys(view.position, view.rows, first, last, tier);
+            for (size_t token = 0; token < view.rows; token += group_rows) {
+                const size_t rows = std::min(group_rows, view.rows - token);
+                // The row bias of a Q8 record belongs to the group.
+                if (q8) kv = &upload_keys(view.position + token, rows, first, last, tier);
+                attend_tile(token, rows, first, last, first == 0, tier, *kv);
+            }
         }
-        for (size_t token = 0; token < view.rows; token += query_rows) {
-            const size_t rows = std::min(query_rows, view.rows - token);
+        for (size_t token = 0; token < view.rows; token += group_rows) {
+            const size_t rows = std::min(group_rows, view.rows - token);
             const size_t position = view.position + token, end = position + rows;
             const size_t visible_first = view.window && position + 1 > view.window ? position + 1 - view.window : 0;
             const size_t first_key = aligned_chunks_ ? visible_first / key_rows * key_rows : visible_first;
@@ -1778,7 +1980,7 @@ public:
                 const size_t chunks = (last - first + key_rows - 1) / key_rows;
                 const auto& tier = *std::lower_bound(mode.tiers.begin(), mode.tiers.end(), chunks,
                     [](const Tier& t, size_t n) { return t.chunks < n; });
-                const auto& kv = upload_keys(position, first, last, tier);
+                const auto& kv = upload_keys(position, rows, first, last, tier);
                 attend_tile(token, rows, first, last, first == first_key, tier, kv);
                 first = last;
             }
@@ -1961,10 +2163,24 @@ private:
             auto packed = xrt::ext::bo(device_, padded_bo(stream.bytes));
             block_layout::pack_weights(raw.data(), false, shape.outputs, shape.inputs, packed.map<uint8_t*>(), true);
             packed.sync(XCL_BO_SYNC_BO_TO_DEVICE, stream.bytes, 0);
+            dense_->shifts[layer][role] = block_layout::scale_shift(raw.data(), false, shape.outputs, shape.inputs);
             weights = std::move(packed);
         }
         const auto name = prefix + shape.name;
         const size_t input_bytes = block_layout::input_bytes(rows, shape.inputs);
+        const bool sums = dense_int_sums_;
+        const int weight_shift = dense_->shifts[layer][role];
+        static_assert(rows <= slots * block_layout::tile_m);
+        // Pack `valid` rows, and unpack a launch's result, in the format of the image.
+        const auto pack = [&](size_t at, size_t valid, uint8_t* to, int* row_shifts) {
+            if (sums) block_layout::pack_input_rows(input + at * shape.inputs, valid, rows, shape.inputs, weight_shift,
+                                                    to, row_shifts);
+            else block_layout::pack_input(input + at * shape.inputs, valid, rows, shape.inputs, to, true);
+        };
+        const auto unpack = [&](const float* result, size_t valid, const int* row_shifts, float* to) {
+            if (sums) block_layout::unpack_output_sums(result, valid, rows, shape.outputs, row_shifts, weight_shift, to);
+            else block_layout::unpack_output(result, valid, rows, shape.outputs, to);
+        };
         if (prefill_overlap_available() && count > rows) {
             // The host packs wave w + 1 and scatters wave w - 1 while wave w runs.
             const size_t waves = (count + rows - 1) / rows;
@@ -1972,8 +2188,7 @@ private:
                 auto& lane = lane_at(wave & 1);
                 if (&lane == overlap_flight_ || lane.done) fail("an overlapped dense lane is still in use");
                 const size_t at = wave * rows;
-                block_layout::pack_input(input + at * shape.inputs, std::min(rows, count - at), rows, shape.inputs,
-                                         lane.input.map<uint8_t*>(), true);
+                pack(at, std::min(rows, count - at), lane.input.map<uint8_t*>(), lane.row_shifts.data());
                 lane.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, input_bytes, 0);
                 lane.patch = nullptr;
                 lane.fused = nullptr;
@@ -1985,6 +2200,7 @@ private:
                 lane.floats = rows * shape.outputs;
                 lane.tensor = name;
                 lane.expert = false;
+                lane.int_sums = sums;
                 lane.staged = true;
             };
             try {
@@ -1995,14 +2211,14 @@ private:
                     settle();
                     if (wave + 1 < waves) launch(lanes_[(wave + 1) & 1]);
                     const size_t at = wave * rows, valid = std::min(rows, count - at);
-                    const float* result = fetch(lanes_[wave & 1]);
+                    auto& done = lanes_[wave & 1];
+                    const float* result = fetch(done);
                     if (parts.size() == 1 && parts.begin()->outputs == shape.outputs) {
-                        block_layout::unpack_output(result, valid, rows, shape.outputs,
-                                                    parts.begin()->dst + at * shape.outputs);
+                        unpack(result, valid, done.row_shifts.data(), parts.begin()->dst + at * shape.outputs);
                         continue;
                     }
                     auto* unpacked = dense_->unpacked.data();
-                    block_layout::unpack_output(result, valid, rows, shape.outputs, unpacked);
+                    unpack(result, valid, done.row_shifts.data(), unpacked);
                     size_t col = 0;
                     for (const auto& part : parts) {
                         for (size_t row = 0; row < valid; ++row)
@@ -2019,16 +2235,17 @@ private:
         }
         for (size_t at = 0; at < count; at += rows) {
             const size_t valid = std::min(rows, count - at);
-            block_layout::pack_input(input + at * shape.inputs, valid, rows, shape.inputs, input_.map<uint8_t*>(), true);
+            std::array<int, rows> row_shifts{};
+            pack(at, valid, input_.map<uint8_t*>(), row_shifts.data());
             input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, input_bytes, 0);
             const auto* result = dispatch(dense_->kernel, stream.instruction, stream.count, weights,
-                                          rows * shape.outputs, name);
+                                          rows * shape.outputs, name, !sums);
             if (parts.size() == 1 && parts.begin()->outputs == shape.outputs) {
-                block_layout::unpack_output(result, valid, rows, shape.outputs, parts.begin()->dst + at * shape.outputs);
+                unpack(result, valid, row_shifts.data(), parts.begin()->dst + at * shape.outputs);
                 continue;
             }
             auto* unpacked = dense_->unpacked.data();
-            block_layout::unpack_output(result, valid, rows, shape.outputs, unpacked);
+            unpack(result, valid, row_shifts.data(), unpacked);
             size_t col = 0;
             for (const auto& part : parts) {
                 for (size_t row = 0; row < valid; ++row)
@@ -2057,6 +2274,9 @@ private:
         block_layout::pack_weights(src + expert * plane_bytes, iq4, width, cols, pool.bo.map<uint8_t*>() + offset,
                                    split_scale, paired_gate_up_ && cols == width);
         pool.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, packed_bytes, offset);
+        if (prefill_int_sums_)
+            pool.shift[expert] = static_cast<int16_t>(
+                block_layout::scale_shift(src + expert * plane_bytes, iq4, width, cols));
         pool.packed.set(expert);
     }
 
@@ -2110,11 +2330,21 @@ private:
         const size_t tile_m = std::max(slot_rows, block_layout::decode_tile_m);
         const size_t a_bytes = block_layout::input_bytes(tile_m, cols);
         auto* activation = input_.map<uint8_t*>();
+        const bool sums = prefill_int_sums_ && slot_rows == block_layout::tile_m;
+        std::array<int, slots * block_layout::tile_m> row_shifts{};
+        std::array<int, slots> weight_shifts{};
         for (size_t slot = 0; slot < slots; ++slot) {
             if (counts[slot]) pack_compact_expert(pool, stream, file, tensor, iq4, cols, ids[slot], split_scale);
             else ids[slot] = ids.front();
-            block_layout::pack_input(input + slot * slot_rows * cols, counts[slot], tile_m, cols,
-                                     activation + slot * a_bytes);
+            if (sums) {
+                weight_shifts[slot] = pool.shift[ids[slot]];
+                block_layout::pack_input_rows(input + slot * slot_rows * cols, counts[slot], slot_rows, cols,
+                                              weight_shifts[slot], activation + slot * a_bytes,
+                                              row_shifts.data() + slot * slot_rows);
+            } else {
+                block_layout::pack_input(input + slot * slot_rows * cols, counts[slot], tile_m, cols,
+                                         activation + slot * a_bytes);
+            }
         }
         input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, slots * a_bytes, 0);
         auto* words = stream.instruction.map<uint32_t*>();
@@ -2122,9 +2352,13 @@ private:
             words[word] = static_cast<uint32_t>(ids[within / stream.bytes] * stream.stride);
         stream.instruction.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         const auto* result = dispatch(format.kernel, stream.instruction, stream.count, pool.bo,
-                                      slots * tile_m * width, tensor);
-        block_layout::unpack_grouped_output(result, counts.data(), slots, slot_rows, decode_core_rows_, width, output,
-                                            paired_gate_up_ && !down);
+                                      slots * tile_m * width, tensor, !sums);
+        if (sums)
+            block_layout::unpack_grouped_sums(result, counts.data(), slots, decode_core_rows_, width, row_shifts.data(),
+                                              weight_shifts.data(), output, paired_gate_up_ && !down);
+        else
+            block_layout::unpack_grouped_output(result, counts.data(), slots, slot_rows, decode_core_rows_, width,
+                                                output, paired_gate_up_ && !down);
     }
 
     // Test-only: per-head relative L2 of attention rows against an FP64 reference (every seventh row).
@@ -2262,7 +2496,7 @@ private:
         if (!view.window && first % tier_keys) return nullptr;
         if (visit.tiles.size() <= index) visit.tiles.resize(index + 1);
         auto& tile = visit.tiles[index];
-        const size_t bytes = padded_bo(kv_heads * tier.chunks * key_words * sizeof(uint16_t));
+        const size_t bytes = padded_bo(kv_heads * tier.chunks * attention_->record.bytes());
         if (tile.bytes < bytes) {
             if (resident_kv_bytes_ - tile.bytes + bytes > resident_kv_budget_) return nullptr;
             tile.bo = xrt::ext::bo(device_, bytes);
@@ -2319,8 +2553,8 @@ private:
     }
 
     const float* dispatch(const xrt::kernel& kernel, const xrt::bo& instruction, size_t count,
-                          const xrt::bo& weights, size_t rows, const std::string& tensor) {
-        return dispatch(kernel, instruction, count, weights, input_, output_, rows, tensor);
+                          const xrt::bo& weights, size_t rows, const std::string& tensor, bool floats = true) {
+        return dispatch(kernel, instruction, count, weights, input_, nullptr, output_, rows, tensor, floats);
     }
 
     const float* dispatch(const xrt::kernel& kernel, const xrt::bo& instruction, size_t count,
@@ -2331,7 +2565,7 @@ private:
 
     const float* dispatch(const xrt::kernel& kernel, const xrt::bo& instruction, size_t count,
                           const xrt::bo& first, const xrt::bo& second, const xrt::bo* third, xrt::bo& output,
-                          size_t rows, const std::string& tensor) {
+                          size_t rows, const std::string& tensor, bool floats = true) {
         xrt::run run(kernel);
         run.set_arg(0, 3);
         run.set_arg(1, instruction);
@@ -2350,7 +2584,8 @@ private:
         output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, rows * sizeof(float), 0);
         NpuExperts::read_fence();
         const auto* result = output.map<const float*>();
-        if (!all_finite(result, rows))
+        // Integer sums have no non-finite pattern.
+        if (floats && !all_finite(result, rows))
             fail("non-finite output from " + tensor);
         failed_ = false;
         return result;
@@ -2383,6 +2618,12 @@ private:
     std::unique_ptr<attention_layout::NearAttention> near_;
     size_t near_chunks_ = 0;
     bool decode_attention_ = false;
+    // Decode and verify rows read K/V codes of these widths with BF16 scales (0: BF16 rows).
+    attention_layout::KvRecord kv_record_;
+    // The separate grouped prefill legs return int32 sums, and this side applies the exponents.
+    bool prefill_int_sums_ = false;
+    // The same for the block dense projections (manifest prefill_dense_sums).
+    bool dense_int_sums_ = false;
     static constexpr size_t decode_rows = 8;
     bool near_bypass_ = false;
     std::unique_ptr<dense_layout::Dense> dense_;
@@ -2417,6 +2658,10 @@ private:
         size_t count = 0, floats = 0;
         std::string tensor;
         bool expert = false, staged = false, done = false, fresh = false;
+        // The launch returns int32 sums (prefill_expert_sums); these are the exponents to apply.
+        bool int_sums = false;
+        std::array<int, slots * block_layout::tile_m> row_shifts{};
+        std::array<int, slots> weight_shifts{};
     };
 
     // The late-readback overlap route and the fused verify groups run on every platform (Windows 2026-11-23,
@@ -2515,7 +2760,8 @@ private:
         if (&lane == overlap_flight_ || !lane.done) fail("an overlapped result is not ready");
         read_back(lane);
         const auto* result = lane.output.map<const float*>();
-        const bool finite = all_finite(result, lane.floats);
+        // Integer sums have no non-finite pattern.
+        const bool finite = lane.int_sums || all_finite(result, lane.floats);
         lane.done = false;
         if (!finite) {
             failed_ = true;

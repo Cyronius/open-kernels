@@ -29,7 +29,8 @@ N, TM, TN, TK, COLS = 2304, 16, 96, 32, 8
 @iron.jit(aiecc_flags=["--dynamic-objFifos", "--alloc-scheme=basic-sequential"])
 def block_expert(w: In, x: In, y: Out, *,
                  k: CompileTime[int], iq4: CompileTime[bool], rows: CompileTime[int],
-                 n: CompileTime[int] = N, split_scale: CompileTime[bool] = False, source_hash: CompileTime[int] = 0):
+                 n: CompileTime[int] = N, split_scale: CompileTime[bool] = False, int_sums: CompileTime[bool] = False,
+                 source_hash: CompileTime[int] = 0):
     if k not in (1152, 2304, 3072) or n not in (1536, 2304, 6912, 9216) or rows not in (1, 2, 4):
         raise ValueError("unsupported Inkling projection shape or core count")
     if iq4 and split_scale:
@@ -50,11 +51,13 @@ def block_expert(w: In, x: In, y: Out, *,
     table_ty = np.ndarray[(32,), np.dtype[np.int16]]
     lookup = np.tile(IQ4_NL_VALUES, 2).astype(np.int16)
     rtp_ty = np.ndarray[(1,), np.dtype[np.int32]]
-    project = ExternalFunction("inkling_block_expert", source_file=str(HERE / "block_expert.cc"),
+    # int_sums: the cores keep int32 sums and the host applies the exponents (block_expert.cc apply_int).
+    project = ExternalFunction("inkling_block_expert_int" if int_sums else "inkling_block_expert",
+                               source_file=str(HERE / "block_expert.cc"),
                                arg_types=[a_ty, b_ty, table_ty, table_ty, c_ty, np.int32],
                                include_dirs=include_dirs(),
                                compile_flags=[os.environ.get("INKLING2_EXPERT_OPT", "-O2"), f"-DIQ4_WEIGHTS={int(iq4)}",
-                                              f"-DSPLIT_SCALE={int(split_scale)}",
+                                              f"-DSPLIT_SCALE={int(split_scale)}", f"-DEXPERT_INT_SUMS={int(int_sums)}",
                                               f"-DEXPERT_ROW_UNROLL={os.environ.get('INKLING2_EXPERT_UNROLL', 1)}"])
 
     a_ddr = [ObjectFifo(a_ty, depth=2, name=f"A_ddr_{r}") for r in range(rows)]
@@ -127,6 +130,7 @@ SPECIALIZE = {
     "rows": int(os.environ.get("INKLING2_BLOCK_ARRAY_ROWS", 2)),
     "n": int(os.environ.get("INKLING2_BLOCK_N", N)),
     "split_scale": os.environ.get("INKLING2_BLOCK_SPLIT_SCALE", "0") == "1",
+    "int_sums": os.environ.get("INKLING2_BLOCK_INT_SUMS", "0") == "1",
     "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + (HERE / "iq4_lut.h").read_bytes()
                                       + (HERE / "block_expert.cc").read_bytes()).hexdigest()[:8], 16),
 }

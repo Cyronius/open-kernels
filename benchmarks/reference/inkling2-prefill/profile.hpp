@@ -16,6 +16,7 @@ enum Part {
     attention_old_prepare, attention_old_upload, attention_old_dispatch_4k, attention_old_dispatch_16k,
     attention_old_merge, attention_near_prepare, attention_near_dispatch, attention_near_merge,
     dense_host_input, dense_host_output, attention_kv_sync, dispatch_configure, dispatch_wait, dispatch_readback,
+    expert_flight, expert_idle,
     count
 };
 inline constexpr const char* names[] = {
@@ -29,12 +30,16 @@ inline constexpr const char* names[] = {
     "attention_old_prepare", "attention_old_upload", "attention_old_dispatch_4k", "attention_old_dispatch_16k",
     "attention_old_merge", "attention_near_prepare", "attention_near_dispatch", "attention_near_merge",
     "dense_host_input", "dense_host_output", "attention_kv_sync", "dispatch_configure", "dispatch_wait",
-    "dispatch_readback"
+    "dispatch_readback", "expert_flight", "expert_idle"
 };
 static_assert(sizeof(names) / sizeof(names[0]) == count);
 inline thread_local std::array<double, count> ms{};
 inline thread_local std::array<size_t, count> calls{};
 inline thread_local bool grouped = false;
+// Overlapped expert launches: when the launch in flight started, and when the NPU last went idle inside one
+// expert stage (unset between stages).
+inline thread_local Clock::time_point flight_start{}, idle_start{};
+inline thread_local bool idle_open = false;
 
 inline void add(Part part, Clock::time_point start) {
     ms[part] += std::chrono::duration<double, std::milli>(Clock::now() - start).count();

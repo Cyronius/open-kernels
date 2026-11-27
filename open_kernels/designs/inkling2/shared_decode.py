@@ -19,8 +19,8 @@ sys.path.insert(0, str(HERE.parents[1]))
 from gguf_pool import IQ4_NL_VALUES  # noqa: E402
 from ironutil import include_dirs  # noqa: E402
 from recipes.inkling2_attention import (  # noqa: E402
-    GROUP, KV_BYTES, OUT_FLOATS, QUERY_BYTES, SHARED_FRAME_FLOATS as FRAME_VALUES, SHARED_FRAMES as OUT_FRAMES,
-    SHARED_ROWS as ROWS, TK, TQ, shared_query_frames, shared_weight_bytes,
+    GROUP, KV_BYTES, KV_FORMAT, KV_KEY_BITS, KV_VALUE_BITS, OUT_FLOATS, QUERY_BYTES, SHARED_FRAME_FLOATS as FRAME_VALUES,
+    SHARED_FRAMES as OUT_FRAMES, SHARED_ROWS as ROWS, TK, TQ, shared_query_frames, shared_weight_bytes,
 )
 from recipes.inkling2_block import TN  # noqa: E402
 
@@ -76,6 +76,9 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
     null = bool(os.environ.get("INKLING2_SHARED_NULL"))  # timing builds only: all DMA, no arithmetic
     flags = [os.environ.get("INKLING2_SHARED_OPT", "-O2"), "-DBLOCK_ROWS=4"]
     flags += ["-DINKLING2_SINGLETON", "-DVECMATH_COMPACT"] if singleton else [f"-DIQ4_WEIGHTS={int(iq4)}"]
+    if KV_FORMAT != "bf16" and not singleton:
+        raise ValueError("a quantized K/V cache needs the singleton image")
+    flags += [f"-DINKLING2_QUERY_BYTES={QUERY_BYTES}"]
     flags += ["-DEXPERT_NULL"] if null else []
     external = ExternalFunction(symbol, source_file=str(HERE / "shared_decode.cc"), arg_types=ex_args,
                                 include_dirs=include_dirs(), compile_flags=flags)
@@ -91,6 +94,8 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                                 compile_flags=[os.environ.get("INKLING2_SHARED_OPT", "-O2"), "-DVECMATH_COMPACT",
                                                "-DINKLING2_ALIGNED_CHUNKS"]
                                               + (["-DINKLING2_EXP32"] if singleton else [])
+                                              + (["-DINKLING2_KV_Q8", f"-DINKLING2_KV_KEY_BITS={KV_KEY_BITS}",
+                                                  f"-DINKLING2_KV_VALUE_BITS={KV_VALUE_BITS}"] if KV_KEY_BITS else [])
                                               + (["-DINKLING2_ATTENTION_NULL"] if null else []))
     ao = external.object_file_name
     init = Kernel("inkling_attn_init", ao, [q_ty, o_ty])
@@ -316,6 +321,7 @@ SPECIALIZE = {
     "bands": int(os.environ.get("INKLING2_SHARED_BANDS", str(BANDS))),
     "moe": bool(int(os.environ.get("INKLING2_SHARED_MOE", "0"))),
     "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + os.environ.get("INKLING2_SHARED_NULL", "").encode()
+                                      + KV_FORMAT.encode()
                                       + b"".join(p.read_bytes() for p in (
         HERE / "shared_decode.cc", HERE / "block_expert.cc", HERE / "iq4_lut.h", HERE / "relative_attention.cc",
         HERE.parents[1] / "include/vecmath.h", HERE.parents[1] / "recipes/inkling2_attention.py", HERE / "situ.h",

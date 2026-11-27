@@ -22,6 +22,10 @@ LOOP_CONTROLLER_STREAMS = ("qkv", "ffn")
 # Fused singleton experts: core r holds gate/up band pairs 3r..3r+2 (pools.cpp paired_band).
 FUSED_EXPERTS = ("iq4-moe", "q8-moe")
 GATE_UP_ORDER = "paired-v1"
+KV_QUANT_FORMAT = "inkling2-kvq-v1"
+# --kv-format: K and V code bits (recipes/inkling2_attention.py KV_FORMATS).
+KV_FORMATS = {"bf16": (0, 0), "q8": (8, 8), "k4v8": (4, 8), "k8v4": (8, 4), "k4v4": (4, 4)}
+PREFILL_INT_SUMS = "int32-pair-shift-v1"
 
 
 def image_parts(root, pattern):
@@ -95,6 +99,15 @@ def aligned_attention_image(root):
     return marked == 24
 
 
+def int_sums_image(root):
+    # Cores that keep int32 sums carry this entry point (block_expert.cc, EXPERT_INT_SUMS).
+    cores = image_parts(root, "elfs_main_core_*/*.elf")
+    marked = sum(b"inkling_block_expert_int\0" in elf for elf in cores.values())
+    if marked not in (0, len(cores)):
+        raise ValueError(f"inconsistent integer-sum entry points in {root}")
+    return marked != 0
+
+
 def decode_attention_image(root):
     # The keys-as-lanes decode mode ships inside the attention worker source.
     source = root / "final.prj/inkling_attn_init.cc"
@@ -155,6 +168,8 @@ def main():
                         help="parent of the controller-{qkv,ffn} builds: loop controllers of prefill blocks on the NPU")
     parser.add_argument("--split-prefill-q8", action="store_true",
                         help="the prefill-q8 streams read the split-scale experts that singleton decode packs")
+    parser.add_argument("--kv-format", choices=tuple(KV_FORMATS), default="bf16",
+                        help="K/V cache format the singleton image was built for (INKLING2_KV_FORMAT)")
     parser.add_argument("--fused-experts", action="store_true",
                         help="add the one-launch gate/up, SiTU and down singleton streams; every gate/up pool reader "
                              "then uses the paired band order")
@@ -321,10 +336,18 @@ def main():
     if grouped:
         version = 7
         manifest["grouped_block_rows"] = 16
+        sums = {int_sums_image(root) for root in grouped.values()}
+        if len(sums) != 1:
+            raise ValueError("the prefill expert images disagree on integer sums")
+        if sums.pop():
+            # The up and down legs return int32 sums; inkling2_npu.cpp applies the row and scale exponents.
+            manifest["prefill_expert_sums"] = PREFILL_INT_SUMS
         copy_formats(grouped, args.output, direct, "prefill")
     if dense:
         version = 8
         manifest["dense_q8_format"] = "split-scale"
+        if int_sums_image(next(iter(dense.values()))):
+            manifest["prefill_dense_sums"] = PREFILL_INT_SUMS
         shutil.copyfile(dense["dense-fused"] / "final.xclbin", args.output / "dense-q8.xclbin")
         direct["contexts"]["dense-q8"] = "dense-q8.xclbin"
         for name, root in dense.items():
@@ -382,6 +405,14 @@ def main():
             manifest["prefill_fused_experts"] = True
         if args.split_prefill_q8:
             manifest["shared_prefill_q8"] = True
+        if args.kv_format != "bf16":
+            # int8 or signed-nibble K and V codes with one BF16 scale per 32 dims of a key; decode and verify
+            # rows read them.
+            key_bits, value_bits = KV_FORMATS[args.kv_format]
+            manifest["kv_cache"] = {"format": KV_QUANT_FORMAT, "key_bits": key_bits, "value_bits": value_bits,
+                                    "scale_block": 32}
+    elif args.kv_format != "bf16":
+        raise ValueError("a quantized K/V cache needs --singleton-decode")
     if args.loop_controller:
         roots = {name: args.loop_controller / f"controller-{name}" for name in LOOP_CONTROLLER_STREAMS}
         if check_image(roots) != 32:

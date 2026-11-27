@@ -4,9 +4,11 @@
 #include "open_qwen36/q4nx_file.hpp"  // bf16 conversions
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <new>
 
@@ -45,11 +47,64 @@ using inkling2_cpu::rms;
 using inkling2_cpu::sigmoid;
 using inkling2_cpu::softcap;
 
+#ifdef __AVX2__
+// e^x for |x| <= 87 (the Cephes expf: ln 2 in two parts and a degree-5 polynomial), within about 1 ulp.
+inline __m256 exp8(__m256 x) {
+    x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.0f)), _mm256_set1_ps(88.0f));
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)),
+                                     _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f), x);
+    r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f), r);
+    __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+    const __m256 y = _mm256_add_ps(_mm256_fmadd_ps(p, _mm256_mul_ps(r, r), r), _mm256_set1_ps(1.0f));
+    const __m256i power = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(y, _mm256_castsi256_ps(power));
+}
+
+// tanh (the Cephes tanhf): an odd polynomial below 0.625 and 1 - 2 / (e^2|t| + 1) above.
+inline __m256 tanh8(__m256 t) {
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256 size = _mm256_andnot_ps(sign, t);
+    const __m256 z = _mm256_mul_ps(t, t);
+    __m256 p = _mm256_set1_ps(-5.70498872745e-3f);
+    p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(2.06390887954e-2f));
+    p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(-5.37397155531e-2f));
+    p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(1.33314422036e-1f));
+    p = _mm256_fmadd_ps(p, z, _mm256_set1_ps(-3.33332819422e-1f));
+    const __m256 small = _mm256_fmadd_ps(_mm256_mul_ps(p, z), t, t);
+    const __m256 e = exp8(_mm256_add_ps(size, size));
+    __m256 large = _mm256_sub_ps(_mm256_set1_ps(1.0f),
+                                 _mm256_div_ps(_mm256_set1_ps(2.0f), _mm256_add_ps(e, _mm256_set1_ps(1.0f))));
+    large = _mm256_or_ps(large, _mm256_and_ps(t, sign));
+    return _mm256_blendv_ps(large, small, _mm256_cmp_ps(size, _mm256_set1_ps(0.625f), _CMP_LT_OQ));
+}
+#endif
+
+// The host SiTU of every route. The AVX2 lanes do not depend on a value's place in the row, so a row of a
+// block and the same row alone give the same bits. It measured 2.6 ns a value against 17.5 with libm, and
+// both within 3.6e-7 of the FP64 result.
 void situ_row(const float* both, float gate_cap, float up_cap, float* inner) {
+#ifdef __AVX2__
+    static_assert(ff % 8 == 0);
+    const __m256 gate_caps = _mm256_set1_ps(gate_cap), up_caps = _mm256_set1_ps(up_cap), one = _mm256_set1_ps(1.0f);
+    for (size_t j = 0; j < ff; j += 8) {
+        const __m256 gate = _mm256_loadu_ps(both + j), up = _mm256_loadu_ps(both + ff + j);
+        const __m256 capped = _mm256_mul_ps(gate_caps, tanh8(_mm256_div_ps(gate, gate_caps)));
+        const __m256 open = _mm256_div_ps(one, _mm256_add_ps(one, exp8(_mm256_xor_ps(gate, _mm256_set1_ps(-0.0f)))));
+        const __m256 linear = _mm256_mul_ps(up_caps, tanh8(_mm256_div_ps(up, up_caps)));
+        _mm256_storeu_ps(inner + j, _mm256_mul_ps(_mm256_mul_ps(capped, open), linear));
+    }
+#else
     for (size_t j = 0; j < ff; ++j) {
         const float gate = both[j], up = both[ff + j];
         inner[j] = softcap(gate, gate_cap) * sigmoid(gate) * softcap(up, up_cap);
     }
+#endif
 }
 
 Rows situ(const Rows& both, float gate_cap, float up_cap) {
@@ -289,16 +344,20 @@ public:
 };
 
 using Histories = std::array<std::vector<float>, 4>;
+// Scales of a quantized cache: one per 32 dims of a KV head.
+constexpr size_t kv_scale_block = 32, kv_scale_width = kv_width / kv_scale_block;
+
 struct VisitCache {
     size_t ring = 0;
     CachedKvRows key, value;
+    std::vector<uint16_t> key_scale, value_scale;
     Histories conv;
 
     size_t offset(size_t p) const { return (ring ? p % ring : p) * kv_width; }
 };
 
 struct Pending {
-    std::vector<uint16_t> key, value;
+    std::vector<uint16_t> key, value, key_scale, value_scale;
     Histories conv, conv_inputs;
 };
 
@@ -660,9 +719,78 @@ Rows attend(const Layer& l, const Rows& q, const Rows& r, const Rows& sinks, siz
     return out;
 }
 
-void encode_kv(const Rows& rows, std::vector<uint16_t>& out) {
+// K and V cache codes: signed, +-(2^(bits - 1) - 1), one BF16 scale per <block> values (peak / top code). The
+// cache keeps the BF16 rounding of code * scale, so every route reads the values the codes give, and the scales
+// when the block is the cache's 32. 0 bits keeps BF16 rows. A kernel set with a quantized cache names its
+// bits; the test-only INKLING2_TEST_KV_QUANT=k<bits>v<bits>[:<block>] overrides them.
+struct KvQuant {
+    int key_bits = 0, value_bits = 0;
+    size_t block = kv_scale_block;
+    bool forced = false;
+};
+
+const KvQuant& kv_quant_override() {
+    static const KvQuant parsed = [] {
+        KvQuant q;
+        const char* text = std::getenv("INKLING2_TEST_KV_QUANT");
+        if (!text) return q;
+        unsigned k = 0, v = 0, block = kv_scale_block;
+        const int fields = std::sscanf(text, "k%uv%u:%u", &k, &v, &block);
+        if (fields < 2 || k == 1 || v == 1 || k > 15 || v > 15 || !block || 128 % block)
+            fail("INKLING2_TEST_KV_QUANT must be k<bits>v<bits>[:<block>]");
+        q.key_bits = static_cast<int>(k);
+        q.value_bits = static_cast<int>(v);
+        q.block = block;
+        q.forced = true;
+        return q;
+    }();
+    return parsed;
+}
+
+void encode_kv(const Rows& rows, std::vector<uint16_t>& out, std::vector<uint16_t>& scales, int bits, size_t block) {
     out.resize(rows.data.size());
-    std::transform(rows.data.begin(), rows.data.end(), out.begin(), f32_to_bf16);
+    scales.clear();
+    if (!bits) {
+        std::transform(rows.data.begin(), rows.data.end(), out.begin(), f32_to_bf16);
+        return;
+    }
+    scales.resize(rows.data.size() / block);
+    const float top = static_cast<float>((1 << (bits - 1)) - 1);
+    // Test-only: INKLING2_TEST_KV_FIT=<bits> fits the step of rows stored at up to that many bits.
+    static const int fit_bits = [] {
+        const char* text = std::getenv("INKLING2_TEST_KV_FIT");
+        return text ? std::atoi(text) : 0;
+    }();
+    const bool fit = bits <= fit_bits;
+    for (size_t at = 0; at < rows.data.size(); at += block) {
+        const float* x = rows.data.data() + at;
+        float peak = 0;
+        for (size_t j = 0; j < block; ++j) peak = std::max(peak, std::fabs(x[j]));
+        uint16_t packed = f32_to_bf16(peak / top);
+        if (fit && peak > 0) {
+            // The step with the least squared error: a block's peak is a few times its typical value, so at
+            // few bits a smaller step that clips the peak costs less than it saves on the rest.
+            float best = std::numeric_limits<float>::infinity();
+            for (int step = 0; step <= 12; ++step) {
+                const uint16_t candidate = f32_to_bf16(peak / top * (1.0f - 0.05f * static_cast<float>(step)));
+                const float scale = bf16_to_f32(candidate);
+                float error = 0;
+                for (size_t j = 0; j < block; ++j) {
+                    const float miss = x[j] - std::clamp(std::nearbyint(x[j] / scale), -top, top) * scale;
+                    error += miss * miss;
+                }
+                if (error < best) {
+                    best = error;
+                    packed = candidate;
+                }
+            }
+        }
+        const float scale = bf16_to_f32(packed);
+        scales[at / block] = packed;
+        for (size_t j = 0; j < block; ++j)
+            out[at + j] = f32_to_bf16(
+                scale > 0 ? std::clamp(std::nearbyint(x[j] / scale), -top, top) * scale : 0.0f);
+    }
 }
 
 }  // namespace
@@ -675,12 +803,24 @@ struct Inkling2Host::Impl {
     float eps, qk_clip, rel_clip, log_floor, alpha, route_scale, gate_cap, up_cap, logit_cap;
     std::vector<Layer> weights;
     std::array<VisitCache, visits> cache;
+    KvQuant kv;
+    bool kv_scales = false;  // the cache keeps the scales beside its rows
     std::unique_ptr<PendingBlock> tentative;
     Projection lm_head;
     std::vector<float> embedding_norm, out_norm, out_query;
 
     explicit Impl(const std::string& path, size_t context, std::unique_ptr<Inkling2ExpertProjector> projector)
         : file(path), expert_projector(std::move(projector)), capacity(context) {
+        kv = kv_quant_override();
+        if (!kv.forced && expert_projector) {
+            const auto bits = expert_projector->kv_cache_bits();
+            kv.key_bits = bits[0];
+            kv.value_bits = bits[1];
+        }
+        kv_scales = kv.key_bits && kv.value_bits && kv.block == kv_scale_block;
+        if (const auto bits = expert_projector ? expert_projector->kv_cache_bits() : std::array<int, 2>{0, 0};
+            bits[0] && (!kv_scales || kv.key_bits > bits[0] || kv.value_bits > bits[1]))
+            fail("this kernel set reads a quantized K/V cache with 32-value scale blocks and its own code widths");
         const std::string arch = "inkling2_loop";
         if (file.kv_str("general.architecture") != arch) fail("expected a fixed-loop Inkling 2 Mini GGUF");
         const auto key = [&](const char* name) { return arch + "." + name; };
@@ -855,8 +995,8 @@ struct Inkling2Host::Impl {
                 rms(v[t] + h * dim, dim, eps);
             }
         }
-        encode_kv(k, next.key);
-        encode_kv(v, next.value);
+        encode_kv(k, next.key, next.key_scale, kv.key_bits, kv.block);
+        encode_kv(v, next.value, next.value_scale, kv.value_bits, kv.block);
         if (!projected_inputs) sinks = host_projection(l.sink, q_input);
         Rows a;
         if (expert_projector) {
@@ -864,7 +1004,9 @@ struct Inkling2Host::Impl {
                 q.data.data(), r.data.data(), sinks.data.data(), l.rel_bias.data(),
                 state.key.data(), state.value.data(), next.key.data(), next.value.data(),
                 l.gate_up.file->tensor(l.gate_up.name).type == GgufFile::Type::IQ4_NL, visit, sequence,
-                &state.key, state.key.can_retire_keys() ? CachedKvRows::retire_key_rows : nullptr});
+                &state.key, state.key.can_retire_keys() ? CachedKvRows::retire_key_rows : nullptr,
+                kv_scales ? state.key_scale.data() : nullptr, kv_scales ? state.value_scale.data() : nullptr,
+                kv_scales ? next.key_scale.data() : nullptr, kv_scales ? next.value_scale.data() : nullptr});
         }
         if (a.data.empty()) {
             if (state.key.keys_retired()) fail("the NPU owns archived attention keys");
@@ -996,9 +1138,43 @@ struct Inkling2Host::Impl {
         return logits;
     }
 
+    // Test-only: INKLING2_TEST_PAD_CONTEXT=<positions> repeats the committed K/V rows up to that position
+    // before the first single-row pass, so a decode at a long context can be timed after a short prefill.
+    // The logits after it are not the model's.
+    void pad_context() {
+        static const size_t target = [] {
+            const char* text = std::getenv("INKLING2_TEST_PAD_CONTEXT");
+            return text ? static_cast<size_t>(std::strtoull(text, nullptr, 10)) : size_t{0};
+        }();
+        if (pos >= target || !pos) return;
+        if (target >= capacity) fail("INKLING2_TEST_PAD_CONTEXT must leave room in the context");
+        for (auto& c : cache) {
+            if (c.ring) {
+                if (pos < c.ring) fail("INKLING2_TEST_PAD_CONTEXT needs a prefix of at least the window");
+                continue;
+            }
+            const auto repeat = [&](uint16_t* rows, size_t width) {
+                for (size_t p = pos; p < target; ++p)
+                    std::copy_n(rows + ((p - pos) % pos) * width, width, rows + p * width);
+            };
+            for (auto* lanes : {&c.key, &c.value}) {
+                lanes->prepare(target * kv_width, capacity * kv_width);
+                lanes->resize(target * kv_width);
+                repeat(lanes->data(), kv_width);
+            }
+            if (kv_scales)
+                for (auto* scales : {&c.key_scale, &c.value_scale}) {
+                    scales->resize(target * kv_scale_width);
+                    repeat(scales->data(), kv_scale_width);
+                }
+        }
+        pos = target;
+    }
+
     std::vector<float> append_rows(Rows x, bool want_logits, const VisitObserver& observe, bool verify,
                                    std::vector<float>* draft_features) {
         const size_t count = x.count();
+        if (count == 1 && !verify) pad_context();
         constexpr std::array<size_t, 3> tap_visits{5, 23, 41};
         static_assert(visits == 48);
         static_assert(draft_feature_width == (tap_visits.size() + 1) * hidden);
@@ -1080,11 +1256,21 @@ struct Inkling2Host::Impl {
             const size_t rows = c.ring ? std::min(c.ring, pos + count) : pos + count;
             c.key.resize(rows * kv_width);
             c.value.resize(rows * kv_width);
+            if (kv_scales) {
+                c.key_scale.resize(rows * kv_scale_width);
+                c.value_scale.resize(rows * kv_scale_width);
+            }
             const size_t first = c.ring && count > c.ring ? count - c.ring : 0;
             for (size_t t = first; t < count; ++t) {
                 const size_t offset = c.offset(pos + t);
                 std::copy_n(next.key.data() + t * kv_width, kv_width, c.key.data() + offset);
                 std::copy_n(next.value.data() + t * kv_width, kv_width, c.value.data() + offset);
+                if (kv_scales) {
+                    const size_t at = offset / kv_scale_block;
+                    std::copy_n(next.key_scale.data() + t * kv_scale_width, kv_scale_width, c.key_scale.data() + at);
+                    std::copy_n(next.value_scale.data() + t * kv_scale_width, kv_scale_width,
+                                c.value_scale.data() + at);
+                }
             }
             if (count < pending.rows) {
                 const size_t take = std::min(count, taps - 1), keep = taps - 1 - take;

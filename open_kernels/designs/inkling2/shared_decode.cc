@@ -27,7 +27,10 @@ constexpr unsigned weight_bytes = 96 * 36;
 #else
 constexpr unsigned weight_bytes = 96 * (IQ4_WEIGHTS ? 18 : 34);
 #endif
-constexpr unsigned query_bytes = 9344;
+#ifndef INKLING2_QUERY_BYTES
+#define INKLING2_QUERY_BYTES 9344
+#endif
+constexpr unsigned query_bytes = INKLING2_QUERY_BYTES;
 constexpr unsigned result_values = 2080;
 constexpr unsigned frame_values = 384;
 

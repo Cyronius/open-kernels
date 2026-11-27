@@ -20,7 +20,8 @@ ATTENTION_CHUNKS = (1, 4, 16, 32, 36, 64, 128)
 SPECIALIZATION_PREFIXES = ("INKLING2_", "LMHEAD_", "AF_")
 
 
-def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=False, near_attention=False):
+def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=False, near_attention=False,
+                  int_sums=False):
     for quant in FORMATS:
         for leg, width in (("up", 2304), ("down", 1152)):
             yield f"shared-{quant}-{leg}", "inkling2/shared_decode.py", dict(
@@ -28,13 +29,14 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
             # With singleton decode, grouped Q8 prefill reads the same packed experts.
             yield f"prefill-{quant}-{leg}", "inkling2/compact_decode.py", dict(
                 INKLING2_COMPACT_FORMAT=quant, INKLING2_COMPACT_K=width,
-                INKLING2_COMPACT_TOKENS=16, INKLING2_COMPACT_ROWS=4,
+                INKLING2_COMPACT_TOKENS=16, INKLING2_COMPACT_ROWS=4, INKLING2_COMPACT_INT_SUMS=int(int_sums),
                 INKLING2_COMPACT_SPLIT_SCALE=int(singleton_decode and quant == "q8"))
         if singleton_decode:
             # Gate/up, SiTU and down in one launch; reads the paired gate/up order of the singleton pools.
             yield f"prefill-{quant}-moe", "inkling2/compact_decode.py", dict(
                 INKLING2_COMPACT_FORMAT=quant, INKLING2_COMPACT_K=1152, INKLING2_COMPACT_TOKENS=16,
-                INKLING2_COMPACT_ROWS=4, INKLING2_COMPACT_SPLIT_SCALE=int(quant == "q8"), INKLING2_COMPACT_MOE=1)
+                INKLING2_COMPACT_ROWS=4, INKLING2_COMPACT_SPLIT_SCALE=int(quant == "q8"), INKLING2_COMPACT_MOE=1,
+                INKLING2_COMPACT_INT_SUMS=int(int_sums))
         for chunks in ATTENTION_CHUNKS:
             yield f"shared-{quant}-attention-{chunks}", "inkling2/shared_decode.py", dict(
                 INKLING2_SHARED_FORMAT=quant, INKLING2_SHARED_K=0, INKLING2_SHARED_CHUNKS=chunks)
@@ -61,7 +63,7 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
                                  ("kv", 2304, 1536), ("output", 3072, 2304)):
         yield f"dense-{name}", "inkling2/block_expert.py", dict(
             INKLING2_BLOCK_FORMAT="q8", INKLING2_BLOCK_K=width, INKLING2_BLOCK_N=outputs,
-            INKLING2_BLOCK_ARRAY_ROWS=4, INKLING2_BLOCK_SPLIT_SCALE=1)
+            INKLING2_BLOCK_ARRAY_ROWS=4, INKLING2_BLOCK_SPLIT_SCALE=1, INKLING2_BLOCK_INT_SUMS=int(int_sums))
     yield "head", "lm_head_q8/lm_head_q8.py", dict(
         LMHEAD_K=2304, LMHEAD_N=200064, LMHEAD_CORES=8, LMHEAD_ROWS=1, LMHEAD_SCALES_F32=1)
     if head_pair:
@@ -86,17 +88,22 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
             yield f"wide-old-attention-{keys}", "inkling2/wide_old_attention.py", dict(INKLING2_WIDE_KEYS=keys)
 
 
-def build_kernels(build_dir: Path, wide_old_attention=False, head_pair=False, singleton_decode=False, near_attention=False):
+def build_kernels(build_dir: Path, wide_old_attention=False, head_pair=False, singleton_decode=False, near_attention=False,
+                  kv_format="bf16", int_sums=False):
     env = {name: value for name, value in os.environ.items() if not name.startswith(SPECIALIZATION_PREFIXES)}
-    for name, design, settings in kernel_builds(wide_old_attention, head_pair, singleton_decode, near_attention):
+    for name, design, settings in kernel_builds(wide_old_attention, head_pair, singleton_decode, near_attention,
+                                                int_sums):
         print(f"Building {name}", flush=True)
         stream_env = dict(env, **{key: str(value) for key, value in settings.items()})
+        # Every stream of the singleton image is built for the same K/V cache format.
+        if name.startswith("singleton-"):
+            stream_env["INKLING2_KV_FORMAT"] = kv_format
         subprocess.run([sys.executable, HERE / "build_design.py", DESIGNS / design, build_dir / name],
                        env=stream_env, check=True)
 
 
 def package(build_dir: Path, out: Path, wide_old_attention=False, head_pair=False, singleton_decode=False,
-            reclaim_packed_keys=False, near_attention=False):
+            reclaim_packed_keys=False, near_attention=False, kv_format="bf16"):
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{out.name}-", dir=out.parent) as temp:
         staged = Path(temp) / "bundle"
@@ -114,7 +121,8 @@ def package(build_dir: Path, out: Path, wide_old_attention=False, head_pair=Fals
         if head_pair:
             command.extend(["--head-pair", build_dir / "head-pair"])
         if singleton_decode:
-            command.extend(["--singleton-decode", build_dir, "--split-prefill-q8", "--fused-experts"])
+            command.extend(["--singleton-decode", build_dir, "--split-prefill-q8", "--fused-experts",
+                            "--kv-format", kv_format])
         subprocess.run(command, check=True)
         staged.rename(out)
 
@@ -133,7 +141,14 @@ def main():
                         help="include the 256-row near-range block attention stream")
     parser.add_argument("--singleton-decode", action=argparse.BooleanOptionalAction, default=True,
                         help="dense decode projections on the NPU with a shared Q8 prefill pool (about 1 GiB more memory)")
+    parser.add_argument("--kv-format", choices=("bf16", "q8", "k4v8", "k8v4", "k4v4"), default="bf16",
+                        help="K/V cache format: q8 keeps int8 codes with a BF16 scale per 32 dims (singleton decode)")
+    parser.add_argument("--prefill-int-sums", action="store_true",
+                        help="the prefill expert legs and dense projections keep int32 sums on the cores; the "
+                             "host applies the exponents")
     args = parser.parse_args()
+    if args.kv_format != "bf16" and not args.singleton_decode:
+        parser.error("a quantized --kv-format requires singleton decode")
     if args.reclaim_packed_keys and not args.wide_old_attention:
         parser.error("--reclaim-packed-keys requires --wide-old-attention")
     out = args.out.resolve()
@@ -148,9 +163,10 @@ def main():
     else:
         if build_dir.exists() and (not build_dir.is_dir() or any(build_dir.iterdir())):
             parser.error(f"choose an empty build directory: {build_dir}")
-        build_kernels(build_dir, args.wide_old_attention, args.head_pair, args.singleton_decode, args.near_attention)
+        build_kernels(build_dir, args.wide_old_attention, args.head_pair, args.singleton_decode, args.near_attention,
+                      args.kv_format, args.prefill_int_sums)
     package(build_dir, out, args.wide_old_attention, args.head_pair, args.singleton_decode, args.reclaim_packed_keys,
-            args.near_attention)
+            args.near_attention, args.kv_format)
     print(f"Wrote Inkling 2 Mini v11 kernels to {out}")
 
 

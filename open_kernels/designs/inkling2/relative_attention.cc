@@ -2,6 +2,197 @@
 
 #include <stdint.h>
 
+#ifdef INKLING2_KV_Q8
+// Quantized K/V cache (manifest kv_cache inkling2-kvq-v1): decode and verify rows only, integer QK and PV.
+//
+// Chunk record (32 keys, one KV head): K blocks [key tile 4][d step 16][8 d x 8 keys], V blocks
+// [d tile 16][key step 4][8 keys x 8 d], BF16 scales K [block 4][32 keys] then V [block 4][32 keys] (one
+// scale per 32 dims of a key), FP32 bias [row 8][head in group 3][32 keys] with -1e30 on hidden keys. A code
+// is an int8, or with INKLING2_KV_KEY_BITS / INKLING2_KV_VALUE_BITS of 4 a signed nibble, the first of a
+// pair in the low half of its byte.
+// Query record: header (word 5 head in group, word 6 rows), FP32 sinks at +64, int16 Q
+// [row tile 2][d step 16][4 rows x 8 d] at +128, then one FP32 power-of-two scale per row.
+// Result: FP32 sums [row tile 2][d tile 16][4 rows x 8 d], then peak and mass per row at the BF16 layout's offsets.
+namespace {
+#ifndef INKLING2_KV_KEY_BITS
+#define INKLING2_KV_KEY_BITS 8
+#endif
+#ifndef INKLING2_KV_VALUE_BITS
+#define INKLING2_KV_VALUE_BITS 8
+#endif
+constexpr unsigned tq = 16, tk = 32, hd = 128, group = 3, blocks = 4;
+constexpr unsigned key_bits = INKLING2_KV_KEY_BITS, value_bits = INKLING2_KV_VALUE_BITS;
+static_assert((key_bits == 4 || key_bits == 8) && (value_bits == 4 || value_bits == 8));
+constexpr unsigned k_at = 0, v_at = tk * hd * key_bits / 8, k_scale_at = v_at + tk * hd * value_bits / 8,
+                   v_scale_at = k_scale_at + blocks * tk * 2, bias_at = v_scale_at + blocks * tk * 2;
+constexpr unsigned q_at = 128, q_scale_at = q_at + 2 * 16 * 32 * 2;
+constexpr unsigned peak_at = tq * hd, mass_at = tq * (hd + 1);
+constexpr float masked = -1.0e30f;
+using Dot = aie::mmul<4, 8, 8, int16_t, int8_t>;
+
+// The 64 codes of step `index` of a K or V plane.
+template <unsigned Bits>
+inline aie::vector<int8_t, 64> codes_at(const uint8_t* plane, unsigned index) {
+    if constexpr (Bits == 8) return aie::load_v<64>(reinterpret_cast<const int8_t*>(plane) + index * 64);
+    else return aie::load_v<32>(plane + index * 32).template cast_to<int4>().unpack();
+}
+
+// Scratch after the 16 x 32 int16 probability codes: FP32 keep per lane, BF16 scale per block and lane, then
+// FP32 1 on the lanes of a row with a visible key.
+constexpr unsigned keep_at = 16 * 32 * 2, scale_at = keep_at + 32 * 4, live_at = scale_at + blocks * 32 * 2;
+
+__attribute__((noinline)) void decode_rows(const uint8_t* __restrict query, const uint8_t* __restrict kv,
+                                           float* __restrict out, float* __restrict scores,
+                                           uint8_t* __restrict scratch) {
+    const auto* info = reinterpret_cast<const int32_t*>(query);
+    const int32_t rows = info[6], head = info[5];
+    const auto* q = reinterpret_cast<const int16_t*>(query + q_at);
+    const auto* q_scale = reinterpret_cast<const float*>(query + q_scale_at);
+    const uint8_t* kb = kv + k_at;
+    const uint8_t* vb = kv + v_at;
+    const auto* k_scale = reinterpret_cast<const bfloat16*>(kv + k_scale_at);
+    const auto* v_scale = reinterpret_cast<const bfloat16*>(kv + v_scale_at);
+    const auto* bias = reinterpret_cast<const float*>(kv + bias_at);
+    auto* codes = reinterpret_cast<int16_t*>(scratch);
+    auto* keeps = reinterpret_cast<float*>(scratch + keep_at);
+    auto* scales = reinterpret_cast<bfloat16*>(scratch + scale_at);
+    auto* lives = reinterpret_cast<float*>(scratch + live_at);
+    const v32f hidden = aie::broadcast<float, 32>(-1.0e29f);
+#pragma clang loop unroll(disable)
+    for (int32_t rt = 0; rt * 4 < rows; ++rt) {
+        // A row with no visible key in this chunk, and the unused rows of the tile, keep every bit of their
+        // sums: verify passes such a row through chunks that the same token's decode never reads.
+#pragma clang loop unroll(disable)
+        for (unsigned i = 0; i < 16; ++i) aie::store_v(codes + i * 32, aie::zeros<int16_t, 32>());
+        aie::store_v(keeps, aie::broadcast<float, 32>(1.0f));
+        aie::store_v(lives, aie::zeros<float, 32>());
+        bool any = false;
+#pragma clang loop unroll(disable)
+        for (unsigned b = 0; b < blocks; ++b) aie::store_v(scales + b * 32, aie::zeros<bfloat16, 32>());
+        // Integer QK per scale block and key tile: scores[block][key tile][4 rows x 8 keys].
+#pragma clang loop unroll(disable)
+        for (unsigned i = 0; i < 16; ++i) {
+            const unsigned b = i >> 2, kt = i & 3;
+            const auto* a = q + (rt * 16 + b * 4) * 32;
+            const unsigned w = kt * 16 + b * 4;
+            Dot dot;
+            dot.mul(aie::load_v<32>(a), codes_at<key_bits>(kb, w));
+#pragma clang loop unroll(full)
+            for (unsigned s = 1; s < 4; ++s) dot.mac(aie::load_v<32>(a + s * 32), codes_at<key_bits>(kb, w + s));
+            aie::store_v(scores + i * 32, aie::to_float<float>(dot.to_vector<int32_t>(), 0));
+        }
+#pragma clang loop unroll(disable)
+        for (int32_t r = 0; r < 4; ++r) {
+            const int32_t row = rt * 4 + r;
+            if (row >= rows) break;
+            accf32 sum = aie::zeros<accfloat, 32>();
+#pragma clang loop unroll(disable)
+            for (unsigned b = 0; b < blocks; ++b) {
+                v32f part;
+#pragma clang loop unroll(full)
+                for (unsigned kt = 0; kt < 4; ++kt)
+                    part.insert(kt, aie::load_v<8>(scores + (b * 4 + kt) * 32 + r * 8));
+                v32b hi, lo;
+                split32(part, hi, lo);
+                const auto scale = aie::load_v<32>(k_scale + b * tk);
+                sum = aie::mac(sum, hi, scale);
+                sum = aie::mac(sum, lo, scale);
+            }
+            const v32f s = faddN<32>(fmulN<32>(sum.to_vector<float>(), aie::broadcast<float, 32>(q_scale[row])),
+                                     aie::load_v<32>(bias + (row * group + head) * tk));
+            const v32f peak_old = aie::broadcast<float, 32>(out[peak_at + row]);
+            const v32f top = aie::broadcast<float, 32>(aie::reduce_max(s));
+            if (aie::le(top, hidden).test(0)) continue;
+            const v32f peak = aie::max(peak_old, top);
+            const v32f p = aie::select(aie::zeros<float, 32>(), vexpN<32>(fsubN<32>(s, peak)), aie::gt(s, hidden));
+            const v32f keep = vexpN<32>(fsubN<32>(peak_old, peak));
+            v32b ph, pl;
+            split32(p, ph, pl);
+            const auto ones = aie::broadcast<bfloat16, 32>((bfloat16)1.0f);
+            accf32 m = aie::mul(ph, ones);
+            m = aie::mac(m, pl, ones);
+            accf32 total;
+            total.from_vector(fmulN<32>(aie::broadcast<float, 32>(out[mass_at + row]), keep));
+            total = aie::add(total, aie::broadcast<float, 32>(aie::reduce_add(m.to_vector<float>())));
+            out[peak_at + row] = peak[0];
+            out[mass_at + row] = total.to_vector<float>()[0];
+            aie::store_v(keeps + r * 8, keep.extract<8>(0));
+            aie::store_v(lives + r * 8, aie::broadcast<float, 8>(1.0f));
+            any = true;
+            // Probability times the V scale of each block, as int16 codes with a power-of-two row scale.
+#pragma clang loop unroll(disable)
+            for (unsigned b = 0; b < blocks; ++b) {
+                const auto scale = aie::load_v<32>(v_scale + b * tk);
+                accf32 w = aie::mul(ph, scale);
+                w = aie::mac(w, pl, scale);
+                const v32f weighted = w.to_vector<float>();
+                const int32_t largest = (aie::reduce_max(weighted.cast_to<int32_t>()) >> 23) & 255;
+                // Codes below 2^14: the float to int16 conversion wraps at 2^15.
+                const int32_t shift = 140 - largest < 126 ? 140 - largest : 126;
+                const auto fixed = aie::to_fixed<int16_t>(weighted, shift);
+#pragma clang loop unroll(full)
+                for (unsigned s = 0; s < 4; ++s) aie::store_v(codes + (b * 4 + s) * 32 + r * 8, fixed.extract<8>(s));
+                aie::store_v(reinterpret_cast<int16_t*>(scales) + b * 32 + r * 8,
+                             aie::broadcast<int16_t, 8>(static_cast<int16_t>((127 - shift) << 7)));
+            }
+        }
+        if (!any) continue;
+        const auto live = aie::gt(aie::load_v<32>(lives), aie::zeros<float, 32>());
+        v32b kh, kl;
+        split32(aie::load_v<32>(keeps), kh, kl);
+        // Integer PV per d tile; block b covers d tiles 4b to 4b + 3.
+#pragma clang loop unroll(disable)
+        for (unsigned dt = 0; dt < 16; ++dt) {
+            const unsigned b = dt >> 2;
+            const auto* a = codes + b * 4 * 32;
+            Dot dot;
+            dot.mul(aie::load_v<32>(a), codes_at<value_bits>(vb, dt * 4));
+#pragma clang loop unroll(full)
+            for (unsigned s = 1; s < 4; ++s) dot.mac(aie::load_v<32>(a + s * 32), codes_at<value_bits>(vb, dt * 4 + s));
+            v32b ah, al, oh, ol;
+            split32(aie::to_float<float>(dot.to_vector<int32_t>(), 0), ah, al);
+            float* dest = out + (rt * 16 + dt) * 32;
+            const v32f old = aie::load_v<32>(dest);
+            split32(old, oh, ol);
+            const auto scale = aie::load_v<32>(scales + b * 32);
+            accf32 o = aie::mul(oh, kh);
+            o = aie::mac(o, oh, kl);
+            o = aie::mac(o, ol, kh);
+            o = aie::mac(o, ah, scale);
+            o = aie::mac(o, al, scale);
+            aie::store_v(dest, aie::select(old, o.to_vector<float>(), live));
+        }
+    }
+}
+}  // namespace
+
+extern "C" void inkling_attn_init(const uint8_t* __restrict query, float* __restrict out) {
+    aie::set_rounding(aie::rounding_mode::conv_even);
+    const auto* info = reinterpret_cast<const int32_t*>(query);
+    const bool sink = info[4] != 0;
+    const auto* bias = reinterpret_cast<const float*>(query + 64);
+    const auto zeros = aie::zeros<float, 32>();
+    for (unsigned i = 0; i < tq * hd; i += 32) aie::store_v(out + i, zeros);
+    aie::store_v(out + peak_at, sink ? aie::load_v<tq>(bias) : aie::broadcast<float, tq>(masked));
+    aie::store_v(out + mass_at, aie::broadcast<float, tq>(sink ? 1.0f : 0.0f));
+}
+
+extern "C" void inkling_attn_chunk_aligned(const uint8_t* __restrict query, const uint8_t* __restrict kv,
+                                           float* __restrict out, float* __restrict scores,
+                                           bfloat16* __restrict probs, int32_t chunk) {
+#ifdef INKLING2_ATTENTION_NULL
+    return;
+#endif
+    aie::set_rounding(aie::rounding_mode::conv_even);
+    const auto* info = reinterpret_cast<const int32_t*>(query);
+    const int32_t query_start = info[0], key_start = info[1] + chunk * tk;
+    const int32_t key_end = info[2], window = info[3];
+    if (key_start >= key_end || key_start > query_start + static_cast<int32_t>(tq) - 1 ||
+        (window && key_start + static_cast<int32_t>(tk) - 1 <= query_start - window)) return;
+    decode_rows(query, kv, out, scores, reinterpret_cast<uint8_t*>(probs));
+}
+#else
+
 namespace {
 constexpr unsigned tq = 16, tk = 32, hd = 128, rd = 16, strip = 64, group = 3;
 constexpr unsigned query_words = (hd + rd) * tq;
@@ -255,3 +446,4 @@ extern "C" void INKLING2_ATTENTION_STEP(const uint8_t* __restrict query, const u
         }
     }
 }
+#endif  // INKLING2_KV_Q8

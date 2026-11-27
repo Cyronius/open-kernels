@@ -51,7 +51,7 @@ def instrument_host(src):
                   '        const auto qkv_start = perf::Clock::now();\n'
                   '        for (size_t t = 0; t < x.count(); ++t) {\n'
                   '            const float tau = l.sliding ? 1.0f :')
-    host = insert(host, '        encode_kv(v, next.value);', '        perf::add(perf::qkv_post, qkv_start);')
+    host = insert(host, '        encode_kv(v, next.value, next.value_scale, kv.value_bits, kv.block);', '        perf::add(perf::qkv_post, qkv_start);')
     host = change(host, '            a = attend(l, q, r, sinks, pos, state, next);',
                   '            perf::Measure measure{perf::attention_host};\n'
                   '            a = attend(l, q, r, sinks, pos, state, next);')
@@ -153,7 +153,7 @@ def instrument_npu(src):
         npu = insert(npu, '            Near::merge(state, out.data(), peaks.data(), masses.data(), view.rows);',
                      '            perf::add(perf::attention_near_merge, near_stage);\n'
                      '            near_stage = perf::Clock::now();')
-    npu = insert(npu, 'const auto upload_keys = [&](size_t position, size_t first, size_t last, const Tier& tier) -> xrt::bo& {',
+    npu = insert(npu, 'const auto upload_keys = [&](size_t position, size_t rows, size_t first, size_t last,\n                                     const Tier& tier) -> xrt::bo& {',
                  '            perf::Measure kv{perf::attention_kv};')
     for anchor in ('                if (lowest < used) {\n',
                    '            if (used == tier.chunks) attn.kv.sync(XCL_BO_SYNC_BO_TO_DEVICE, kv_heads * used * bytes, 0);\n'):
@@ -179,15 +179,15 @@ def instrument_npu(src):
     if group_signature + split_scale in npu:
         group_signature += split_scale
     npu = insert(npu, group_signature + ') {', '        perf::Group measure;')
-    npu = insert(npu, '            block_layout::pack_input(input + slot * slot_rows * cols, counts[slot], tile_m, cols,\n                                     activation + slot * a_bytes);',
+    # The synchronous group: weight preparation, then the activation pack, of each slot.
+    prepare = ('            if (counts[slot]) pack_compact_expert(pool, stream, file, tensor, iq4, cols, ids[slot], split_scale);\n'
+               '            else ids[slot] = ids.front();\n')
+    npu = change(npu, prepare, '            const auto weight_start = perf::Clock::now();\n' + prepare
+                 + '            perf::add(perf::weight_prepare, weight_start);\n'
+                 + '            const auto pack_start = perf::Clock::now();\n')
+    npu = insert(npu, '                block_layout::pack_input(input + slot * slot_rows * cols, counts[slot], tile_m, cols,\n'
+                 '                                         activation + slot * a_bytes);\n            }',
                  '            perf::add(perf::activation_pack, pack_start);')
-    for rows in (('slot_rows', 'grouped_rows_') if has_overlap else ('slot_rows',)):
-        call = f'            block_layout::pack_input(input + slot * {rows} * cols, counts[slot], tile_m, cols,'
-        at = npu.index(call)
-        start = npu.rindex('            if (counts[slot]) pack_compact_expert', 0, at)
-        npu = (npu[:start] + '            const auto weight_start = perf::Clock::now();\n' + npu[start:at]
-               + '            perf::add(perf::weight_prepare, weight_start);\n'
-               + '            const auto pack_start = perf::Clock::now();\n' + npu[at:])
     npu = change(npu, '        input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, slots * a_bytes, 0);',
                  '        auto stage = perf::Clock::now();\n'
                  '        input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, slots * a_bytes, 0);\n'
@@ -195,8 +195,13 @@ def instrument_npu(src):
                  '        stage = perf::Clock::now();')
     npu = change(npu, '        const auto* result = dispatch(format.kernel,',
                  '        perf::add(perf::instruction_sync, stage);\n        const auto* result = dispatch(format.kernel,')
-    npu = npu.replace('        block_layout::unpack_grouped_output(',
-                      '        perf::Measure unpack{perf::group_unpack};\n        block_layout::unpack_grouped_output(')
+    # Only the statements at function depth: the calls under an if/else keep their branch.
+    npu = npu.replace('\n        block_layout::unpack_grouped_output(',
+                      '\n        perf::Measure unpack{perf::group_unpack};\n        block_layout::unpack_grouped_output(')
+    npu = change(npu, '        if (sums)\n            block_layout::unpack_grouped_sums(',
+                 '        perf::Measure unpack{perf::group_unpack};\n        if (sums)\n'
+                 '            block_layout::unpack_grouped_sums(')
+    npu = insert(npu, '        const float* result = fetch(lane);', '        perf::Measure unpack{perf::group_unpack};')
     npu = change(npu, '        xrt::run run(kernel);', '        auto stage = perf::Clock::now();\n        xrt::run run(kernel);')
     npu = insert(npu, '        failed_ = true;\n        run.start();',
                  '        perf::add(perf::dispatch_configure, stage);\n'
@@ -212,8 +217,15 @@ def instrument_npu(src):
 
 
 def instrument_npu_overlap(npu):
-    npu = insert(npu, '            block_layout::pack_input(input + slot * grouped_rows_ * cols, counts[slot], tile_m, cols,\n                                     activation + slot * a_bytes);',
-                 '            perf::add(perf::activation_pack, pack_start);')
+    # The overlapped group: weight preparation of every slot, then the activation packs.
+    prepare = ('        for (size_t slot = 0; slot < slots; ++slot) {\n'
+               '            if (counts[slot]) pack_compact_expert(pool, stream, file, tensor, iq4, cols, ids[slot], split);\n'
+               '            else ids[slot] = ids.front();\n        }\n')
+    npu = change(npu, prepare, '        const auto weight_start = perf::Clock::now();\n' + prepare
+                 + '        perf::add(perf::weight_prepare, weight_start);\n'
+                 + '        const auto pack_start = perf::Clock::now();\n')
+    npu = change(npu, '        lane.int_sums = prefill_int_sums_;',
+                 '        perf::add(perf::activation_pack, pack_start);\n        lane.int_sums = prefill_int_sums_;')
     for signature in ('const ExpertIds& group, const ExpertRows& counts, const float* input) override {',
                       'void start_grouped(bool down, size_t index) override {',
                       'void wait_grouped() override {',
@@ -224,7 +236,7 @@ def instrument_npu_overlap(npu):
         ('        lane.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, slots * a_bytes, 0);', 'activation_sync', 'true'),
         ('            lane.instruction.sync(XCL_BO_SYNC_BO_TO_DEVICE);', 'instruction_sync', 'true'),
         ('        const auto state = overlap_run_.wait(timeout_);', 'wait', 'lane.expert'),
-        ('        const bool finite = all_finite(result, lane.floats);', 'finite_scan', 'lane.expert'),
+        ('        const bool finite = lane.int_sums || all_finite(result, lane.floats);', 'finite_scan', 'lane.expert'),
     ):
         indent = line[:len(line) - len(line.lstrip())]
         prefix = '' if condition == 'true' else f'if ({condition}) '
@@ -232,8 +244,22 @@ def instrument_npu_overlap(npu):
                      f'{indent}{prefix}perf::add(perf::{stage}, profile_start);')
     npu = change(npu, '        xrt::run next(*lane.kernel);',
                  '        const auto configure_start = perf::Clock::now();\n        xrt::run next(*lane.kernel);')
-    npu = insert(npu, '        overlap_run_.start();',
+    # NPU time of the expert launches: in flight (start to the end of the wait) and idle between two launches
+    # of one expert stage.
+    npu = change(npu, '        overlap_run_.start();',
+                 '        if (lane.expert && perf::idle_open) perf::add(perf::expert_idle, perf::idle_start);\n'
+                 '        perf::idle_open = false;\n'
+                 '        overlap_run_.start();\n'
+                 '        perf::flight_start = perf::Clock::now();\n'
                  '        if (lane.expert) perf::add(perf::configure, configure_start);')
+    npu = insert(npu, '        overlap_flight_ = nullptr;\n        failed_ = false;\n        lane.done = lane.fresh = true;',
+                 '        if (lane.expert) {\n'
+                 '            perf::add(perf::expert_flight, perf::flight_start);\n'
+                 '            perf::idle_start = perf::Clock::now();\n'
+                 '            perf::idle_open = true;\n'
+                 '        }')
+    npu = change(npu, '    void finish_grouped() noexcept override { release_lanes(); }',
+                 '    void finish_grouped() noexcept override { release_lanes(); perf::idle_open = false; }')
     npu = change(npu, '        lane.output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, lane.floats * sizeof(float), 0);',
                  '        const auto readback_start = perf::Clock::now();\n'
                  '        lane.output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, lane.floats * sizeof(float), 0);')

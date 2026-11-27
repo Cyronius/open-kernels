@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -819,6 +820,181 @@ void unpack_grouped_output(const float* src, const size_t* counts, size_t slots,
                 auto* out = dst + (slot * slot_rows + row) * n + group * tile_n;
                 for (size_t lane = 0; lane < tile_n; lane += 8)
                     std::copy_n(sub_tile + lane * decode_tile_m, 8, out + lane);
+            }
+        }
+    }
+}
+
+int scale_shift(const uint8_t* src, bool iq4, size_t n, size_t k) {
+    const size_t block_bytes = iq4 ? 18 : 34, blocks = n * (k / tile_k);
+    float peak = 0;
+    for (size_t i = 0; i < blocks; ++i) {
+        uint16_t raw_scale;
+        std::memcpy(&raw_scale, src + i * block_bytes, sizeof(raw_scale));
+        // The kernel converts the BF16 scale of the weight tile.
+        peak = std::max(peak, std::fabs(bf16_to_f32(bf16_rne(fp16_to_f32(raw_scale)))));
+    }
+    if (!std::isfinite(peak)) fail("non-finite Inkling weight scale");
+    if (!(peak > 0)) return 0;
+    int exponent;
+    std::frexp(peak, &exponent);  // peak = f * 2^exponent with f below 1: f * 2^15 fits int16
+    return 15 - exponent;
+}
+
+void pack_input_rows(const float* src, size_t rows, size_t m, size_t k, int weight_shift, uint8_t* dst,
+                     int* row_shifts) {
+    constexpr size_t max_chunks = 96;
+    constexpr int max_boost = 12, max_gain = 12, empty = -1000;
+    const size_t chunks_k = k / tile_k, tile_words = tile_m * (tile_k + 8);
+    if (rows > m || m % tile_m || k % tile_k || chunks_k > max_chunks) fail("invalid Inkling activation tile shape");
+    auto* words = reinterpret_cast<int16_t*>(dst);
+    std::memset(dst, 0, (m / tile_m) * chunks_k * tile_words * sizeof(int16_t));
+    for (size_t tile = 0; tile < (m / tile_m) * chunks_k; ++tile) {
+        words[tile * tile_words] = static_cast<int16_t>(weight_shift);
+        std::fill_n(words + tile * tile_words + 8, tile_m / 2, static_cast<int16_t>(sum_shift));
+    }
+    std::fill_n(row_shifts, m, 0);
+    for (size_t first = 0; first < rows; first += 2) {
+        // The two rows of a pair leave the core through one shift. Each row has its own power of two, and
+        // each K tile of the pair one more on top of it: the largest that keeps both rows' codes in int16.
+        const size_t pair_rows = std::min<size_t>(2, rows - first);
+        int exponents[2][max_chunks], shifts[2] = {0, 0};
+        bool live[2] = {false, false};
+        for (size_t i = 0; i < pair_rows; ++i) {
+            const float* x = src + (first + i) * k;
+            int top = empty;
+            for (size_t kb = 0; kb < chunks_k; ++kb) {
+                float peak = 0;
+#ifdef __AVX2__
+                const auto mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+                auto high = _mm256_and_ps(_mm256_loadu_ps(x + kb * tile_k), mask);
+                for (size_t lane = 8; lane < tile_k; lane += 8)
+                    high = _mm256_max_ps(high, _mm256_and_ps(_mm256_loadu_ps(x + kb * tile_k + lane), mask));
+                // An unordered compare: a NaN in the tile reaches the check below.
+                const auto bad = _mm256_movemask_ps(_mm256_cmp_ps(high, high, _CMP_UNORD_Q));
+                auto half = _mm_max_ps(_mm256_castps256_ps128(high), _mm256_extractf128_ps(high, 1));
+                half = _mm_max_ps(half, _mm_movehl_ps(half, half));
+                half = _mm_max_ss(half, _mm_shuffle_ps(half, half, 1));
+                peak = bad ? std::numeric_limits<float>::quiet_NaN() : _mm_cvtss_f32(half);
+#else
+                for (size_t j = 0; j < tile_k; ++j) {
+                    const float size = std::fabs(x[kb * tile_k + j]);
+                    if (!(size <= peak)) peak = size;   // keeps a NaN
+                }
+#endif
+                if (!std::isfinite(peak)) fail("non-finite Inkling block activation");
+                exponents[i][kb] = empty;
+                if (peak > 0) std::frexp(peak, &exponents[i][kb]);
+                top = std::max(top, exponents[i][kb]);
+            }
+            live[i] = top != empty;
+            if (live[i]) shifts[i] = std::clamp(15 - top, -126, 110);
+        }
+        const size_t group = first / tile_m, pair = (first % tile_m) / 2;
+        auto* tiles = words + group * chunks_k * tile_words;
+        int boosts[max_chunks];
+        // The largest |sum| a pair can reach, in units of 2^(sum_shift - gain) below one code * weight * scale.
+        double bound = 0;
+        for (size_t kb = 0; kb < chunks_k; ++kb) {
+            int boost = max_boost;
+            for (size_t i = 0; i < pair_rows; ++i)
+                if (exponents[i][kb] != empty) boost = std::min(boost, 15 - exponents[i][kb] - shifts[i]);
+            boost = std::max(boost, 0);
+            boosts[kb] = boost;
+            uint32_t most = 0;
+            for (size_t i = 0; i < pair_rows; ++i) {
+                if (exponents[i][kb] == empty) continue;
+                const size_t r = (first + i) % tile_m;
+                const float* x = src + (first + i) * k + kb * tile_k;
+                auto* codes = tiles + kb * tile_words + tile_m * 8 + (r / 4) * (4 * tile_k) + (r % 4) * 8;
+                const float multiplier = std::ldexp(1.0f, shifts[i] + boost);
+                uint32_t total = 0;
+#ifdef __AVX2__
+                const auto scale = _mm256_set1_ps(multiplier);
+                auto sizes = _mm256_setzero_si256();
+                for (size_t lane = 0; lane < tile_k; lane += 8) {
+                    const auto code = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + lane), scale));
+                    sizes = _mm256_add_epi32(sizes, _mm256_abs_epi32(code));
+                    // The peak can round to 2^15.
+                    const auto packed = _mm_packs_epi32(_mm256_castsi256_si128(code), _mm256_extracti128_si256(code, 1));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(codes + lane * 4), packed);
+                }
+                auto sum = _mm_add_epi32(_mm256_castsi256_si128(sizes), _mm256_extracti128_si256(sizes, 1));
+                sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0x4e));
+                sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0xb1));
+                total = static_cast<uint32_t>(_mm_cvtsi128_si32(sum));
+#else
+                for (size_t lane = 0; lane < tile_k; ++lane) {
+                    const long code = std::lrint(x[lane] * multiplier);
+                    total += static_cast<uint32_t>(std::labs(code));
+                    codes[(lane / 8) * 32 + lane % 8] = static_cast<int16_t>(std::clamp(code, -32768l, 32767l));
+                }
+#endif
+                most = std::max(most, total);
+            }
+            bound += std::ldexp(static_cast<double>(most), -boost);
+        }
+        // A weight code is at most 128 and a scale code below 2^15: |sum| <= bound * 2^(22 - sum_shift + gain),
+        // plus half a unit of rounding for each K tile.
+        int gain = 0;
+        if (bound > 0) {
+            int exponent;
+            std::frexp(bound, &exponent);   // bound < 2^exponent
+            gain = std::clamp(30 - (22 - sum_shift) - exponent, 0, max_gain);
+        }
+        for (size_t kb = 0; kb < chunks_k; ++kb)
+            tiles[kb * tile_words + 8 + pair] = static_cast<int16_t>(sum_shift + boosts[kb] - gain);
+        for (size_t i = 0; i < pair_rows; ++i)
+            if (live[i]) row_shifts[first + i] = shifts[i] + gain;
+    }
+}
+
+void unpack_output_sums(const float* src, size_t rows, size_t m, size_t n, const int* row_shifts, int weight_shift,
+                        float* dst) {
+    const size_t groups = n / tile_n, per_column = groups / array_cols;
+    const auto* sums = reinterpret_cast<const int32_t*>(src);
+    for (size_t row = 0; row < rows; ++row) {
+        const float scale = std::ldexp(1.0f, sum_shift - row_shifts[row] - weight_shift);
+        for (size_t group = 0; group < groups; ++group) {
+            const size_t packed_group = (group % array_cols) * per_column + group / array_cols;
+            const auto* in = sums + (packed_group * m + row) * tile_n;
+            auto* out = dst + row * n + group * tile_n;
+            for (size_t j = 0; j < tile_n; ++j) out[j] = static_cast<float>(in[j]) * scale;
+        }
+    }
+}
+
+void unpack_grouped_sums(const float* src, const size_t* counts, size_t slots, size_t core_rows, size_t n,
+                         const int* row_shifts, const int* weight_shifts, float* dst, bool paired) {
+    const size_t groups = n / tile_n, per_column = groups / array_cols, per_core = groups / core_rows;
+    const auto* sums = reinterpret_cast<const int32_t*>(src);
+    // One thread, as the FP32 unpack. This is the first read of the launch's output, so each band is read front
+    // to back: the four rows of a row tile lie interleaved, 8 values of each for every 8 outputs.
+    for (size_t slot = 0; slot < slots; ++slot) {
+        float scales[tile_m] = {};
+        for (size_t row = 0; row < counts[slot]; ++row)
+            scales[row] = std::ldexp(1.0f, sum_shift - row_shifts[slot * tile_m + row] - weight_shifts[slot]);
+        for (size_t group = 0; group < groups; ++group) {
+            const size_t stripe = paired ? paired_band(group, groups, core_rows)
+                                         : (group % array_cols) * per_column + group / array_cols;
+            const size_t dma_group = (stripe % per_core) * core_rows + stripe / per_core;
+            const auto* tile = sums + (slot * groups + dma_group) * tile_m * tile_n;
+            for (size_t first = 0; first < counts[slot]; first += decode_tile_m) {
+                const size_t rows = std::min(decode_tile_m, counts[slot] - first);
+                const auto* in = tile + first * tile_n;
+                auto* out = dst + (slot * tile_m + first) * n + group * tile_n;
+                for (size_t lane = 0; lane < tile_n; lane += 8)
+                    for (size_t r = 0; r < rows; ++r) {
+#ifdef __AVX2__
+                        _mm256_storeu_ps(out + r * n + lane, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(in + lane * decode_tile_m + r * 8))),
+                            _mm256_set1_ps(scales[first + r])));
+#else
+                        for (size_t j = 0; j < 8; ++j)
+                            out[r * n + lane + j] =
+                                static_cast<float>(in[lane * decode_tile_m + r * 8 + j]) * scales[first + r];
+#endif
+                    }
             }
         }
     }

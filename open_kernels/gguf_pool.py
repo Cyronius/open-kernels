@@ -178,6 +178,17 @@ def dequant_q8_0(raw: np.ndarray) -> np.ndarray:
 # the same table (a finer-grained scale on top of it).
 IQ4_NL_VALUES = np.array([-127, -104, -83, -65, -49, -35, -22, -10,
                            1, 13, 25, 38, 53, 69, 89, 113], dtype=np.int8)
+# One int16 for each packed byte: the value of its low nibble in the low byte, of its high nibble in the high
+# byte (designs/inkling2/iq4_lut.h, IQ4_PAIR_LUT). An AIE2P four-access lookup reads two copies from each bank,
+# and the copies alternate every 32 bytes: 16 entries, then the same 16 again. The 16-entry nibble table of two
+# back-to-back copies is that layout too.
+def iq4_nl_pairs():
+    pairs = ((IQ4_NL_VALUES[np.arange(256) >> 4].astype(np.int16) << 8)
+             | (IQ4_NL_VALUES[np.arange(256) & 15].astype(np.int16) & 0xFF)).astype(np.int16)
+    return np.repeat(pairs.reshape(16, 16), 2, axis=0).ravel()
+
+
+IQ4_NL_PAIRS = iq4_nl_pairs()
 IQ4_NL_BYTES = 18        # fp16 d, 16 nibble bytes
 IQ4_XS_BYTES = 136      # fp16 d, 2 B of 2-bit scale highs, 4 B of 4-bit scale lows, 128 code bytes
 
