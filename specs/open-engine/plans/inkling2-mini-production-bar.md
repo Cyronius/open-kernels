@@ -5794,7 +5794,9 @@ Decode (the 2.3x gap), in order:
 2. **Screened head.** Stream a 4-bit plane of the Q8 head (about half of its 0.49 GB) and compute the candidate
    rows exactly on the host from the GGUF, with per-row error bounds deciding the candidates. About 6% of a token,
    and the top logits become exact.
-3. **Dense traffic.** 30 MB a visit against Artlite's 23 MB: audit the split-scale wire for padding.
+3. **Dense traffic.** Closed without a change: the GGUF's Q8_0 attention tensors of a layer are 28.7 MB (gate,
+   q and output 7.52 MB each, k and v 2.51 MB each, rel 0.94 MB, the small projections), so our 30 MB a visit
+   carries 4% over the file. Artlite's 23 MB a visit is for the Unsloth file and was not traced further.
 4. **Multi-row steps.** A second token costs Artlite 0.35 of a step and us about 0.6, because a k-row verify reads
    the dense weights k times. Dense launches with separate inputs per row would move DSpark's break-even.
 5. **Host stages and launch count.** Controller 20 ms and K/V 13 ms a token on the host, and about 200 launches a
@@ -5829,17 +5831,21 @@ zero sums, `INKLING2_EXPERT_REPEAT=R` computes every tile R times (the extra pas
   the weight transfer and the launch itself, and the arithmetic hides under them.
 - Each further pass adds 0.39 ms a launch (880 ms a block). So one pass of arithmetic is about 880 ms a block
   against about 1,575 ms of launch time: it fills a little over half of the window it hides in.
-- 880 ms for 98,304 real expert rows of 3.5M multiply-adds is 12 G multiply-adds a second a core. The kernel computes
-  whole 16-row tiles (a column step of 4,096 multiply-adds is 144 bundles), and at 256 tokens roughly half of the
-  rows it computes are padding.
+- 880 ms for the block's 98,304 routed rows (256 tokens, 8 experts, 48 visits) of 7.96M multiply-adds each (gate and
+  up 2,304 x 2,304, down 1,152 x 2,304) is 28 G multiply-adds a second a core on real rows. A column step of 4,096
+  multiply-adds is 144 bundles, 28 a cycle, so by this count the cores spend little on padding rows at 256 tokens
+  (inferred from the two rates; the padded rows were not counted).
 
 What this says about more rows a weight pass (item 1 below): with chunks large enough to fill tiles and 64 or more
 rows a pass, the transfer and the launch overhead of a block's experts (about 1,575 ms) shrink toward zero, and the
-arithmetic becomes the bound: 880 ms a block as it is, perhaps 450-500 ms without the padding rows. That takes a
-3.9 s block to about 2.8-3.2 s: 1.2x to 1.4x on prefill, not the 7-10x of Artlite's lead. The rest of that lead has
-to come from the arithmetic itself (Artlite's reported prefill implies about 3.5 times our multiply-adds a core a
-second: one core dequantizes for three that only accumulate), from the dense projections and attention on the same
-footing, and from the host stages. Larger chunks are necessary for all of it and sufficient for none.
+arithmetic becomes the bound: 880 ms a block as it is. That takes a 3.9 s block to about 3.2 s: 1.2x on prefill,
+not the 7-10x of Artlite's lead. The rest of that lead has to come from the arithmetic itself, from the dense
+projections and attention, and from the host stages. Artlite's reported 1.73 ms a prompt token for about 4.4 G
+multiply-adds (experts 3.06 G, dense 1.38 G) is about 80 G a core a second if all 32 cores work, three times
+ours: its notes describe one core dequantizing for three that only accumulate. Our dense projections are already
+bound by arithmetic at a similar rate to the experts (0.67 s a block for 1.38 G a token against 70 ms of weight
+transfer), so larger chunks do not help them. Larger chunks are necessary for the rest and sufficient for none
+of it; the multiply-add rate of the kernels is the first-order term.
 
 ## Rebuild the v11 kernel bundle
 
