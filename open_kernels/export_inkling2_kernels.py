@@ -146,12 +146,16 @@ def main():
                         help="include the 256-row near-range block attention stream")
     parser.add_argument("--singleton-decode", action=argparse.BooleanOptionalAction, default=True,
                         help="dense decode projections on the NPU with a shared Q8 prefill pool (about 1 GiB more memory)")
-    parser.add_argument("--kv-format", choices=("bf16", "q8", "k4v8", "k8v4", "k4v4"), default="bf16",
-                        help="K/V cache format: q8 keeps int8 codes with a BF16 scale per 32 dims (singleton decode)")
-    parser.add_argument("--prefill-int-sums", action="store_true",
+    parser.add_argument("--kv-format", choices=("bf16", "q8", "k4v8", "k8v4", "k4v4"),
+                        help="K/V cache format: codes with a BF16 scale per 32 dims (q8: int8 for K and V; k4v4: "
+                             "nibbles for both), or bf16 rows. Default k4v4 with singleton decode, the fastest "
+                             "at long context (at 16K about 0.012-0.016 mean KL from bf16, q8 0.0025); bf16 without")
+    parser.add_argument("--prefill-int-sums", action=argparse.BooleanOptionalAction, default=True,
                         help="the prefill expert legs and dense projections keep int32 sums on the cores; the "
                              "host applies the exponents")
     args = parser.parse_args()
+    if args.kv_format is None:
+        args.kv_format = "k4v4" if args.singleton_decode else "bf16"
     if args.kv_format != "bf16" and not args.singleton_decode:
         parser.error("a quantized --kv-format requires singleton decode")
     if args.reclaim_packed_keys and not args.wide_old_attention:

@@ -5568,6 +5568,13 @@ At 262K the 4/4 cache with the static tier decodes 2.5x faster than BF16. A 512-
 left is core arithmetic at about 2,500 cycles a chunk (2,000 in the row kernel, of which the PV step is half, and
 the frame copies). The other stages of a token (experts, dense, controller, head) are about 240 ms.
 
+**One-row fast path.** For a single row (decode) the kernel gathers the row's 8 lanes of the four d tiles of a
+scale block into one FP step: the PV stage is 4 x 84 bundles a chunk instead of 16 x 64, for 752 B more code. Every
+lane sees the same operations, so decode logits are bit-equal to the kernel before it (32 of 32 rows at 2,048 + 32,
+24 of 24 on padded 131K and 262K contexts), and partial accept stays exact (10 of 10 across the static boundary, 20
+of 20 at prefixes 5 and 1,021). Full-attention dispatch a token, 4/4 with the static tier: 138 to 100 ms at 131K and
+277 to 234 ms at 262K (load average 14-28 across the four runs, NOISY); decode 411 to 320 and 594 to 526 ms.
+
 **Fitted step for 4-bit values.** With the step of a block chosen for the least squared error instead of from the
 peak, 16K fake-quant mean KL went from 0.0177 to 0.0083 and 0.0104 (two bridges) for 8/4, and from 0.0163 to 0.0124
 and 0.0148 for 4/4. The same fit on 4-bit keys went from 0.0051 to 0.0111 for 4/8. The encoder fits value rows at
@@ -5637,7 +5644,13 @@ on `PATH`.
 python open_kernels/export_inkling2_kernels.py --out .plans/inkling2/rebuilt-v11
 ```
 
-The exporter compiles 40 streams, then runs the Inkling manifest recipe. It creates a new output
+Since 2026-11-27 the defaults build for speed: a 4/4 quantized K/V cache with its static attention tier
+(`--kv-format k4v4`) and int32 prefill sums (`--prefill-int-sums`). The K/V format is the choice that costs
+quality: about 0.012-0.016 mean KL from BF16 rows at 16K against 0.0025 for `q8`, for 2.5x the decode speed of
+BF16 at a 262K context. `--kv-format q8` or `bf16` and `--no-prefill-int-sums` select the others; packaging older
+compiler outputs needs the format they were built for.
+
+The exporter compiles its streams, then runs the Inkling manifest recipe. It creates a new output
 directory after packaging succeeds. Set `--build-dir` to choose where the compiler outputs go, or
 add `--package-only` to package the 40 existing stream directories with that layout.
 

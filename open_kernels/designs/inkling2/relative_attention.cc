@@ -65,8 +65,10 @@ __attribute__((noinline)) void decode_rows(const uint8_t* __restrict query, cons
     for (int32_t rt = 0; rt * 4 < rows; ++rt) {
         // A row with no visible key in this chunk, and the unused rows of the tile, keep every bit of their
         // sums: verify passes such a row through chunks that the same token's decode never reads.
+        // The one-row path reads only its own lanes of the codes, which it writes in full.
+        if (rows != 1)
 #pragma clang loop unroll(disable)
-        for (unsigned i = 0; i < 16; ++i) aie::store_v(codes + i * 32, aie::zeros<int16_t, 32>());
+            for (unsigned i = 0; i < 16; ++i) aie::store_v(codes + i * 32, aie::zeros<int16_t, 32>());
         aie::store_v(keeps, aie::broadcast<float, 32>(1.0f));
         aie::store_v(lives, aie::zeros<float, 32>());
         bool any = false;
@@ -142,6 +144,42 @@ __attribute__((noinline)) void decode_rows(const uint8_t* __restrict query, cons
             }
         }
         if (!any) continue;
+        if (rows == 1) {
+            // One row (decode): its 8 lanes of the four d tiles of a scale block share one FP step. Every lane
+            // sees the operations of the loop below, so the sums have the same bits.
+            v32b kh, kl;
+            split32(aie::broadcast<float, 32>(keeps[0]), kh, kl);
+#pragma clang loop unroll(disable)
+            for (unsigned b = 0; b < blocks; ++b) {
+                const auto* a = codes + b * 4 * 32;
+                aie::vector<int32_t, 32> sums;
+                v32f old;
+#pragma clang loop unroll(full)
+                for (unsigned j = 0; j < 4; ++j) {
+                    Dot dot;
+                    dot.mul(aie::load_v<32>(a), codes_at<value_bits>(vb, (b * 4 + j) * 4));
+#pragma clang loop unroll(full)
+                    for (unsigned s = 1; s < 4; ++s)
+                        dot.mac(aie::load_v<32>(a + s * 32), codes_at<value_bits>(vb, (b * 4 + j) * 4 + s));
+                    sums.insert(j, dot.to_vector<int32_t>().extract<8>(0));
+                    old.insert(j, aie::load_v<8>(out + (b * 4 + j) * 32));
+                }
+                v32b ah, al, oh, ol;
+                split32(aie::to_float<float>(sums, 0), ah, al);
+                split32(old, oh, ol);
+                const auto scale = aie::broadcast<int16_t, 32>(reinterpret_cast<const int16_t*>(scales)[b * 32])
+                                       .cast_to<bfloat16>();
+                accf32 o = aie::mul(oh, kh);
+                o = aie::mac(o, oh, kl);
+                o = aie::mac(o, ol, kh);
+                o = aie::mac(o, ah, scale);
+                o = aie::mac(o, al, scale);
+                const v32f next = o.to_vector<float>();
+#pragma clang loop unroll(full)
+                for (unsigned j = 0; j < 4; ++j) aie::store_v(out + (b * 4 + j) * 32, next.extract<8>(j));
+            }
+            continue;
+        }
         const auto live = aie::gt(aie::load_v<32>(lives), aie::zeros<float, 32>());
         v32b kh, kl;
         split32(aie::load_v<32>(keeps), kh, kl);
