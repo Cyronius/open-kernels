@@ -160,9 +160,9 @@ def main():
     parser.add_argument("--prefill-int-sums", action=argparse.BooleanOptionalAction, default=True,
                         help="the prefill expert legs and dense projections keep int32 sums on the cores; the "
                              "host applies the exponents")
-    parser.add_argument("--prefill-dense-bfp16", action=argparse.BooleanOptionalAction, default=False,
+    parser.add_argument("--prefill-dense-bfp16", action=argparse.BooleanOptionalAction, default=True,
                         help="the dense projections of prefill blocks of 16 rows or more as whole-block bfp16 GEMMs "
-                             "(designs/gemm_bfp16); decode and verify keep the Q8 kernels")
+                             "(designs/gemm_bfp16, about 0.8 GiB more memory); decode and verify keep the Q8 kernels")
     args = parser.parse_args()
     if args.kv_format is None:
         args.kv_format = "k4v4" if args.singleton_decode else "bf16"

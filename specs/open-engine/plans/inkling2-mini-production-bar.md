@@ -6008,6 +6008,14 @@ depressed by load too.
 Against Artlite's reported figures the gap is now 3.5-4x on prefill (118-135 against 472-578 tok/s) and 1.65x on
 decode (6.84-7.06 against 11.5 tok/s).
 
+**The default bundle now carries the bfp16 dense streams** (`--prefill-dense-bfp16` is on by default; K4/V4, static
+tier, int32 expert sums as before; manifest SHA-256 `1aad1bd8...`, installed in the model folder, the bundle of
+the morning kept at `inkling2/model-open_kernels-2026-11-27-fk4v4`). Against the bundle without them, 2,048-token
+chunks, idle machine (`gates/fb`, `gates/phaseF.log`): steady prefill at 8K 125.4 against 120.5 tok/s; mean KL
+against llama.cpp at 2,048 + 64 0.0066 against 0.0093 (both are the K4/V4 cache's level); partial accept 30 of
+30; `serve_smoke.py` on the installed bundle 9 of 9 (`serve/smoke5.log`). The K4/V4 encoder costs prefill about 4%
+at this chunk size (133 tok/s with BF16 K/V and the same streams).
+
 What it shows:
 
 - Chunks give 1.43x at 2,048 and 1.47x at 4,096 with the kernels as they are. The expert launches fill their

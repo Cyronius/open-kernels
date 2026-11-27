@@ -6352,7 +6352,7 @@ one launch per overlapped group of 8 slots x 16 rows, with the same core SiTU an
 singleton stream. Verify rows on IQ4_NL layers then match direct decode bit for bit; Q8_0 layers verify row by row
 on the singleton stream because grouped Q8 keeps the one-scale prefill arithmetic.
 
-The optional `prefill_dense_bfp16` object (`--prefill-dense-bfp16`, off by default) names a second route for the
+The optional `prefill_dense_bfp16` object (`--prefill-dense-bfp16`, on by default) names a second route for the
 dense attention projections of a prefill block of 16 rows or more: `format` `bfp16ebs8-m64-k64-n128`, `rows` 256,
 and `streams`, each `[inputs, outputs]`, of `dense-bfp16.xclbin` (`designs/gemm_bfp16`, one image, a stream a shape:
 `dense-bfp16-fused` 2,304 by 9,216, `dense-bfp16-query` 2,304 by 7,168, `dense-bfp16-kv` 2,304 by 1,024,
