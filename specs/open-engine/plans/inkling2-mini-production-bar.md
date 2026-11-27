@@ -5683,6 +5683,46 @@ Failed or dropped on the way:
   an `else`, so the profiled bridge ran the FP32 unpack over int32 sums and reported non-finite activations. The
   kernels were right. The replacement is anchored at the line start now.
 
+### External reference: Artlite (2026-11-27)
+
+Artlite published an NPU port of this model for the same machine class (Strix Halo):
+[issue comment](https://github.com/artlite-project/artlite/issues/24#issuecomment-7204345765) and
+[docs/models/inkling2.md](https://github.com/artlite-project/artlite/blob/main/docs/models/inkling2.md) at
+`e581d13e`. Its numbers are its authors' and were not reproduced here; ours are from the sections above (power mode
+`default`, shared machine).
+
+| | Artlite (reported) | This port (measured) |
+| --- | ---: | ---: |
+| GGUF | Unsloth UD-Q4_K_XL (NVFP4 and Q8_0 experts) | ggml-org IQ4_NL (late layers Q8_0) |
+| Decode, short context | 11.5 tok/s | about 5 tok/s (190-207 ms a token) |
+| Decode at 32K | 9.7 tok/s | 4.4 tok/s with K4/V4 (227 ms), 3.7 with BF16 K/V |
+| Prefill at 1K | 472 tok/s | 52 tok/s (development sweep, NOISY) |
+| Prefill at 32K | 578 tok/s (56.7 s) | 58-59 tok/s (556-562 s) |
+| Weights read a decode token | 2.95 GB (dense 1.09, experts 1.86; head screened) | 3.78 GB (dense 1.44, experts 1.85, head 0.49) |
+| KL against llama.cpp CPU, same file | 0.0025 decode; 0.0017 and 0.0025 after 1,024 and 2,560 prompt tokens | 0.0021 near position 512 (BF16 K/V); 0.026 at 1,026 (open) |
+| Longest prompt tested | 64K | 262K (exact recall) |
+| K/V cache | 16-bit (3.4 GB at 33K positions) | K4/V4 by default (KL 0.011-0.016 against BF16 K/V) |
+
+What its description says it does differently, as leads and not as measurements of ours:
+
+- **Decode is one dispatch a token** for all 48 visits and the head, with the residual states, depth mixes,
+  controllers, K and V convolutions and K/V caches on the cores. Ours launches each visit's experts, dense
+  projections and attention separately (about 180 ms of device wait and 40 ms of host work a token). Its 87 ms for
+  2.95 GB is 34 GB/s, the rate measured here on Strix Point and 1.6x the 21 GB/s of this machine in power mode
+  `default`.
+- **Prefill chunks are 64 to 8,192 tokens and the experts' weights are streamed once a chunk.** Ours reads nearly
+  every expert once per 256-token block (about 2,240 launches, 1.07 s of device wait a block), so the weight stream
+  is spread over 32 times fewer tokens.
+- **Full attention at 32K costs it 16 ms a token** (103 against 87 ms) on a 16-bit cache. Ours spends 52 ms (K4/V4) to 77 ms (BF16) a token in
+  full-attention dispatch at 32K, and moved to a 4-bit cache to cut it.
+- **The head is screened**: the host computes the largest logits exactly and the 0.49 GB head stream is not read.
+
+Consequences for this plan: the "near optimal" row cannot stand as done (a factor of 2.3 on decode and 10 on prefill
+is on the table on the same hardware); the Unsloth file it runs is the one with the lower KL in our own quant
+comparison and needs the NVFP4 kernels; and its agreement with llama.cpp at 1,024 and 2,560 prompt tokens says
+llama.cpp is probably right at the sliding-window boundary, where ours is still 0.026 away. That boundary check
+should be rerun on the current engine against a current llama.cpp before anything else is tuned.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools
@@ -5875,7 +5915,7 @@ worktree files and left 10 ignored build outputs outside the audited source tree
 | Gate | Current evidence | Remaining work |
 | --- | --- | --- |
 | Block prefill | Phlegm selected 256-token layer-major blocks with IQ4_NL and Q8_0 experts, relative attention, and Q8 dense projections on the NPU. The 8,225-token comparison checked 32 full blocks and a 33-token tail. The 131K recall completed 512 blocks with zero host attention fallbacks. Linux (Strix Halo): 32K and 131K recall through `phlegm serve` on the block route | Repeat the route checks on the release bundle |
-| Near-optimal prefill and decode | Decode reads about 3.78 GB of weights a token; on Linux its 179 ms of device wait is 21 GB/s in NPU power mode `default` (Strix Point: 35 GB/s). Host work left a token: controller ~20 ms, K/V ~13 ms after the resident K/V buffers, route ~4 ms. A 256-row prefill block is 6.6-6.8 s: expert device wait 1.78 s against a 1.4 s DMA floor, about 1.9 s of host work around the grouped launches, dense 1.09 s, attention 0.60 s. Linux development sweep 35.9-51.8 tok/s prefill, 3.45-4.71 tok/s decode (NOISY). 2026-11-27: int32 sums and the pair IQ4_NL table halve the expert device wait (1.19 to 0.62 s a block; +8% prefill at 1,536 tokens); a quantized K/V cache takes decode at a padded 262K context from 1,234 to 845 (8/8) or 774 ms (4/4) | Done for the bar: profiled, decode at the DMA rate, what is left named. Further work: measure in NPU power mode `performance` (needs root); the host work around grouped prefill launches (about 2 s a block) now bounds them; long-context decode still pays for zero bias bytes and 4,096-key launches |
+| Near-optimal prefill and decode | Decode reads about 3.78 GB of weights a token; on Linux its 179 ms of device wait is 21 GB/s in NPU power mode `default` (Strix Point: 35 GB/s). Host work left a token: controller ~20 ms, K/V ~13 ms after the resident K/V buffers, route ~4 ms. A 256-row prefill block is 6.6-6.8 s: expert device wait 1.78 s against a 1.4 s DMA floor, about 1.9 s of host work around the grouped launches, dense 1.09 s, attention 0.60 s. Linux development sweep 35.9-51.8 tok/s prefill, 3.45-4.71 tok/s decode (NOISY). 2026-11-27: int32 sums and the pair IQ4_NL table halve the expert device wait (1.19 to 0.62 s a block; +8% prefill at 1,536 tokens); a quantized K/V cache takes decode at a padded 262K context from 1,234 to 845 (8/8) or 774 ms (4/4) | Reopened 2026-11-27: Artlite reports 2.3x our decode and 10x our prefill on the same machine class (see "External reference: Artlite"). Profiled, decode at this machine's DMA rate in power mode `default`, what is left named. Further work: measure in NPU power mode `performance` (needs root); the host work around grouped prefill launches (about 2 s a block) now bounds them; long-context decode still pays for zero bias bytes and 4,096-key launches |
 | Real context | `phlegm serve` passed all three depths at 8K, 32K and 131K on the baseline. The packed-key candidate returned the exact 90% needle at 131K with 89 min 27 s of profiled prefill, no host attention fallback, and zero power or PCI context events. Linux: 32K at 50% depth (`ZIRCON-7429`, 542 s), 131K at 90% depth (`ONYX-7549`, 128,981 prompt tokens, 2,533 s for the request) and 262K at 90% depth (`ZIRCON-4566`, 256,016 prompt tokens, 9,535 s) exact | Measure 1M Phlegm memory, prefill, and recall (18-39 h of prefill extrapolated from the 131K and 262K block costs; the quantized K/V cache and a faster old-key prefill term come first) |
 | NPU coverage | Routed experts, relative-position attention, dense attention projections (block and singleton), the prefill loop controller and Q8 logits run on the NPU. Host stages named in the Linux section: decode controller (~20 ms), K/V packing (~13 ms), routing (~4 ms); prefill SiTU, gather, reduce and grouped-launch packing (~1.9 s a 256-row block) | Prefill SiTU on the NPU (open item 3); decode controller has no room in the singleton image |
 | Speculative decoding | DSpark and prompt lookup are bit-equal to direct decode (partial accept 30 of 30 on Linux; 18 of 18 forced-acceptance cases on Strix Point). After the cheaper verify (`3485bfa`: 2/4/8 rows 304/514/957 ms against 190-207 ms decode), the Linux survey over six prompts gave DSpark -8% to +17% wall (tokens a cycle 1.37-2.76) and prompt lookup slower on all six. Measured reason: each extra verify row costs ~0.6 decode tokens because the routed experts (8 of 128) differ per token and decode is weight-DMA-bound | Shipped opt-in, off by default; multi-token separate-input dense launches would move the break-even down |
