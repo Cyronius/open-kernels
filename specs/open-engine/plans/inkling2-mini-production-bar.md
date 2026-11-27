@@ -6029,6 +6029,33 @@ What it shows:
 - What remains of 1,871 ms: experts 823 (launches 767; pack, unpack, gather, SiTU and reduce on the host 340,
   overlapped with them), attention 479, dense 120, convolutions and mixes 250, the rest about 200.
 
+### Experts on the bfp16 multiply: sizing (2026-11-27)
+
+`gemm_bfp16` standalone at the experts' shapes, 256 rows, bfp16 weights already in DDR, idle machine (12 runs each,
+`inkling2/gemm-bfp16/test-gu256`, `test-dn256`; outputs padded from 2,304 to 3,072 for the 1,024-output tiling):
+
+| Leg (rows x K x N) | ms a run, runs 2-12 | Median |
+| --- | --- | ---: |
+| Gate and up, 256 x 2,304 x 3,072 | 0.32-0.62 | 0.41 |
+| Down, 256 x 1,152 x 3,072 | 0.24-0.34 | 0.26 |
+
+So one expert's up to 256 rows cost about 0.67 ms in two launches, against 1.9 ms for the same rows today (16
+slots of 16 rows, four launches at 0.48 ms). With 4,096-token chunks an expert has 256 rows on average; counting
+about 180 expert passes a visit for the uneven routing, the experts would take about 360 ms per 256 tokens against
+767 now: 1.87 s to about 1.45 s per 256 tokens (about 175 tok/s). At 2,048-token chunks half of the rows of a
+256-row launch are padding and the gain is smaller, so a 128-row variant of the image is part of the work.
+
+What the build needs, none of it started:
+
+1. A weight variant of `gemm_bfp16` that converts an IQ4_NL tile (and a Q8_0 one for layers 20-23) to bfp16 in
+   the core, as `GB_B=mx4` does for MXFP4. Host-converted expert weights would be 27 GB. IQ4_NL's block scale is
+   not a power of two, so the converted mantissa is the scaled value rounded to 8 bits: a quality gate of its own.
+   The plain build also has to accept 32-row tiles (the glu epilogue's static assertion stops it today).
+2. Expert slabs addressed per launch (the stream's weight address patched to the routed expert), a gather of the
+   expert's rows into a bfp16 operand, SiTU on the host between the legs at first, and two lanes so the host work
+   overlaps the launches.
+3. Gates: KL against llama.cpp at 2,048 and 8,192, partial accept (verify keeps the exact kernels), 32K recall.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools
