@@ -111,13 +111,14 @@ with device_lock(lock), (out / 'bridge.stderr.log').open('wb') as errors, subpro
             process.wait()
 
 profile = read_profile(out / 'bridge.stderr.log')
-tokens = [row for row in profile if row['rows'] == 1 and row['position'] >= P][8:]
+tokens = [row for row in profile if row['rows'] == 1 and row['position'] >= P]
+tokens = tokens[8:] or tokens  # the first rows warm up; a short run keeps them
 blocks = [row for row in profile if row['rows'] > 1]
 stages = sorted(key for key in tokens[0] if key.endswith('_ms'))
 meta = json.loads(bridge.with_suffix('.build.json').read_text(encoding='utf-8-sig'))
 result = dict(bridge=meta['binary_sha256'], manifest=sha(args.bundle / 'manifest.json'), ids=sha(args.ids), prefix=P,
               positions=N, threads=args.threads, prefill_seconds=prefill_seconds, memory=memory,
-              decode_wall_ms_median=statistics.median(walls[8:]),
+              decode_wall_ms_median=statistics.median(walls[8:] or walls),
               decode_stage_ms_median={key: statistics.median(row[key] for row in tokens) for key in stages},
               block_ms=[row['block_ms'] for row in blocks],
               block_weight_prepare_ms=[row.get('weight_prepare_ms', 0.0) for row in blocks])

@@ -5591,11 +5591,25 @@ long context. Its price is the fake-quant KL above (0.011 at 4,096, 0.012-0.016 
   high / xhigh. `serve/smoke3.log`.
 - 32K recall through `phlegm serve`: 31,817 prompt tokens, key `ZIRCON-7429` at 50% depth recalled exactly, 240
   completion tokens, 1,000 s for the request (`serve/needle32k-k4v4.json`). The BF16 bundle took 542 s for the same
-  prompt a day earlier. The two runs are not comparable: the load average was about 30 around the second one. A
-  back-to-back profiled comparison of the two bundles at 32K is queued (`gates/phaseR.log`); until it has run, the
-  1,000 s is an open question, not a measured regression. Reading the engine, a full 256-row block of either
-  bundle takes the near-attention and wide older-key kernels, which read the host's BF16 copy of the cache; the
-  8-row kernel of a quantized cache serves decode and verify.
+  prompt a day earlier; the load average was about 30 around this run.
+- 32K prefill, the BF16-cache bundle with the same prefill kernels (`bundle-pf`) against this one, back to back on
+  the profiled bridge (32,768 WikiText-2 ids, 128 blocks, load average 4-9, NPU power mode `default`, not a
+  `--measure` run; `gates/prefill-32k`, `gates/phaseR.log`):
+
+  | | BF16 K/V | K4/V4 default |
+  | --- | ---: | ---: |
+  | Prefill, 128 blocks | 555.9 s (59.0 tok/s) | 562.1 s (58.3 tok/s) |
+  | Median block, blocks 8-24 | 3,796 ms | 3,889 ms |
+  | Median block, last 16 | 4,430 ms | 4,534 ms |
+  | K/V post stage a block (48 visits), blocks 8-24 | 30 ms | 115 ms |
+  | Expert device wait a block, blocks 8-24 | 1,053 ms | 1,071 ms |
+  | Decode after it, median of the first 8 rows | 268 ms | 227 ms |
+
+  So the 1,000 s request was load, not the bundle: prefill with the quantized cache is 1% slower, and the whole
+  difference is the host encoder (`encode_kv`: the peak step for keys and 13 candidate steps for 4-bit values, 85 ms
+  a block). A full 256-row block of either bundle takes the near-attention and wide older-key kernels, which read
+  the host's BF16 copy of the cache; the 8-row kernel of a quantized cache serves decode and verify. A block on the
+  quiet machine is 3.8-4.5 s against 7.0-7.7 s under the overnight load in the profile table below.
 
 ### Prefill expert and dense arithmetic
 
