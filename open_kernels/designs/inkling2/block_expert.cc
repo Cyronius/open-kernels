@@ -171,6 +171,10 @@ void apply_int(const uint8_t* __restrict activations, const uint8_t* __restrict 
 #endif
     if (first)
         for (unsigned i = 0; i < m * n; i += 16) aie::store_v(y + i, aie::zeros<int32_t, 16>());
+#ifdef EXPERT_NULL
+    // Timing builds only: the launch moves the same bytes and returns zero sums.
+    return;
+#endif
 #pragma clang loop unroll(disable)
     for (unsigned col = 0; col < n / micro_n; ++col) {
         aie::accum<accfloat, 16> wide(aie::load_v<micro_n>(scales + col * micro_n).grow_replicate<16>());
@@ -212,6 +216,11 @@ void apply_int(const uint8_t* __restrict activations, const uint8_t* __restrict 
 extern "C" void inkling_block_expert_int(const uint8_t* __restrict a, const uint8_t* __restrict w,
                                          const int16_t* lut0, const int16_t* lut1,
                                          float* __restrict y, int32_t first) {
+#if defined(EXPERT_REPEAT) && EXPERT_REPEAT > 1
+    // Timing builds only: the same tile computed EXPERT_REPEAT times, the extra passes into a scratch tile.
+    alignas(64) static int32_t scratch[m * n];
+    for (unsigned pass = 1; pass < EXPERT_REPEAT; ++pass) apply_int(a, w, lut0, lut1, scratch, true);
+#endif
     apply_int(a, w, lut0, lut1, reinterpret_cast<int32_t*>(y), first != 0);
 }
 #endif

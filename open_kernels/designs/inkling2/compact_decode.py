@@ -69,6 +69,8 @@ def compact_decode(w: In, x: In, y: Out, *,
                                               f"-DEXPERT_ROW_UNROLL={os.environ.get('INKLING2_EXPERT_UNROLL', 1)}",
                                               f"-DEXPERT_SKIP_EMPTY={os.environ.get('INKLING2_EXPERT_SKIP', 0)}"] +
                                              (["-DEXPERT_NULL"] if os.environ.get("INKLING2_EXPERT_NULL") else []) +
+                                             ([f"-DEXPERT_REPEAT={os.environ['INKLING2_EXPERT_REPEAT']}"]
+                                              if os.environ.get("INKLING2_EXPERT_REPEAT") else []) +
                                              (["-DEXPERT_INT_SUMS=1"] if int_sums else []) +
                                              (["-DSPLIT_SCALE=1", "-DSPLIT_SCALE_HIGH_ONLY=1"] if split_scale else []))
     situ = Kernel("inkling_grouped_situ", project.object_file_name, [c_ty, c_ty, c_ty])

@@ -5807,6 +5807,40 @@ Accuracy:
 2. NVFP4 block and decode kernels for the Unsloth file (lower KL in our comparison, preferred by AGENTS.md).
 3. Revisit K4/V4 as the default once long-context attention is cheaper: Artlite keeps a 16-bit cache.
 
+### Prefill expert launches: transfer against arithmetic (2026-11-27)
+
+First measurement of the reorientation, on the BF16-cache bundle with int32 sums (`bundle-pf`), 2,048 WikiText-2
+tokens, medians of the 256-row blocks after the first two, load average 3-7, power mode `default`. Two timing-only
+builds of the prefill expert images (`block_expert.cc`): `INKLING2_EXPERT_NULL=1` moves the same bytes and returns
+zero sums, `INKLING2_EXPERT_REPEAT=R` computes every tile R times (the extra passes into a scratch tile).
+`gates/null-split`, `gates/rep-split`, `gates/phaseN.log`, `gates/phaseN2.log`.
+
+| Build | Launches a block | Launch to completion, ms a block | Device wait, ms a block | Per launch, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Normal (three runs) | 2,245 | 1,554 / 1,596 / 1,610 | 941 / 945 / 912 | 0.69-0.72 |
+| No arithmetic (two runs) | 1,888 | 1,347 / 1,350 | 805 / 796 | 0.71 |
+| Arithmetic 2 times | 2,245 | 2,286 | 1,592 | 1.02 |
+| Arithmetic 4 times | 2,245 | 4,052 | 3,306 | 1.80 |
+| Arithmetic 8 times | 2,245 | 7,575 | 6,797 | 3.37 |
+
+(Zero sums change the routing, so the no-arithmetic bundle makes fewer launches; compare it per launch.)
+
+- A launch takes the same time with and without its arithmetic (0.71 ms): today the expert launches are bound by
+  the weight transfer and the launch itself, and the arithmetic hides under them.
+- Each further pass adds 0.39 ms a launch (880 ms a block). So one pass of arithmetic is about 880 ms a block
+  against about 1,575 ms of launch time: it fills a little over half of the window it hides in.
+- 880 ms for 98,304 real expert rows of 3.5M multiply-adds is 12 G multiply-adds a second a core. The kernel computes
+  whole 16-row tiles (a column step of 4,096 multiply-adds is 144 bundles), and at 256 tokens roughly half of the
+  rows it computes are padding.
+
+What this says about more rows a weight pass (item 1 below): with chunks large enough to fill tiles and 64 or more
+rows a pass, the transfer and the launch overhead of a block's experts (about 1,575 ms) shrink toward zero, and the
+arithmetic becomes the bound: 880 ms a block as it is, perhaps 450-500 ms without the padding rows. That takes a
+3.9 s block to about 2.8-3.2 s: 1.2x to 1.4x on prefill, not the 7-10x of Artlite's lead. The rest of that lead has
+to come from the arithmetic itself (Artlite's reported prefill implies about 3.5 times our multiply-adds a core a
+second: one core dequantizes for three that only accumulate), from the dense projections and attention on the same
+footing, and from the host stages. Larger chunks are necessary for all of it and sufficient for none.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools
