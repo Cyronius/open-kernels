@@ -5711,9 +5711,9 @@ Artlite published an NPU port of this model for the same machine class (Strix Ha
 | | Artlite (reported) | This port (measured) |
 | --- | ---: | ---: |
 | GGUF | Unsloth UD-Q4_K_XL (NVFP4 and Q8_0 experts) | ggml-org IQ4_NL (late layers Q8_0) |
-| Decode, short context | 11.5 tok/s | 5.0 tok/s (development sweep at 1,024) |
+| Decode, short context | 11.5 tok/s | 5.0 tok/s (morning sweep at 1,024, loaded machine); 6.84 on the idle machine (evening sweep) |
 | Decode at 32K | 9.7 tok/s | 4.4 tok/s with K4/V4 (227 ms), 3.7 with BF16 K/V |
-| Prefill at 1K | 472 tok/s | 71 tok/s (development sweep) |
+| Prefill at 1K | 472 tok/s | 71 tok/s (morning sweep); 130 with 2,048-token chunks on the idle machine |
 | Prefill at 32K | 578 tok/s (56.7 s) | 58-59 tok/s (556-562 s) |
 | Weights read a decode token | 2.95 GB (dense 1.09, experts 1.86; head screened) | 3.78 GB (dense 1.44, experts 1.85, head 0.49) |
 | KL against llama.cpp CPU, same file | 0.0025 decode; 0.0017 and 0.0025 after 1,024 and 2,560 prompt tokens | BF16 K/V: 0.0024, 0.0009 and 0.0014 after 1,024, 2,048 and 2,560; K4/V4 default: 0.0098, 0.0081 and 0.0123 (below) |
@@ -5968,6 +5968,43 @@ Quality at 2,048 tokens then 64 decode steps, against llama.cpp: chunk 256 0.001
 0.0009 with bfp16 dense and 0.0013 with Q8 dense; the top token agrees on 64 or 65 of 65 rows in every arm
 (`gates/phaseC.log`). Nothing the 64 positions can resolve.
 
+Through Phlegm (`8e43a9b`: the bridge's default chunk is 2,048 now, 64 in lean mode as before;
+`INKLING2_TEST_PREFILL_CHUNK=256` gives the old calls), on the installed K4/V4 bundle, which has no bfp16 dense
+streams, idle machine:
+
+- 32K recall through `phlegm serve` (31,817 prompt tokens, key at 50% depth), both exact: 426 s with 256-token
+  chunks (240 completion tokens) and 321 s with 2,048-token chunks (140 completion tokens), about 371 s against
+  288 s of prefill after taking the decode steps out. `serve/needle32k-c256.json`, `serve/needle32k-c2048.json`.
+- `serve_smoke.py` with the new default: 9 of 9 (plain, stream, tool call and result, image, reasoning none / low /
+  high / xhigh). `serve/smoke4.log`.
+
+The chunk is also the unit Phlegm sends between progress and cancel checks, so a larger one makes those coarser
+(about 15 s at 2,048 tokens), and each chunk is one bridge request under Phlegm's request timeout (600 s by
+default; a 2,048-token chunk was about 74 s of the 262K run's block cost). How Phlegm's state marks interact with
+the larger chunk was not checked.
+
+`phlegm bench --development` with the new default (Phlegm `8e43a9b`, open-kernels `d2cc9e6`, installed K4/V4
+bundle, block route, 6 threads, 1 warmup and 3 runs of 128 output tokens, validated; load average 1.3-2.1, not a
+`--measure` run; NPU power mode `performance`, which someone with root set between 17:15 and 17:27;
+`bench/dev-3.json`):
+
+| Input tokens | Prefill tok/s | Decode tok/s | First token ms |
+| ---: | ---: | ---: | ---: |
+| 512 | 118.15 | 7.06 | 4,334 |
+| 1,024 | 130.41 | 6.84 | 7,852 |
+| 2,048 | 135.06 | 6.86 | 15,164 |
+| 4,096 | 131.81 | 6.96 | 31,076 |
+
+**Power mode `performance` changes nothing here.** The same 8,192-token prefill and decode on the profiled bridge,
+half an hour apart on the idle machine: `default` 72.8 s of prefill and 152 ms a decode token, `performance` 73.0 s
+and 156 ms (`gates/chunk/h-c2048-8k`, `k-c2048-8k-perf`). The difference between this sweep and the one of the
+morning (68.7-75.0 and 4.81-5.11 tok/s) is the chunked prefill and the host load, not the mode. A decode token on
+the idle machine waits 125 ms on the device for its 3.78 GB, 30 GB/s: the 21 GB/s recorded on 2026-11-26 was
+depressed by load too.
+
+Against Artlite's reported figures the gap is now 3.5-4x on prefill (118-135 against 472-578 tok/s) and 1.65x on
+decode (6.84-7.06 against 11.5 tok/s).
+
 What it shows:
 
 - Chunks give 1.43x at 2,048 and 1.47x at 4,096 with the kernels as they are. The expert launches fill their
@@ -6173,12 +6210,12 @@ worktree files and left 10 ignored build outputs outside the audited source tree
 | Gate | Current evidence | Remaining work |
 | --- | --- | --- |
 | Block prefill | Phlegm selected 256-token layer-major blocks with IQ4_NL and Q8_0 experts, relative attention, and Q8 dense projections on the NPU. The 8,225-token comparison checked 32 full blocks and a 33-token tail. The 131K recall completed 512 blocks with zero host attention fallbacks. Linux (Strix Halo): 32K and 131K recall through `phlegm serve` on the block route | Repeat the route checks on the release bundle |
-| Near-optimal prefill and decode | Decode reads about 3.78 GB of weights a token; on Linux its 179 ms of device wait is 21 GB/s in NPU power mode `default` (Strix Point: 35 GB/s). Host work left a token: controller ~20 ms, K/V ~13 ms after the resident K/V buffers, route ~4 ms. A 256-row prefill block is 6.6-6.8 s: expert device wait 1.78 s against a 1.4 s DMA floor, about 1.9 s of host work around the grouped launches, dense 1.09 s, attention 0.60 s. Linux development sweep 68.7-75.0 tok/s prefill, 4.81-5.11 tok/s decode on the K4/V4 default (2026-11-27, power mode `default`; 35.9-51.8 and 3.45-4.71 a day earlier under load). 2026-11-27: int32 sums and the pair IQ4_NL table halve the expert device wait (1.19 to 0.62 s a block; +8% prefill at 1,536 tokens); a quantized K/V cache takes decode at a padded 262K context from 1,234 to 845 (8/8) or 774 ms (4/4) | Reopened 2026-11-27: Artlite reports 2.3x our decode and 7-10x our prefill on the same machine class (see "External reference: Artlite"). Profiled, decode at this machine's DMA rate in power mode `default`, what is left named. Further work: measure in NPU power mode `performance` (needs root); the host work around grouped prefill launches (about 2 s a block) now bounds them; long-context decode still pays for zero bias bytes and 4,096-key launches |
+| Near-optimal prefill and decode | Decode reads about 3.78 GB of weights a token; on Linux its 179 ms of device wait is 21 GB/s in NPU power mode `default` (Strix Point: 35 GB/s). Host work left a token: controller ~20 ms, K/V ~13 ms after the resident K/V buffers, route ~4 ms. A 256-row prefill block is 6.6-6.8 s: expert device wait 1.78 s against a 1.4 s DMA floor, about 1.9 s of host work around the grouped launches, dense 1.09 s, attention 0.60 s. Linux development sweep 118-135 tok/s prefill and 6.84-7.06 tok/s decode on the K4/V4 default with 2,048-token prefill chunks (2026-11-27 evening, idle machine, power mode `performance`, which measures the same as `default`); 68.7-75.0 and 4.81-5.11 the same morning under load. 2026-11-27: int32 sums and the pair IQ4_NL table halve the expert device wait (1.19 to 0.62 s a block; +8% prefill at 1,536 tokens); a quantized K/V cache takes decode at a padded 262K context from 1,234 to 845 (8/8) or 774 ms (4/4) | Reopened 2026-11-27: Artlite reports 1.65x our decode and 3.5-4x our prefill on the same machine class (2.3x and 7-10x before the chunked prefill and on a loaded machine) (see "External reference: Artlite"). Profiled, decode at this machine's DMA rate in power mode `default`, what is left named. Further work: the host work around grouped prefill launches (about 2 s a block) now bounds them; long-context decode still pays for zero bias bytes and 4,096-key launches |
 | Real context | `phlegm serve` passed all three depths at 8K, 32K and 131K on the baseline. The packed-key candidate returned the exact 90% needle at 131K with 89 min 27 s of profiled prefill, no host attention fallback, and zero power or PCI context events. Linux: 32K at 50% depth (`ZIRCON-7429`, 542 s), 131K at 90% depth (`ONYX-7549`, 128,981 prompt tokens, 2,533 s for the request) and 262K at 90% depth (`ZIRCON-4566`, 256,016 prompt tokens, 9,535 s) exact | Measure 1M Phlegm memory, prefill, and recall (18-39 h of prefill extrapolated from the 131K and 262K block costs; the quantized K/V cache and a faster old-key prefill term come first) |
 | NPU coverage | Routed experts, relative-position attention, dense attention projections (block and singleton), the prefill loop controller and Q8 logits run on the NPU. Host stages named in the Linux section: decode controller (~20 ms), K/V packing (~13 ms), routing (~4 ms); prefill SiTU, gather, reduce and grouped-launch packing (~1.9 s a 256-row block) | Prefill SiTU on the NPU (open item 3); decode controller has no room in the singleton image |
 | Speculative decoding | DSpark and prompt lookup are bit-equal to direct decode (partial accept 30 of 30 on Linux; 18 of 18 forced-acceptance cases on Strix Point). After the cheaper verify (`3485bfa`: 2/4/8 rows 304/514/957 ms against 190-207 ms decode), the Linux survey over six prompts gave DSpark -8% to +17% wall (tokens a cycle 1.37-2.76) and prompt lookup slower on all six. Measured reason: each extra verify row costs ~0.6 decode tokens because the routed experts (8 of 128) differ per token and decode is weight-DMA-bound | Shipped opt-in, off by default; multi-token separate-input dense launches would move the break-even down |
 | Quantized GGUF | ggml-org IQ4_NL with late Q8_0 layers has mean KL 0.006193 and 96.288% top-ID agreement on the 8K BF16 WikiText comparison. All three quants and Phlegm NPU IQ4_NL matched all 48 BF16 ARC choices. Unsloth had lower WikiText KL and needs native NVFP4 block and decode kernels | Keep the audited IQ4_NL candidate for the release evidence |
-| Application and benchmarks | `phlegm run` and `phlegm serve` passed on Windows and Linux. `phlegm bench --development` validated on both (Linux, K4/V4 default: 68.7-75.0 / 4.81-5.11 tok/s, power mode `default`). The v0.1.0 tag's adapter SHA check rejected the current bridge | Done for the bar (development builds, AGENTS.md). At release: rerun on a tagged Phlegm build that carries the Inkling adapter |
+| Application and benchmarks | `phlegm run` and `phlegm serve` passed on Windows and Linux. `phlegm bench --development` validated on both (Linux, K4/V4 default, 2,048-token chunks, idle machine: 118-135 / 6.84-7.06 tok/s). The v0.1.0 tag's adapter SHA check rejected the current bridge | Done for the bar (development builds, AGENTS.md). At release: rerun on a tagged Phlegm build that carries the Inkling adapter |
 | Model features | CLI and HTTP thinking frames, streamed and plain tool round trips, eight NPU image QA cases (Strix Point). Linux `phlegm serve`: streamed reasoning, tool call and tool result, image input, reasoning efforts none / low / high / xhigh. Effort `max` is not reachable (Phlegm's OpenAI effort names stop at `xhigh`). DSpark is the drafter, opt-in | Expose `max` (a Phlegm effort mapping); broader image sizes on Linux |
 
 ## Risks

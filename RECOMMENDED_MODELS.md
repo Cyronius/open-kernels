@@ -23,7 +23,7 @@ Update this file in the same commit as the evidence. Each model's full audit is 
 | whisper-v3:turbo | ? | ? | ? | open (decoder on host) | ? | ? | not started |
 | qwen3.6-moe:35b-a3b | ? | ? | open (32k test) | ? | open (DFlash planned) | ? | not started |
 | gpt-oss:20b | done (`attn_fa_gx` to 131k) | done, rest named (decode 82-84 ms short; 409 ms a step at 131k, compute-bound over a 170 ms stream floor) | done (needle at 130,500) | done (host stages named) | done (measured rejection: prompt lookup, DFlash) | done (ggml-org MXFP4 GGUF) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GPTOSS); bench is a development run |
-| Inkling 2 Mini | done (256-token blocks; 131K recall on Linux) | open (reopened 2026-11-27: Artlite reports 2.3x the decode and 7-10x the prefill on the same machine class; ours: decode at the NPU's DMA rate in power mode `default`, host stages named, Linux dev sweep 69-75 / 4.8-5.1 tok/s on the K4/V4 default) | open (32K, 131K and 262K exact on Linux; 1,048,576 not run) | done (host stages named) | done (DSpark opt-in: bit-equal, -8% to +17%; lookup slower; measured reason) | done (ggml-org IQ4_NL + Q8_0; Unsloth needs NVFP4 kernels) | [in development](specs/open-engine/plans/inkling2-mini-production-bar.md), outside #240; 1M-context run open |
+| Inkling 2 Mini | done (256-token blocks; 131K recall on Linux) | open (reopened 2026-11-27: Artlite reports 1.65x the decode and 3.5-4x the prefill on the same machine class; ours: Linux dev sweep 118-135 / 6.8-7.1 tok/s on the K4/V4 default with 2,048-token prefill chunks, idle machine; power mode `performance` measures the same as `default`) | open (32K, 131K and 262K exact on Linux; 1,048,576 not run) | done (host stages named) | done (DSpark opt-in: bit-equal, -8% to +17%; lookup slower; measured reason) | done (ggml-org IQ4_NL + Q8_0; Unsloth needs NVFP4 kernels) | [in development](specs/open-engine/plans/inkling2-mini-production-bar.md), outside #240; 1M-context run open |
 | qwen3.5:4b (or :9b) | ? | open (prefill numbers) | open | ? | open | open | not started |
 | Ternary Bonsai 2 27B | ? | ? | open (8k of 262k) | ? | done (DFlash 2 + lookup) | open (reads PQ2_0 via q4nx-build) | not started; work not on main |
 
@@ -104,6 +104,9 @@ Audit: `spec.md` OPEN-FAMILY-GPTOSS, "Production bar: gpt-oss:20b" (2026-11-21).
   boundary is exact.
   The export default is now K4/V4 with the static tier and int32 sums (speed first); on that bundle the
   `phlegm serve` smoke is 9 of 9 and the 32K recall is exact.
+  Prefill calls can be longer than the 256-row attention block (Phlegm sends 2,048 tokens): 93 to 133 tok/s at
+  8K on an idle machine with the same kernels, 32K recall exact in 321 s. The dense prefill projections can run on
+  `gemm_bfp16` (`--prefill-dense-bfp16`, off by default).
   [Section](specs/open-engine/plans/inkling2-mini-production-bar.md#quantized-kv-cache-and-prefill-arithmetic-2026-11-27).
 - IQ4_NL and Q8_0 experts run on the NPU during block prefill and decode, alongside the Q8 logits head.
   The version-4 five-token block followed by NPU decode matched 64 llama.cpp greedy IDs on the Ryzen AI 9 HX PRO 370.
