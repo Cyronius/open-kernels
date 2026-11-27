@@ -102,6 +102,8 @@ Audit: `spec.md` OPEN-FAMILY-GPTOSS, "Production bar: gpt-oss:20b" (2026-11-21).
   A static tier for keys past the relative extent (no bias bytes, 256 or 512 chunks a launch) takes 4/4 decode at
   the padded 262K context to 545 ms a token, 2.5x faster than BF16 (NOISY); partial accept across the static
   boundary is exact.
+  The export default is now K4/V4 with the static tier and int32 sums (speed first); on that bundle the
+  `phlegm serve` smoke is 9 of 9 and the 32K recall is exact.
   [Section](specs/open-engine/plans/inkling2-mini-production-bar.md#quantized-kv-cache-and-prefill-arithmetic-2026-11-27).
 - IQ4_NL and Q8_0 experts run on the NPU during block prefill and decode, alongside the Q8 logits head.
   The version-4 five-token block followed by NPU decode matched 64 llama.cpp greedy IDs on the Ryzen AI 9 HX PRO 370.

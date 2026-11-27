@@ -5581,6 +5581,22 @@ and 0.0148 for 4/4. The same fit on 4-bit keys went from 0.0051 to 0.0111 for 4/
 4 bits and keeps the peak step for keys. Two runs of one setting on bridges that differ in prefill rounding are
 0.002 apart, so 64 positions do not resolve differences below about 0.003.
 
+**The default bundle.** The export now writes K4/V4 with the static tier, int32 sums and the pair table unless told
+otherwise (`--kv-format`, `--no-prefill-int-sums`): the model's problem is speed, and 4/4 is the fastest cache at
+long context. Its price is the fake-quant KL above (0.011 at 4,096, 0.012-0.016 at 16,384 against 0.001-0.003 for
+8/8). On the bundle built this way (manifest SHA-256 `bd066b48...`, installed in the model folder):
+
+- `phlegm serve` smoke (`serve_smoke.py`): 9 of 9. Plain chat (17 x 23 = 391), streamed chat with reasoning, tool
+  call (`{"city": "Paris"}`) and tool result, image input (left red, right blue), reasoning efforts none / low /
+  high / xhigh. `serve/smoke3.log`.
+- 32K recall through `phlegm serve`: 31,817 prompt tokens, key `ZIRCON-7429` at 50% depth recalled exactly, 240
+  completion tokens, 1,000 s for the request (`serve/needle32k-k4v4.json`). The BF16 bundle took 542 s for the same
+  prompt a day earlier. The two runs are not comparable: the load average was about 30 around the second one. A
+  back-to-back profiled comparison of the two bundles at 32K is queued (`gates/phaseR.log`); until it has run, the
+  1,000 s is an open question, not a measured regression. Reading the engine, a full 256-row block of either
+  bundle takes the near-attention and wide older-key kernels, which read the host's BF16 copy of the cache; the
+  8-row kernel of a quantized cache serves decode and verify.
+
 ### Prefill expert and dense arithmetic
 
 - **Branch-free row tiles.** Zeroing the sums before the column loop removes the `first` branch from the row tiles
