@@ -5611,6 +5611,24 @@ long context. Its price is the fake-quant KL above (0.011 at 4,096, 0.012-0.016 
   the host's BF16 copy of the cache; the 8-row kernel of a quantized cache serves decode and verify. A block on the
   quiet machine is 3.8-4.5 s against 7.0-7.7 s under the overnight load in the profile table below.
 
+  The K4/V4 arm is also the first profile of a block on a quiet machine (medians, ms):
+
+  | Stage | Blocks 8-24 (about 4K) | Last 16 (about 32K) |
+  | --- | ---: | ---: |
+  | Block | 3,889 | 4,534 |
+  | Experts, all 48 visits | 1,777 | 1,769 |
+  | Expert launches (about 2,240): device wait | 1,071 | 1,066 |
+  | Expert launches: unpack / activation pack / syncs / SiTU | 245 / 167 / 87 / 57 | 251 / 168 / 89 / 59 |
+  | Attention | 620 | 1,269 |
+  | Near-attention dispatch (64) | 501 | 504 |
+  | Older-key dispatch and upload (32 at 32K) | 0 | 692 |
+  | Dense input and output projections | 669 | 674 |
+  | K/V encode / residual mix / K and V convolutions / route | 115 / 112 / 110 / 56 | 115 / 113 / 111 / 56 |
+
+  Without the load the host work around the expert launches is about 0.55 s a block, not the 2.0 s of the
+  overnight profile below, and the device wait of the launches is the larger part again (0.48 ms a launch). The
+  term that grows with context is the older-key attention of the 8 full-attention visits: 0.69 s a block at 32K.
+
 ### Prefill expert and dense arithmetic
 
 - **Branch-free row tiles.** Zeroing the sums before the column loop removes the `first` branch from the row tiles
