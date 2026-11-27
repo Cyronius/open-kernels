@@ -5723,6 +5723,50 @@ comparison and needs the NVFP4 kernels; and its agreement with llama.cpp at 1,02
 llama.cpp is probably right at the sliding-window boundary, where ours is still 0.026 away. That boundary check
 should be rerun on the current engine against a current llama.cpp before anything else is tuned.
 
+### Reorientation: Artlite's ideas (planned 2026-11-27)
+
+Direction from the user: once the work in flight is recorded (the development bench on the K4/V4 default, the
+power-mode measurement), reorient and test whether Artlite's ideas help here. Artlite is LGPL-2.1 and this
+repository is MIT: its module notes were read for the ideas (`src/models/inkling2/`, `src/artlite/decode/`,
+`src/artlite/moe/` at `55be8dd`); no code is taken. Everything below is a hypothesis until measured on our kernels.
+
+Prefill (the 10x gap), in order:
+
+1. **Rows per weight pass.** Our grouped expert launch gives each (expert, 16 token rows) its own pass over the
+   expert's weights (`tile_m` 16), and a 256-token block has about 16 rows an expert, so a block streams nearly
+   every expert of every visit: up to 30 GB if all are routed, 1.07 s of device wait for 256 tokens. Artlite runs chunks of up to
+   8,192 tokens and gives one expert's weights to 192 rows a pass (one core dequantizes, three accumulate 64 rows
+   each). First measurement, with the builds we have: how a launch's time splits between weight transfer and row
+   arithmetic, by timing launches at 1, 4 and 16 live rows a slot and the 64-row block image. That gives the
+   row-arithmetic rate of the present kernel and says whether more rows a pass needs a new kernel or only a larger
+   block.
+2. **A chunk larger than the attention block.** Experts and dense projections over a chunk of 2,048 tokens or more
+   (weights once a chunk), attention and the controller still in 256-row parts. This is a change of the host loop
+   before it is a change of kernels.
+3. **Gather, SiTU and combine on the cores.** They are 0.55 s of a 3.9 s block on the quiet machine and will be the
+   floor once the weight traffic is amortized.
+4. **Attention arithmetic a row.** 2.4 ms a token at 4K and 5 ms at 32K: more than Artlite's whole prefill a token
+   (1.7 ms). Its attention runs in items of 2,048 positions.
+
+Decode (the 2.3x gap), in order:
+
+1. **NPU power mode `performance`.** Artlite's step implies 34 GB/s; ours is 21 GB/s in `default`. No engineering.
+2. **Screened head.** Stream a 4-bit plane of the Q8 head (about half of its 0.49 GB) and compute the candidate
+   rows exactly on the host from the GGUF, with per-row error bounds deciding the candidates. About 6% of a token,
+   and the top logits become exact.
+3. **Dense traffic.** 30 MB a visit against Artlite's 23 MB: audit the split-scale wire for padding.
+4. **Multi-row steps.** A second token costs Artlite 0.35 of a step and us about 0.6, because a k-row verify reads
+   the dense weights k times. Dense launches with separate inputs per row would move DSpark's break-even.
+5. **Host stages and launch count.** Controller 20 ms and K/V 13 ms a token on the host, and about 200 launches a
+   token against Artlite's one. The largest change and the last to try.
+
+Accuracy:
+
+1. Rerun the 1,026-token boundary comparison against a current llama.cpp (ours was 0.026 nats away, Artlite reports
+   0.0017-0.0025 at 1,024 and 2,560 prompt tokens).
+2. NVFP4 block and decode kernels for the Unsloth file (lower KL in our comparison, preferred by AGENTS.md).
+3. Revisit K4/V4 as the default once long-context attention is cheaper: Artlite keeps a 16-bit cache.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools
