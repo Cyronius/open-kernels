@@ -9,19 +9,20 @@ import subprocess
 import sys
 import tempfile
 
-from recipes.inkling2_routed import (FORMATS, KV_FORMATS, NEAR_ATTENTION_CHUNKS, VISION_ATTENTION_ROWS,
-                                     VISION_PROJECTIONS, WIDE_OLD_ATTENTION_KEYS, static_kv_chunks)
+from recipes.inkling2_routed import (DENSE_BFP16, DENSE_BFP16_ROWS, FORMATS, KV_FORMATS, NEAR_ATTENTION_CHUNKS,
+                                     VISION_ATTENTION_ROWS, VISION_PROJECTIONS, WIDE_OLD_ATTENTION_KEYS,
+                                     static_kv_chunks)
 
 
 HERE = Path(__file__).resolve().parent
 DESIGNS = HERE / "designs"
 # 36 covers a decode or verify window (1,024 keys plus up to 8 rows, chunk-aligned) without padding to 64.
 ATTENTION_CHUNKS = (1, 4, 16, 32, 36, 64, 128)
-SPECIALIZATION_PREFIXES = ("INKLING2_", "LMHEAD_", "AF_")
+SPECIALIZATION_PREFIXES = ("INKLING2_", "LMHEAD_", "AF_", "GB_")
 
 
 def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=False, near_attention=False,
-                  int_sums=False, kv_format="bf16"):
+                  int_sums=False, kv_format="bf16", dense_bfp16=False):
     for quant in FORMATS:
         for leg, width in (("up", 2304), ("down", 1152)):
             yield f"shared-{quant}-{leg}", "inkling2/shared_decode.py", dict(
@@ -69,6 +70,10 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
         yield f"dense-{name}", "inkling2/block_expert.py", dict(
             INKLING2_BLOCK_FORMAT="q8", INKLING2_BLOCK_K=width, INKLING2_BLOCK_N=outputs,
             INKLING2_BLOCK_ARRAY_ROWS=4, INKLING2_BLOCK_SPLIT_SCALE=1, INKLING2_BLOCK_INT_SUMS=int(int_sums))
+    if dense_bfp16:
+        # Prefill blocks: the same projections as whole-block bfp16 GEMMs (one image, a stream a shape).
+        for name, (inputs, outputs) in DENSE_BFP16.items():
+            yield name, "gemm_bfp16/gemm_bfp16.py", dict(GB_M=DENSE_BFP16_ROWS, GB_K=inputs, GB_N=outputs)
     yield "head", "lm_head_q8/lm_head_q8.py", dict(
         LMHEAD_K=2304, LMHEAD_N=200064, LMHEAD_CORES=8, LMHEAD_ROWS=1, LMHEAD_SCALES_F32=1)
     if head_pair:
@@ -94,10 +99,10 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
 
 
 def build_kernels(build_dir: Path, wide_old_attention=False, head_pair=False, singleton_decode=False, near_attention=False,
-                  kv_format="bf16", int_sums=False):
+                  kv_format="bf16", int_sums=False, dense_bfp16=False):
     env = {name: value for name, value in os.environ.items() if not name.startswith(SPECIALIZATION_PREFIXES)}
     for name, design, settings in kernel_builds(wide_old_attention, head_pair, singleton_decode, near_attention,
-                                                int_sums, kv_format):
+                                                int_sums, kv_format, dense_bfp16):
         print(f"Building {name}", flush=True)
         stream_env = dict(env, **{key: str(value) for key, value in settings.items()})
         # Every stream of the singleton image is built for the same K/V cache format.
@@ -108,7 +113,7 @@ def build_kernels(build_dir: Path, wide_old_attention=False, head_pair=False, si
 
 
 def package(build_dir: Path, out: Path, wide_old_attention=False, head_pair=False, singleton_decode=False,
-            reclaim_packed_keys=False, near_attention=False, kv_format="bf16"):
+            reclaim_packed_keys=False, near_attention=False, kv_format="bf16", dense_bfp16=False):
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{out.name}-", dir=out.parent) as temp:
         staged = Path(temp) / "bundle"
@@ -125,6 +130,8 @@ def package(build_dir: Path, out: Path, wide_old_attention=False, head_pair=Fals
             command.extend(["--near-attention", build_dir / "near-attention"])
         if head_pair:
             command.extend(["--head-pair", build_dir / "head-pair"])
+        if dense_bfp16:
+            command.extend(["--dense-bfp16", build_dir])
         if singleton_decode:
             command.extend(["--singleton-decode", build_dir, "--split-prefill-q8", "--fused-experts",
                             "--kv-format", kv_format])
@@ -153,6 +160,9 @@ def main():
     parser.add_argument("--prefill-int-sums", action=argparse.BooleanOptionalAction, default=True,
                         help="the prefill expert legs and dense projections keep int32 sums on the cores; the "
                              "host applies the exponents")
+    parser.add_argument("--prefill-dense-bfp16", action=argparse.BooleanOptionalAction, default=False,
+                        help="the dense projections of prefill blocks of 16 rows or more as whole-block bfp16 GEMMs "
+                             "(designs/gemm_bfp16); decode and verify keep the Q8 kernels")
     args = parser.parse_args()
     if args.kv_format is None:
         args.kv_format = "k4v4" if args.singleton_decode else "bf16"
@@ -173,9 +183,9 @@ def main():
         if build_dir.exists() and (not build_dir.is_dir() or any(build_dir.iterdir())):
             parser.error(f"choose an empty build directory: {build_dir}")
         build_kernels(build_dir, args.wide_old_attention, args.head_pair, args.singleton_decode, args.near_attention,
-                      args.kv_format, args.prefill_int_sums)
+                      args.kv_format, args.prefill_int_sums, args.prefill_dense_bfp16)
     package(build_dir, out, args.wide_old_attention, args.head_pair, args.singleton_decode, args.reclaim_packed_keys,
-            args.near_attention, args.kv_format)
+            args.near_attention, args.kv_format, args.prefill_dense_bfp16)
     print(f"Wrote Inkling 2 Mini v11 kernels to {out}")
 
 

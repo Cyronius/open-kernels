@@ -2,6 +2,8 @@
 
 #include "open_qwen36/gguf_file.hpp"
 #include "open_qwen36/pools.hpp"
+#include "open_qwen36/bfp16.hpp"
+#include "open_qwen36/weight_file.hpp"
 #include "open_qwen36/q4nx_file.hpp"
 #include "open_qwen36/inkling2_wide_attention.hpp"
 #include "nlohmann/json.hpp"
@@ -1266,6 +1268,50 @@ struct Dense {
 };
 } // namespace dense_layout
 
+// The dense prefill projections on designs/gemm_bfp16 (manifest prefill_dense_bfp16): a whole block of up to 256
+// rows a launch, weights and activations as bfp16ebs8 operands (bfp16.hpp: an 8-bit mantissa a value, one
+// exponent per 8 inputs), fp32 sums out. Each part of a stream starts on a 128-output tile. Decode and verify keep
+// the Q8 kernels, so their rows do not depend on this route.
+namespace bfp_dense_layout {
+constexpr size_t rows = 256, part_step = 128;
+constexpr std::array<dense_layout::Shape, 4> shapes{{
+    {"dense-bfp16-fused", width, 9216},
+    {"dense-bfp16-query", width, 7168},
+    {"dense-bfp16-kv", width, 1024},
+    {"dense-bfp16-output", attention_layout::q_width, 3072},
+}};
+
+struct Stream {
+    xrt::bo instruction, input, output;
+    size_t count = 0;
+};
+
+struct BfpDense {
+    xrt::hw_context context;
+    xrt::kernel kernel;
+    std::vector<Stream> streams;
+    std::array<std::array<xrt::bo, dense_layout::Count>, layers> weights;
+
+    BfpDense(xrt::device& device, const std::filesystem::path& root) {
+        const xrt::xclbin image((root / "dense-bfp16.xclbin").string());
+        context = xrt::hw_context(device, device.register_xclbin(image));
+        kernel = xrt::kernel(context, "MLIR_AIE");
+        streams.reserve(shapes.size());
+        for (const auto& shape : shapes) {
+            auto& stream = streams.emplace_back();
+            const auto words = read_stream(root / (std::string(shape.name) + ".bin"));
+            stream.count = words.size();
+            stream.instruction = xrt::bo(device, words.size() * sizeof(uint32_t), xrt::bo::flags::cacheable,
+                                         kernel.group_id(1));
+            std::memcpy(stream.instruction.map<void*>(), words.data(), words.size() * sizeof(uint32_t));
+            stream.instruction.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            stream.input = xrt::ext::bo(device, padded_bo(rows * shape.inputs / 8 * BFP16_BLOCK_BYTES));
+            stream.output = xrt::ext::bo(device, padded_bo(rows * shape.outputs * sizeof(float)));
+        }
+    }
+};
+} // namespace bfp_dense_layout
+
 // Operand layouts of designs/inkling2/loop_controller.py; recipes/inkling2_controller.py packs the same.
 namespace controller_layout {
 constexpr size_t rows = 256, rank = 64, chunk = 32, chunks = width / chunk, object = 4096;
@@ -1505,6 +1551,19 @@ public:
                 for (const auto& shape : dense_layout::shapes)
                     if (kernels.at(shape.name).at("insts") != std::string(shape.name) + ".bin")
                         fail("invalid dense projection stream path");
+                if (const auto bfp = info.find("prefill_dense_bfp16"); bfp != info.end()) {
+                    // Blocks of 16 rows or more take gemm_bfp16; shorter ones and decode keep the Q8 image.
+                    if (bfp->size() != 3 || bfp->at("format") != "bfp16ebs8-m64-k64-n128" ||
+                        bfp->at("rows") != bfp_dense_layout::rows ||
+                        contexts.at("dense-bfp16") != "dense-bfp16.xclbin")
+                        fail("unsupported bfp16 dense projection format");
+                    const auto& streams = bfp->at("streams");
+                    if (streams.size() != bfp_dense_layout::shapes.size()) fail("invalid bfp16 dense projection streams");
+                    for (const auto& shape : bfp_dense_layout::shapes)
+                        if (streams.at(shape.name) != std::vector<size_t>{shape.inputs, shape.outputs})
+                            fail("invalid bfp16 dense projection stream shape");
+                    dense_bfp16_ = !std::getenv("INKLING2_TEST_NO_DENSE_BFP16");
+                }
             }
         }
         shared_prefill_q8_ = info.value("shared_prefill_q8", false);
@@ -1562,6 +1621,7 @@ public:
         }
         if (head) head_ = std::make_unique<Head>(device_, root, "head", 1);
         if (dense) dense_ = std::make_unique<dense_layout::Dense>(device_, root);
+        if (dense_bfp16_) bfp_dense_ = std::make_unique<bfp_dense_layout::BfpDense>(device_, root);
         if (const auto loop = info.find("loop_controller"); loop != info.end())
             controller_ = std::make_unique<controller_layout::Controller>(device_, root, *loop);
         const size_t max_rows = std::max({block_rows_, grouped_rows_ * slots, compact ? compact_m : size_t{0}});
@@ -1817,8 +1877,14 @@ public:
             });
             return true;
         }
+        const bool bfp = bfp_block(rows);
         if (inputs[0] == inputs[1] && inputs[0] == inputs[2]) {
-            project_dense(file, layer, Fused, rows, inputs[0], {q, k, v, gate, rel, sink});
+            if (bfp) project_bfp_dense(file, layer, Fused, rows, inputs[0], {q, k, v, gate, rel, sink});
+            else project_dense(file, layer, Fused, rows, inputs[0], {q, k, v, gate, rel, sink});
+        } else if (bfp) {
+            project_bfp_dense(file, layer, Query, rows, inputs[0], {q, gate, rel, sink});
+            project_bfp_dense(file, layer, Key, rows, inputs[1], {k});
+            project_bfp_dense(file, layer, Value, rows, inputs[2], {v});
         } else {
             project_dense(file, layer, Query, rows, inputs[0], {q, gate, rel, sink});
             project_dense(file, layer, Key, rows, inputs[1], {k});
@@ -1832,6 +1898,8 @@ public:
         if (!dense_) return false;
         if (singleton_ && rows == 1)
             project_singleton(file, layer, 1, {input, input, input}, {{"attn_output", width, 0, output}});
+        else if (bfp_block(rows))
+            project_bfp_dense(file, layer, dense_layout::Output, rows, input, {{"attn_output", width, output}});
         else project_dense(file, layer, dense_layout::Output, rows, input, {{"attn_output", width, output}});
         return true;
     }
@@ -2193,6 +2261,104 @@ private:
         const auto* result = dispatch(singleton_->kernel, stream.instruction, stream.count, weights,
                                       shape.output_bytes() / sizeof(float), "singleton dense");
         for (size_t token = 0; token < rows; ++token) shared_dense::unpack_token_row(shape, result, token, parts);
+    }
+
+    // Prefill blocks only: a verify pass (a few rows) has to stay bit-equal to decode.
+    bool bfp_block(size_t rows) const { return bfp_dense_ && rows >= 16 && rows <= bfp_dense_layout::rows; }
+
+    void project_bfp_dense(const GgufFile& file, size_t layer, dense_layout::Role role, size_t count,
+                           const float* input, std::initializer_list<dense_layout::Part> parts) {
+        using namespace bfp_dense_layout;
+        if (failed_) fail("the previous dispatch failed; recreate the projector");
+        if (layer >= layers || !count || count > rows) fail("invalid bfp16 dense projection layer or row count");
+        const size_t index = dense_layout::stream_index[role];
+        const auto& shape = shapes[index];
+        auto& stream = bfp_dense_->streams[index];
+        auto& weights = bfp_dense_->weights[layer][role];
+        const Bfp16Tiling tiling;
+        const size_t blocks = shape.inputs / 8;
+        const std::string prefix = "blk." + std::to_string(layer) + ".";
+        const auto step = [](size_t outputs) { return (outputs + part_step - 1) / part_step * part_step; };
+        if (!weights) {
+            // GGUF Q8_0 rows (a half scale and 32 codes a block) as bfp16 rows, in the order the output is read.
+            const size_t bytes = shape.outputs * blocks * BFP16_BLOCK_BYTES;
+            const size_t row_bytes = block_layout::weight_bytes(false, 1, shape.inputs);
+            auto packed = xrt::ext::bo(device_, padded_bo(bytes));
+            auto* dst = packed.map<uint8_t*>();
+            std::memset(dst, 0, bytes);
+            size_t first = 0;
+            for (const auto& part : parts) {
+                const auto name = prefix + part.tensor + ".weight";
+                const auto& tensor = file.tensor(name);
+                size_t raw_bytes = 0;
+                const auto* source = file.raw(name, &raw_bytes);
+                if (tensor.type != GgufFile::Type::Q8_0 ||
+                    tensor.dims != std::vector<uint64_t>{shape.inputs, part.outputs} ||
+                    raw_bytes != part.outputs * row_bytes || part.outputs > shape.outputs - first)
+                    fail("unsupported dense weight tensor " + name);
+#pragma omp parallel for schedule(static)
+                for (long long r = 0; r < static_cast<long long>(part.outputs); ++r) {
+                    std::array<float, attention_layout::q_width> values;
+                    const auto* row = source + static_cast<size_t>(r) * row_bytes;
+                    for (size_t b = 0; b < shape.inputs / 32; ++b) {
+                        uint16_t half;
+                        std::memcpy(&half, row + b * 34, sizeof(half));
+                        const float scale = fp16_to_f32(half);
+                        for (size_t j = 0; j < 32; ++j)
+                            values[b * 32 + j] = scale * static_cast<float>(static_cast<int8_t>(row[b * 34 + 2 + j]));
+                    }
+                    for (size_t cb = 0; cb < blocks; ++cb)
+                        bfp16_encode_block(values.data() + 8 * cb,
+                                           dst + bfp16_b_offset(first + static_cast<size_t>(r), cb, shape.outputs,
+                                                                shape.inputs, tiling));
+                }
+                first += step(part.outputs);
+            }
+            packed.sync(XCL_BO_SYNC_BO_TO_DEVICE, bytes, 0);
+            weights = std::move(packed);
+        }
+        auto* a = stream.input.map<uint8_t*>();
+#pragma omp parallel for schedule(static)
+        for (long long r = 0; r < static_cast<long long>(rows); ++r)
+            for (size_t cb = 0; cb < blocks; ++cb) {
+                auto* block = a + bfp16_a_offset(static_cast<size_t>(r), cb, shape.inputs, tiling);
+                if (static_cast<size_t>(r) < count)
+                    bfp16_encode_block(input + static_cast<size_t>(r) * shape.inputs + 8 * cb, block);
+                else std::memset(block, 0, BFP16_BLOCK_BYTES);
+            }
+        stream.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, rows * blocks * BFP16_BLOCK_BYTES, 0);
+        failed_ = true;
+        xrt::run run(bfp_dense_->kernel);
+        run.set_arg(0, 3);
+        run.set_arg(1, stream.instruction);
+        run.set_arg(2, static_cast<int>(stream.count));
+        run.set_arg(3, weights);
+        run.set_arg(4, stream.input);
+        run.set_arg(5, stream.output);
+        run.start();
+        const auto status = run.wait(timeout_);
+        if (status != ERT_CMD_STATE_COMPLETED) {
+            if (status == ERT_CMD_STATE_TIMEOUT) run.abort();
+            fail("dispatch failed for " + prefix + shape.name + " (state " + std::to_string(status) + ")");
+        }
+        stream.output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, rows * shape.outputs * sizeof(float), 0);
+        NpuExperts::read_fence();
+        failed_ = false;
+        const auto* c = stream.output.map<const float*>();
+        size_t first = 0;
+        bool finite = true;
+        for (const auto& part : parts) {
+#pragma omp parallel for schedule(static) reduction(&& : finite)
+            for (long long r = 0; r < static_cast<long long>(count); ++r) {
+                float* to = part.dst + static_cast<size_t>(r) * part.outputs;
+                for (size_t at = 0; at < part.outputs; at += tiling.n)
+                    std::memcpy(to + at, c + bfp16_c_offset(static_cast<size_t>(r), first + at, rows, shape.outputs, tiling),
+                                std::min(tiling.n, part.outputs - at) * sizeof(float));
+                finite = finite && all_finite(to, part.outputs);
+            }
+            first += step(part.outputs);
+        }
+        if (!finite) fail("non-finite output from " + prefix + shape.name);
     }
 
     void project_dense(const GgufFile& file, size_t layer, dense_layout::Role role, size_t count, const float* input,
@@ -2731,6 +2897,9 @@ private:
     static constexpr size_t decode_rows = 8;
     bool near_bypass_ = false;
     std::unique_ptr<dense_layout::Dense> dense_;
+    // Dense projections of prefill blocks on gemm_bfp16 (manifest prefill_dense_bfp16).
+    bool dense_bfp16_ = false;
+    std::unique_ptr<bfp_dense_layout::BfpDense> bfp_dense_;
     std::unique_ptr<controller_layout::Controller> controller_;
     std::unique_ptr<SingletonDecode> singleton_;
     std::array<Pool, 2 * layers> compact_pools_, singleton_pools_;

@@ -11,6 +11,11 @@ import shutil
 STREAMS = ("iq4-up", "iq4-down", "q8-up", "q8-down")
 FORMATS = ("iq4", "q8")
 DENSE = ("dense-fused", "dense-query", "dense-kv", "dense-output")
+# Dense prefill projections on designs/gemm_bfp16: stream -> (inputs, outputs padded to 1,024, parts on 128).
+DENSE_BFP16 = {"dense-bfp16-fused": (2304, 9216), "dense-bfp16-query": (2304, 7168),
+               "dense-bfp16-kv": (2304, 1024), "dense-bfp16-output": (3072, 3072)}
+DENSE_BFP16_FORMAT = "bfp16ebs8-m64-k64-n128"
+DENSE_BFP16_ROWS = 256
 VISION_PROJECTIONS = ((1024, 1024), (1024, 3072), (1024, 4096), (4096, 1024), (4096, 2304), (4096, 4096))
 VISION_ATTENTION_ROWS = (256, 512, 1024, 2304, 4096, 8192, 16384, 32768, 42496)
 WIDE_OLD_ATTENTION_KEYS = (4096, 16384)
@@ -160,6 +165,9 @@ def main():
     parser.add_argument("--shared-attention", action="store_true",
                         help="use shared-{iq4,q8} expert and attention tiers under BUILDS")
     parser.add_argument("--dense", type=Path, help="parent of dense-{fused,query,kv,output} Q8 builds")
+    parser.add_argument("--dense-bfp16", type=Path,
+                        help="parent of dense-bfp16-{fused,query,kv,output} gemm_bfp16 builds: prefill blocks of 16 "
+                             "rows or more take them")
     parser.add_argument("--vision-gemm", type=Path, help="parent of Inkling vision k<K>-n<N> BF16 GEMM builds")
     parser.add_argument("--vision-attention", type=Path, help="parent of Inkling bidirectional rows-<L> builds")
     parser.add_argument("--vision-split-keys", action="store_true",
@@ -191,6 +199,8 @@ def main():
         parser.error("--grouped-blocks requires --shared-attention")
     if args.dense and not args.grouped_blocks:
         parser.error("--dense requires --grouped-blocks")
+    if args.dense_bfp16 and not args.dense:
+        parser.error("--dense-bfp16 requires --dense")
     if bool(args.vision_gemm) != bool(args.vision_attention) or (args.vision_gemm and not args.dense):
         parser.error("Inkling vision requires --vision-gemm, --vision-attention and --dense")
     if args.vision_split_keys and not args.vision_attention:
@@ -363,6 +373,25 @@ def main():
             stream = name + ".bin"
             shutil.copyfile(root / "insts.bin", args.output / stream)
             direct["kernels"][name] = {"insts": stream}
+    if args.dense_bfp16:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from export_qwen36_kernels import xclbin_equivalent
+        roots = {name: args.dense_bfp16 / name for name in DENSE_BFP16}
+        for name, root in roots.items():
+            if not all((root / part).is_file() for part in ("final.xclbin", "insts.bin")):
+                parser.error(f"expected final.xclbin and insts.bin in {root}")
+        image = (roots["dense-bfp16-fused"] / "final.xclbin").read_bytes()
+        for name, root in roots.items():
+            same, why = xclbin_equivalent(image, (root / "final.xclbin").read_bytes())
+            if not same:
+                raise ValueError(f"{name} is not the image of dense-bfp16-fused: {why}")
+        (args.output / "dense-bfp16.xclbin").write_bytes(image)
+        direct["contexts"]["dense-bfp16"] = "dense-bfp16.xclbin"
+        for name, root in roots.items():
+            shutil.copyfile(root / "insts.bin", args.output / (name + ".bin"))
+        manifest["prefill_dense_bfp16"] = {"format": DENSE_BFP16_FORMAT, "rows": DENSE_BFP16_ROWS,
+                                           "streams": {name: list(shape) for name, shape in DENSE_BFP16.items()}}
     if vision_gemm:
         version = 9 + args.vision_split_keys + args.vision_split_values
         manifest["vision"] = {"projection_rows": 256, "attention_tiers": list(VISION_ATTENTION_ROWS)}

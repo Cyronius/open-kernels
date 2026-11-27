@@ -5903,6 +5903,43 @@ Order of work that follows from the measurements:
    for MXFP4), an expert streamed once for all of its rows of a chunk, and chunks larger than 256 tokens.
 3. Then the stages that remain: attention, gather and combine, SiTU.
 
+### Dense prefill projections on `gemm_bfp16`, and what a context switch costs (2026-11-27)
+
+Step 1 of the order above is in the engine as an option (`--prefill-dense-bfp16`, manifest `prefill_dense_bfp16`,
+off by default): a prefill block of 16 rows or more sends its attention projections as whole-block `gemm_bfp16`
+launches (fused 2,304 x 9,216, query 7,168, K or V 1,024, output 3,072 x 3,072; one image, four streams). The
+weights are the GGUF's Q8_0 rows encoded as bfp16 once per layer and role (0.83 GB for 24 layers). Decode and
+verify keep the Q8 kernels. Same bundle and bridge with the route on and off
+(`INKLING2_TEST_NO_DENSE_BFP16=1`), 2,048 tokens then 64 decode steps, BF16 K/V, power mode `default`, load
+average 3-8 (`gates/bfp-dense`, `gates/phaseD.log`):
+
+| | Q8 kernels (two runs) | `gemm_bfp16` (two runs) |
+| --- | ---: | ---: |
+| Mean KL against llama.cpp, 64 decode rows | 0.0009 | 0.0018 |
+| Same top token as llama.cpp | 64 of 65 | 65 of 65 |
+| Mean KL against the Q8 run | 0 (bit-equal) | 0.0017 |
+| Dense input stage, ms a block | 489 / 491 | 329 / 326 |
+| Dense output stage, ms a block | 298 / 296 | 256 / 255 |
+| Block, ms | 4,638 / 4,635 | 4,505 / 4,429 |
+
+It works and repeats bit for bit, the KL is at the edge of what any numeric change gives, and the gain is small:
+about 0.2 s of a 4.6 s block, not the 0.58 s the standalone timing promised. A timing build of the new path says
+why (ms a block, 112 launches): encode of the activations 18, sync in 3, launch and wait 365, sync out 8, copy
+out 37. The launches take 3.3 ms each against 0.2-1.4 ms standalone, and the difference is the hardware context:
+every one of them follows a launch on another image (experts, near attention, controller), which
+`~/code/xdna2-notes` R-0008 puts at up to 3.4 ms for prefill-sized contexts. About 2.5 ms a switch here.
+
+That changes the picture of a block. A visit enters four to six contexts (dense input, attention, dense output,
+experts, and the two controller images on looped visits), about 240 entries a block: at 2.5 ms that is roughly
+0.6 s of a 3.9-4.6 s block spent changing images, inside every stage's timer (inferred from this one stage; the
+other stages' switches were not separated). R-0003 says the same thing as a rule: one image a layer. So the order
+of work becomes:
+
+1. Experts on the same image as the dense projections (the bfp16 multiply, an expert streamed once for all of its
+   rows of a chunk): removes the transfer bound of the expert launches and two context entries a visit.
+2. Attention and the controller on that image, or the visit's launches ordered so that an image is entered once.
+3. Larger chunks, then the host stages.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools

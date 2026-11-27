@@ -6352,6 +6352,16 @@ one launch per overlapped group of 8 slots x 16 rows, with the same core SiTU an
 singleton stream. Verify rows on IQ4_NL layers then match direct decode bit for bit; Q8_0 layers verify row by row
 on the singleton stream because grouped Q8 keeps the one-scale prefill arithmetic.
 
+The optional `prefill_dense_bfp16` object (`--prefill-dense-bfp16`, off by default) names a second route for the
+dense attention projections of a prefill block of 16 rows or more: `format` `bfp16ebs8-m64-k64-n128`, `rows` 256,
+and `streams`, each `[inputs, outputs]`, of `dense-bfp16.xclbin` (`designs/gemm_bfp16`, one image, a stream a shape:
+`dense-bfp16-fused` 2,304 by 9,216, `dense-bfp16-query` 2,304 by 7,168, `dense-bfp16-kv` 2,304 by 1,024,
+`dense-bfp16-output` 3,072 by 3,072). A launch takes the whole block: the reader encodes the GGUF's Q8_0 rows as
+bfp16 rows once per layer and role (scaled value, an 8-bit mantissa, one exponent per 8 inputs), the activations
+the same way with zero rows up to 256, and reads fp32 sums. The tensors of a stream follow one another in the
+order of the Q8 streams, each starting on a 128-output tile. Decode, verify and shorter blocks keep the Q8 image, so
+verify rows still match decode.
+
 The optional `prefill_expert_sums: int32-pair-shift-v1` field says the separate grouped prefill legs
 (`prefill-*-up`, `prefill-*-down`) return int32 sums; `prefill_dense_sums` with the same value says it of the
 dense block projections. The recipe sets each field when every core ELF of the image has the entry point
