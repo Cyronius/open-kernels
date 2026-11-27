@@ -5978,6 +5978,9 @@ streams, idle machine:
 - `serve_smoke.py` with the new default: 9 of 9 (plain, stream, tool call and result, image, reasoning none / low /
   high / xhigh). `serve/smoke4.log`.
 
+- Partial accept on this engine (prefixes 5, 1,021 and 3,000; the 3,000-token prefix goes in as a 2,048-token
+  chunk and a 952-token one): 30 of 30 on the K4/V4 bundle and 30 of 30 on the bundle with bfp16 dense streams.
+
 The chunk is also the unit Phlegm sends between progress and cancel checks, so a larger one makes those coarser
 (about 15 s at 2,048 tokens), and each chunk is one bridge request under Phlegm's request timeout (600 s by
 default; a 2,048-token chunk was about 74 s of the 262K run's block cost). How Phlegm's state marks interact with
