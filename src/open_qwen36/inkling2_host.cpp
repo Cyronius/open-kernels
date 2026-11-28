@@ -561,31 +561,45 @@ struct Layer {
             Rows input(top * block_rows, hidden), both(top * block_rows, 2 * ff), inner(top * block_rows, ff);
             Rows values(top * block_rows, hidden);
             std::vector<size_t> live(top * block_rows);
+            // For the projector's direct stages: where each slot row comes from and goes to.
+            std::vector<const float*> sources(top * block_rows);
+            std::vector<size_t> tokens(top * block_rows);
+            std::vector<float> scales(top * block_rows);
             struct Release {
                 Inkling2ExpertProjector* projector;
                 ~Release() { projector->finish_grouped(); }
             } release{projector};
             const auto stage_up = [&](size_t g) {
                 const Group& group = groups[g];
-                // Rows are independent; a slot of 32 rows or more is worth the threads.
-                for (size_t slot = 0; slot < group.slots; ++slot) {
-                    const long long count = static_cast<long long>(group.counts[slot]);
+                for (size_t slot = 0; slot < group.slots; ++slot)
+                    for (size_t row = 0; row < block_rows; ++row)
+                        sources[slot * block_rows + row] =
+                            row < group.counts[slot] ? (*gathered)[group.routes[slot][row].token] : nullptr;
+                if (!projector->grouped_sources(sources.data())) {
+                    // Rows are independent; a slot of 32 rows or more is worth the threads.
+                    for (size_t part = 0; part < group.slots; ++part) {
+                        const long long count = static_cast<long long>(group.counts[part]);
 #pragma omp parallel for schedule(static) if (count >= 32)
-                    for (long long row = 0; row < count; ++row)
-                        std::copy_n((*gathered)[group.routes[slot][static_cast<size_t>(row)].token], hidden,
-                                    input[slot * block_rows + static_cast<size_t>(row)]);
+                        for (long long row = 0; row < count; ++row)
+                            std::copy_n(sources[part * block_rows + static_cast<size_t>(row)], hidden,
+                                        input[part * block_rows + static_cast<size_t>(row)]);
+                    }
                 }
                 projector->stage_grouped(*gate_up.file, gate_up.name, layer, false, g & 1, group.ids, group.counts,
                                          input.data.data());
             };
             const auto finish_up = [&](size_t g) {
                 const Group& group = groups[g];
-                projector->read_grouped(false, g & 1, group.counts, both.data.data());
+                // A direct image applies SiTU from its own sum tiles while it packs the down operand.
+                const bool direct = !(bfp_act_mask() & 2) &&
+                                    projector->grouped_situ(g & 1, group.counts, &situ_row, gate_cap, up_cap);
+                if (!direct) projector->read_grouped(false, g & 1, group.counts, both.data.data());
                 size_t active = 0;
                 for (size_t slot = 0; slot < group.slots; ++slot)
                     for (size_t row = 0; row < group.counts[slot]; ++row) live[active++] = slot * block_rows + row;
+                const long long host_rows = direct ? 0 : static_cast<long long>(active);
 #pragma omp parallel for schedule(static)
-                for (long long i = 0; i < static_cast<long long>(active); ++i) {
+                for (long long i = 0; i < host_rows; ++i) {
                     situ_row(both[live[i]], gate_cap, up_cap, inner[live[i]]);
                     if ((bfp_act_mask() & 2) && x.count() >= 16) bfp_round(inner[live[i]], ff);
                 }
@@ -595,15 +609,24 @@ struct Layer {
             // Reduce in group order to keep each token's FP32 sum in expert order.
             const auto finish_down = [&](size_t g, bool routed = false) {
                 const Group& group = groups[g];
-                if (routed) projector->read_grouped_routed(g & 1, group.counts, values.data.data());
-                else projector->read_grouped(true, g & 1, group.counts, values.data.data());
                 size_t active = 0;
                 for (size_t slot = 0; slot < group.slots; ++slot)
-                    for (size_t row = 0; row < group.counts[slot]; ++row) live[active++] = slot * block_rows + row;
+                    for (size_t row = 0; row < group.counts[slot]; ++row) {
+                        const size_t cell = slot * block_rows + row;
+                        live[active++] = cell;
+                        tokens[cell] = group.routes[slot][row].token;
+                        scales[cell] = group.routes[slot][row].weight;
+                    }
+                // A direct image adds its sum tiles into the token rows, in the same slot and row order.
+                const bool reduced = !routed && projector->reduce_grouped(g & 1, group.counts, tokens.data(),
+                                                                          scales.data(), out.data.data());
+                if (routed) projector->read_grouped_routed(g & 1, group.counts, values.data.data());
+                else if (!reduced) projector->read_grouped(true, g & 1, group.counts, values.data.data());
                 // Split by column, not row: one token can appear in two slots of a group.
                 constexpr long long span = 128;
+                const long long columns = reduced ? 0 : static_cast<long long>(hidden);
 #pragma omp parallel for schedule(static)
-                for (long long first = 0; first < static_cast<long long>(hidden); first += span) {
+                for (long long first = 0; first < columns; first += span) {
                     const size_t last = std::min(hidden, static_cast<size_t>(first + span));
                     for (size_t i = 0; i < active; ++i) {
                         const auto& route = group.routes[live[i] / block_rows][live[i] % block_rows];

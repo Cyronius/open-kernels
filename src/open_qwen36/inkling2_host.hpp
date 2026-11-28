@@ -95,6 +95,18 @@ public:
     virtual bool project_attention_inputs_rows(const GgufFile&, size_t, size_t, const float*,
                                                const Inkling2AttentionProjections&) { return false; }
     virtual bool project_attention_output_rows(const GgufFile&, size_t, size_t, const float*, float*) { return false; }
+    // Optional direct stages of the overlapped grouped route, for images whose operand layout makes the host's
+    // intermediate copies pure overhead (the bfp16 rows). Each returns false when the image has no such stage.
+    // grouped_sources: the next gate/up stage_grouped packs slot s row r from rows[s * grouped_block_rows() + r]
+    // (null for a row past the slot's count) and ignores its input pointer.
+    virtual bool grouped_sources(const float* const*) { return false; }
+    // grouped_situ: the next down stage_grouped takes its activations from the finished gate/up launch `index`:
+    // situ(both, gate_cap, up_cap, inner) per row, straight into the down operand.
+    using SituRow = void (*)(const float*, float, float, float*);
+    virtual bool grouped_situ(size_t, const ExpertRows&, SituRow, float, float) { return false; }
+    // reduce_grouped: out[tokens[i]] += weights[i] * row i of the finished down launch `index`, rows in slot
+    // order (i = slot * grouped_block_rows() + row), out rows 2,304 wide.
+    virtual bool reduce_grouped(size_t, const ExpertRows&, const size_t*, const float*, float*) { return false; }
     // Loop controllers first .. first + count - 1 (q, k, v, ffn) of a core layer over token rows:
     // out[n] = x[n] updated from message[n]. out[n] may equal x[n]. False selects the host route.
     virtual bool apply_loop_controllers(const GgufFile&, size_t, size_t, size_t, size_t, float,

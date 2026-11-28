@@ -1736,16 +1736,35 @@ public:
             // One bfp16 A tile of grouped_rows_ rows for each 32 inputs, zero rows past a slot's count.
             const Bfp16Tiling tiling{grouped_rows_, block_layout::tile_k, block_layout::tile_n, 8, 4};
             const long long total = static_cast<long long>(slots * grouped_rows_);
-#pragma omp parallel for schedule(static)
+            // Direct stages (grouped_sources, grouped_situ): rows straight from the host's token rows, or SiTU of
+            // the finished gate/up launch's sum tiles, with no copy in between.
+            const float* const* sources = down ? nullptr : grouped_sources_;
+            const float* sums = down ? situ_sums_ : nullptr;
+            grouped_sources_ = nullptr;
+            situ_sums_ = nullptr;
+            bool finite = true;
+#pragma omp parallel for schedule(static) reduction(&& : finite)
             for (long long at = 0; at < total; ++at) {
                 const size_t slot = static_cast<size_t>(at) / grouped_rows_, row = static_cast<size_t>(at) % grouped_rows_;
-                const float* source = input + (slot * grouped_rows_ + row) * cols;
+                const bool live = row < counts[slot];
+                const float* source = sources ? sources[at] : input + (slot * grouped_rows_ + row) * cols;
+                alignas(32) float both[width], inner[expert_width];
+                if (sums && live) {
+                    gather_bfp_row(sums, slot, row, true, both);
+                    finite = finite && all_finite(both, width);
+                    situ_(both, situ_gate_cap_, situ_up_cap_, inner);
+                    source = inner;
+                }
                 auto* tile = activation + slot * a_bytes;
                 for (size_t cb = 0; cb < cols / 8; ++cb) {
                     auto* block = tile + bfp16_a_offset(row, cb, cols, tiling);
-                    if (row < counts[slot]) bfp16_encode_block(source + 8 * cb, block);
+                    if (live) bfp16_encode_block(source + 8 * cb, block);
                     else std::memset(block, 0, BFP16_BLOCK_BYTES);
                 }
+            }
+            if (!finite) {
+                failed_ = true;
+                fail("non-finite output from a bfp16 expert group");
             }
         } else if (prefill_int_sums_) {
             for (size_t slot = 0; slot < slots; ++slot) {
@@ -1789,6 +1808,79 @@ public:
 
     // Sums of a bfp16 grouped launch: per slot the bands in drain order, each a tile of 8 x 8 blocks, block
     // (row / 8, output / 8) at (row / 8 * 12 + output / 8) * 64, row-major.
+    // Where output band `group` of `slot` lies in a bfp16 launch's result.
+    const float* bfp_band(const float* result, size_t slot, size_t group, bool paired) const {
+        const size_t groups = width / block_layout::tile_n, per_column = groups / block_layout::array_cols;
+        const size_t per_core = groups / decode_core_rows_;
+        const size_t stripe = paired ? block_layout::paired_band(group, groups, decode_core_rows_)
+                                     : (group % block_layout::array_cols) * per_column + group / block_layout::array_cols;
+        const size_t dma_group = (stripe % per_core) * decode_core_rows_ + stripe / per_core;
+        return result + (slot * groups + dma_group) * grouped_rows_ * block_layout::tile_n;
+    }
+
+    // One row's 2,304 sums of a bfp16 launch.
+    void gather_bfp_row(const float* result, size_t slot, size_t row, bool gate_up, float* out) const {
+        const size_t blocks = block_layout::tile_n / 8;
+        for (size_t group = 0; group < width / block_layout::tile_n; ++group) {
+            const float* from = bfp_band(result, slot, group, gate_up && paired_gate_up_) + (row / 8) * blocks * 64 +
+                                (row % 8) * 8;
+            for (size_t block = 0; block < blocks; ++block)
+                std::memcpy(out + group * block_layout::tile_n + block * 8, from + block * 64, 8 * sizeof(float));
+        }
+    }
+
+    bool grouped_sources(const float* const* rows) override {
+        if (!prefill_bfp_) return false;
+        grouped_sources_ = rows;
+        return true;
+    }
+
+    bool grouped_situ(size_t index, const ExpertRows&, SituRow situ, float gate_cap, float up_cap) override {
+        if (!prefill_bfp_) return false;
+        if (index > 1) fail("invalid overlapped expert lane");
+        situ_sums_ = fetch(lanes_[index]);
+        situ_ = situ;
+        situ_gate_cap_ = gate_cap;
+        situ_up_cap_ = up_cap;
+        return true;
+    }
+
+    bool reduce_grouped(size_t index, const ExpertRows& counts, const size_t* tokens, const float* weights,
+                        float* out) override {
+        if (!prefill_bfp_) return false;
+        if (index > 1) fail("invalid overlapped expert lane");
+        const float* result = fetch(lanes_[2 + index]);
+        const size_t groups = width / block_layout::tile_n, blocks = block_layout::tile_n / 8;
+        bool finite = true;
+        // By band: a token can sit in two slots of a group, and each band adds its rows in slot order.
+#pragma omp parallel for schedule(static) reduction(&& : finite)
+        for (long long g = 0; g < static_cast<long long>(groups); ++g) {
+            const size_t group = static_cast<size_t>(g);
+            float check = 0;
+            for (size_t slot = 0; slot < slots; ++slot) {
+                const float* band = bfp_band(result, slot, group, false);
+                for (size_t row = 0; row < counts[slot]; ++row) {
+                    const size_t cell = slot * grouped_rows_ + row;
+                    const float weight = weights[cell];
+                    const float* from = band + (row / 8) * blocks * 64 + (row % 8) * 8;
+                    float* to = out + tokens[cell] * width + group * block_layout::tile_n;
+                    for (size_t block = 0; block < blocks; ++block)
+                        for (size_t j = 0; j < 8; ++j) {
+                            const float value = from[block * 64 + j];
+                            check += value;
+                            to[block * 8 + j] += weight * value;
+                        }
+                }
+            }
+            finite = finite && std::isfinite(check);
+        }
+        if (!finite) {
+            failed_ = true;
+            fail("non-finite output from a bfp16 expert group");
+        }
+        return true;
+    }
+
     void unpack_grouped_bfp(const float* result, const ExpertRows& counts, bool paired, float* output) {
         const size_t groups = width / block_layout::tile_n, per_column = groups / block_layout::array_cols;
         const size_t per_core = groups / decode_core_rows_, tile = grouped_rows_ * block_layout::tile_n;
@@ -2957,6 +3049,11 @@ private:
     // The grouped prefill legs run the bfp16 multiply (manifest prefill_expert_sums bfp16-rows-v1).
     bool prefill_bfp_ = false;
     static constexpr size_t bfp_slot_rows = 64;
+    // Set by grouped_sources and grouped_situ for the next stage_grouped.
+    const float* const* grouped_sources_ = nullptr;
+    const float* situ_sums_ = nullptr;
+    SituRow situ_ = nullptr;
+    float situ_gate_cap_ = 0, situ_up_cap_ = 0;
     // The same for the block dense projections (manifest prefill_dense_sums).
     bool dense_int_sums_ = false;
     static constexpr size_t decode_rows = 8;

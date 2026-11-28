@@ -6186,6 +6186,21 @@ Prefill:
    mixes into the dispatches around them.
 4. 4,096-token chunks by default once cancel and progress granularity is acceptable at the higher rate.
 
+### Speed program, step 1: direct host stages of the bfp16 experts (2026-11-27)
+
+Three optional projector stages take the copies out of the host's expert loop: the gate/up operand is encoded from
+the token rows through row pointers (no gather copy), SiTU runs from the gate/up launch's own sum tiles into the
+down operand (no unpack, no intermediate row arrays), and the down sums are added into the token rows band by band
+(no unpack). The arithmetic and its order are unchanged: prefill logits and 64 of 64 decode rows are bit-equal to
+the engine before (`gates/direct/a-new` against `gates/bfp-expert2/c-eb16`).
+
+8K, 4,096-token chunks, BF16 K/V bundle, alternating the two bridges while another session held about 21 cores
+(load average 26-30, so every host stage is several times its idle cost; `gates/phaseH3.log`): 57.5 / 57.9 tok/s
+before, 61.8 / 61.4 after; the expert stage 1,531 / 1,481 ms per 256 tokens before, 1,228 / 1,223 after. The
+stage is still host-bound (about 110 ms of device wait in 1,050 ms from launch to completion at this load): what
+the host still does for every routed row is one bfp16 encode of 2,304 values, SiTU of 1,152, one encode of 1,152
+and one weighted add of 2,304.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools

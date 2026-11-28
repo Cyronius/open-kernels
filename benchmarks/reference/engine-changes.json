@@ -589,8 +589,8 @@
       "id": "inkling2-prefill-int-sums",
       "origin": "open-kernels: the separate grouped prefill legs and the dense block projections read int32 sums when the manifest says so (prefill_expert_sums, prefill_dense_sums: int32-pair-shift-v1): activations go out as int16 codes with a power of two per row and per K tile of a row pair, the matrix scale shift and each pair's sum shift ride in the activation K tile header, and the host applies the exponents; the host SiTU is vectorized (AVX2)",
       "files": {
-        "src/open_qwen36/inkling2_npu.cpp": "2822bc764c902bbb8e28c2bd2823f35f1fbf6a4864b810e3618b65464c754bd6",
-        "src/open_qwen36/inkling2_host.cpp": "c50c9f54237c8542dae3830d4d19ad57f1eb21ff288e9218d01fca33a3e659bc",
+        "src/open_qwen36/inkling2_npu.cpp": "535cf96ee047cfbccf4b85c57c6eeae7b5c1f8f2920af557849c535b999b97f5",
+        "src/open_qwen36/inkling2_host.cpp": "104bd48794568134c2d64db5ff43bd4f5fe766761dbcdfaa5c6f330552df939d",
         "src/open_qwen36/pools.cpp": "8ceaccbc5601d8ebcf893dbcb160ec6a5de07bd0990b024c324ea1cca62c0c62",
         "src/open_qwen36/pools.hpp": "2a898802da583f3a1d0ce20cdfc09cef7af346d1093f0ca3df9be3dc2a461a00",
         "src/open_qwen36/pools_test.cpp": "58d35ec6936b5faf694d3cbe6a8c0ee31810f45916bd066c53bbfac3a2420650"
@@ -600,25 +600,26 @@
       "id": "inkling2-kv-quant",
       "origin": "open-kernels: quantized K/V cache (manifest kv_cache inkling2-kvq-v1, key_bits and value_bits of 4 or 8): the host rounds committed K and V rows to codes with one BF16 scale per 32 dims and keeps BF16 of code * scale plus the scales (value rows at 4 bits take the least-squares step); decode and verify pack int8 or nibble records for the row kernel, and keys past the relative extent go through resident static tiles of records without a bias (kv_cache static_chunks; INKLING2_TEST_KV_QUANT, INKLING2_TEST_KV_FIT, INKLING2_TEST_PAD_CONTEXT, INKLING2_TEST_NO_STATIC_KV); INKLING2_TEST_BFP_ACT rounds prefill activation rows to 8-bit mantissas with a power-of-two step per 8 values, to size a bfp16 GEMM before one is built",
       "files": {
-        "src/open_qwen36/inkling2_npu.cpp": "2822bc764c902bbb8e28c2bd2823f35f1fbf6a4864b810e3618b65464c754bd6",
-        "src/open_qwen36/inkling2_host.cpp": "c50c9f54237c8542dae3830d4d19ad57f1eb21ff288e9218d01fca33a3e659bc",
-        "src/open_qwen36/inkling2_host.hpp": "570cceb256eab78cf3685b8058832a6d93d870831b1f824d264d2340bdb95567"
+        "src/open_qwen36/inkling2_npu.cpp": "535cf96ee047cfbccf4b85c57c6eeae7b5c1f8f2920af557849c535b999b97f5",
+        "src/open_qwen36/inkling2_host.cpp": "104bd48794568134c2d64db5ff43bd4f5fe766761dbcdfaa5c6f330552df939d",
+        "src/open_qwen36/inkling2_host.hpp": "619d59107de3828651c99a742dcc5b6f75f42ef91f7a779f9cd8207696b876f0"
       }
     },
     {
       "id": "inkling2-dense-bfp16",
       "origin": "open-kernels: with manifest prefill_dense_bfp16 (bfp16ebs8-m64-k64-n128, 256 rows) the dense attention projections of a prefill block of 16 rows or more run as whole-block gemm_bfp16 launches: the GGUF's Q8_0 rows are encoded as bfp16 rows once per layer and role, activations as bfp16 rows, fp32 sums out, each part on a 128-output tile; decode and verify keep the Q8 kernels (INKLING2_TEST_NO_DENSE_BFP16 turns the route off); a prefill call longer than the 256-row attention block attends a block at a time, with the K and V rows of its earlier blocks written into the visit's cache first, and runs the dense projections and the experts over the whole call",
       "files": {
-        "src/open_qwen36/inkling2_npu.cpp": "2822bc764c902bbb8e28c2bd2823f35f1fbf6a4864b810e3618b65464c754bd6",
-        "src/open_qwen36/inkling2_host.cpp": "c50c9f54237c8542dae3830d4d19ad57f1eb21ff288e9218d01fca33a3e659bc"
+        "src/open_qwen36/inkling2_npu.cpp": "535cf96ee047cfbccf4b85c57c6eeae7b5c1f8f2920af557849c535b999b97f5",
+        "src/open_qwen36/inkling2_host.cpp": "104bd48794568134c2d64db5ff43bd4f5fe766761dbcdfaa5c6f330552df939d"
       }
     },
     {
       "id": "inkling2-expert-bfp16",
-      "origin": "open-kernels: with manifest prefill_expert_sums bfp16-rows-v1 (grouped_block_rows 64) the grouped prefill expert legs run designs/inkling2/grouped_expert_bfp.cc: a slot's rows go out as bfp16 A tiles of 64 rows per 32 inputs, the cores convert each weight frame of the shared pool to a bfp16 tile and multiply, and the fp32 sums come back in 8 x 8 blocks; the full-output finite scan is replaced by a check of the rows as they are unpacked, and the host gathers a slot of 32 rows or more on threads",
+      "origin": "open-kernels: with manifest prefill_expert_sums bfp16-rows-v1 (grouped_block_rows 64) the grouped prefill expert legs run designs/inkling2/grouped_expert_bfp.cc: a slot's rows go out as bfp16 A tiles of 64 rows per 32 inputs, the cores convert each weight frame of the shared pool to a bfp16 tile and multiply, and the fp32 sums come back in 8 x 8 blocks; the full-output finite scan is replaced by a check of the rows as they are unpacked, and the host gathers a slot of 32 rows or more on threads; three optional projector stages (grouped_sources, grouped_situ, reduce_grouped) let such an image pack the gate/up operand from the token rows, apply SiTU from its own sum tiles into the down operand, and add the down sums into the token rows, without the host copies in between (the same bits)",
       "files": {
-        "src/open_qwen36/inkling2_npu.cpp": "2822bc764c902bbb8e28c2bd2823f35f1fbf6a4864b810e3618b65464c754bd6",
-        "src/open_qwen36/inkling2_host.cpp": "c50c9f54237c8542dae3830d4d19ad57f1eb21ff288e9218d01fca33a3e659bc"
+        "src/open_qwen36/inkling2_npu.cpp": "535cf96ee047cfbccf4b85c57c6eeae7b5c1f8f2920af557849c535b999b97f5",
+        "src/open_qwen36/inkling2_host.cpp": "104bd48794568134c2d64db5ff43bd4f5fe766761dbcdfaa5c6f330552df939d",
+        "src/open_qwen36/inkling2_host.hpp": "619d59107de3828651c99a742dcc5b6f75f42ef91f7a779f9cd8207696b876f0"
       }
     }
   ]
