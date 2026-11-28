@@ -6787,7 +6787,7 @@ Prefill, 275 tok/s at 1K and 302 steady at 8K on the quiet machine (221 and 232 
 
 | Step | Estimate | Kind of work |
 | --- | ---: | --- |
-| One image for a visit's stages: a visit enters about five contexts at about 2.5 ms each, 0.6 s a chunk whatever its length | 13% at 1K, 4% at 4K | the dense, attention and expert kernels in one image, or register-written configurations in one ELF (R-0008) |
+| One context for a visit's stages: a visit enters four contexts at about 4 ms each (measured later, see "what entering an image costs"), about 0.6-0.8 s a chunk whatever its length | a fifth to a quarter at 1K, 6% at 4K | register-written configurations in one ELF (R-0008): shown to work here for two sets at 0.85-1.25 ms a set change |
 | Experts: 5.3 s of launches in a 17.6 s chunk (done in part: the next section takes a launch pair from about 2.0 to about 1.3 ms; the host's packing and adds now hold the stage) | up to 2 s a chunk | the host side of the stage (a row's gate/up operand encoded once, not once for each of its eight experts); NVFP4 experts (the Unsloth file; a conversion that is almost free) |
 | Near attention: about 1.4 ms of a 3.3-3.5 ms launch is the relative bias, 16 dims with 32-lane multiply-adds | 1 s a chunk | the bias as a product on the bfp16 matrix unit (all 48 distances of a chunk, then the rows' diagonals) |
 | Full-attention blocks: a fifth of the chunk at 8K, growing with the context (one older-key launch of 14 ms for each 4,096 keys, then near launches) | 0.5-1 s a chunk at 8K | the older-key launches of a chunk together, then the near ones (two context entries a block fewer); larger older-key tiers |
@@ -6969,6 +6969,63 @@ decode after the 2K prefix, 72 steps, two rounds alternating, ms a token:
 
 About 1.3 ms a token (1.2%), every row bit-equal to the blocking run. It is the default on Linux now, with a
 margin of 100 us: about 19 ms of one core's time a token.
+
+### Speed program: what entering an image costs, and one context for a visit (2026-11-28)
+
+Prefill at 1K is the part of the goal still open (333 tok/s against 378), and a 1,024-token chunk is where the
+fixed costs of a visit weigh most. A visit launches on four images in turn (dense input, near attention, dense
+output, experts), each its own hardware context.
+
+**Entering a context costs about 4 ms here, whatever its size.** Launches alternating between two images against
+launches that stay in one (`launch-cost/switch`, zero buffers, medians of 22 launches a case, a GPU job running;
+ms over staying in the context):
+
+| Entered | From the dense image | Image size |
+| --- | ---: | ---: |
+| IQ4_NL experts | +4.39 | 528 KB |
+| The same with its working memory outside the program image | +4.08 | 250 KB |
+| Q8_0 experts | +4.34 | 477 KB |
+| The same, working memory outside | +4.17 | 188 KB |
+| Near attention | +3.73 | 398 KB |
+| Dense (entered from each of the others) | +3.94 to +3.98 | 211 KB |
+
+The plan had carried 2.5 ms a switch from one inferred figure. At about 4 ms, the 192 entries of a chunk are
+about 0.77 s under this load, a quarter of a 1,024-token chunk's 3.1 s. The size of the image hardly matters
+(278 KB less for 0.3 ms), so shrinking images is not the way; the variant that moved the expert kernel's 8.7 KB
+of static arrays to a core buffer was built, gave the same sums and launch times, and was dropped (it cost three
+bundles a conversion step for 0.3 ms an entry).
+
+**One context with the sets configured by register writes works on this stack.** A full ELF of two sets, the
+dense image's fused stream and the near attention stream, with configure-only kernels (`open_kernels/compose_elf.py`'s
+steps: `aiecc --get-full-elf --expand-load-pdis`, then `aiebu-asm -t aie2_config`; composed by
+`.plans/inkling2-tools/elfprobe/compose_probe.py` from the bundle's own build directories), opened as one
+`xrt::hw_context(device, elf)` and driven by `elfprobe/probe.cpp` (`elf-probe/probe.log`, six rounds, zero
+buffers, every launch completed):
+
+| | ms |
+| --- | ---: |
+| Configure the dense set (229 KB of control code) | 0.84-0.87 (1.21 the first time) |
+| Configure the near attention set (414 KB) | 1.23-1.27 |
+| A fused dense launch after it | 1.00-1.11 (0.9-1.1 in its own context) |
+| A near attention launch after it | 1.17-1.29 (1.0-1.2 in its own context) |
+
+So a set change inside one context is 0.85-1.25 ms where a context entry is about 4. With a visit's four stages
+in one ELF, its entries would cost about 4 ms where they cost about 16 under this load: about 0.5 s of a chunk,
+which at 1,024 tokens is the size of the gap to the target.
+
+What that needs, none of it built:
+
+1. **The expert streams without per-launch patches.** The engine re-points each slot's weight fill by rewriting
+   one word of the instruction buffer, and an ELF kernel's control code cannot be rewritten. Candidates: a slot's
+   weights as its own sub-buffer argument (eight weight arguments and one for activations and sums; the argument
+   limit of this stack is not known), or the launch's eight experts copied to a staging buffer (24 MB a gate/up
+   launch on the host).
+2. **The engine on ELF kernels**: one context for the prefill sets, kernels by name, a configure kernel when
+   the set changes (the two variants alternated, as `compose_elf.py` explains), the classic contexts kept for
+   decode and as the fallback; the bundle carries the ELF and the manifest says so (writer and reader in one
+   commit).
+3. **Results after a configure checked on real data**, not only completion, and what happens when another
+   process's context runs in between.
 
 ## Rebuild the v11 kernel bundle
 
