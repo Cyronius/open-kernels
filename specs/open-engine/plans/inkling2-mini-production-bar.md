@@ -6228,6 +6228,24 @@ for 256 rows (24 visits: about 95 ms per 256 tokens) plus staging, and its null-
 transfer-bound by a four-fold weight broadcast. With the staging it accounts for most of the 200 ms of a block
 that the stage timers leave unattributed.
 
+### Speed program, step 2: near attention's strips and frame queue (2026-11-27)
+
+`inkling2-near-v2`: a core keeps its 48-column relative strip in its own memory and moves it up by 16 columns a
+chunk, so a key or value frame carries 2,048 bytes of strips and not 6,144 (a frame 6,144 bytes and not 10,240);
+a query object is two frames and primes the strip. The attention bits are unchanged: prefill logits and 64 of 64
+decode rows are bit-equal to v1 (`gates/near-roll`, `gates/phaseNR.log`).
+
+It was meant to cut the 2.9 ms of transfer in a 7.5 ms launch, and it barely does: 7.25-7.32 ms a launch against
+7.53 (40% fewer bytes, 3% less time). Giving the key frames a queue two deep, so the next frame arrives while a
+core works (`INKLING2_NEAR_KEY_DEPTH=2`; both queues two deep do not fit a core's memory), changes nothing either
+(7.12 / 7.30 / 7.44 / 7.12 ms alternating; `gates/near-depth`). So the 2.9 ms is neither bytes nor an unhidden key
+transfer. What is left as its cause, unmeasured: a fixed cost per frame (960 key and value frames and 192 query
+frames a launch, each joined from two streams in a memtile and broadcast to eight cores, about 2.5 us each), the
+output drains, and the launch itself. Fewer, larger frames is the next thing to try; it needs core memory that the
+bfp16 rewrite of QK and PV would free (the query planes are 18 KB of a core's 64 as BF16 rows).
+
+Kept: v2 (8 KB of core memory freed, fewer bytes), the key queue one deep.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools

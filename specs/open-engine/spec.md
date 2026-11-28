@@ -6427,7 +6427,7 @@ with no visible keys leaves that row's peak, mass and numerator unchanged. The q
 the mode in reserved word 7. It defaults to zero on older readers, and a bundle without the field
 keeps the original reader behavior.
 
-The optional `near_attention` field (`format: inkling2-near-v1`, `chunks: 80`) names a stream that computes
+The optional `near_attention` field (`format: inkling2-near-v2`, `chunks: 80`; v2 since 2026-11-27: a key or value frame is 6,144 bytes, the 16-key chunk and the 16 strip columns that are new for each of the column's four cores, a core keeps its 48-column strip and moves it up by 16 a chunk, and a query object is two frames holding the plane, the meta words and the 32 columns that prime chunk 0) names a stream that computes
 one prefill block of up to 256 rows for all heads over 1,280 keys in one dispatch: the 1,024-key relative range
 before the block plus the block. The reader uses it for blocks of 17 to 256 rows that start on a 16-key position.
 Older full-attention keys go through the same stream in 1,280-key segments, or through the wide older-key route

@@ -1082,15 +1082,20 @@ struct WideOldAttention {
 
 // One dispatch covers 256 query rows, all heads and 1,280 keys (inkling2/near_attention.py).
 struct NearAttention {
-    static constexpr size_t rows = 256, core_rows = 32, cores = rows / core_rows, chunk = 16, strip = 48;
+    // A core keeps its 48-column relative strip: a key chunk's frame brings the 16 columns that are new for the
+    // chunk, and a query object (two frames) carries the plane, the meta words and the 32 columns that prime
+    // chunk 0 (inkling2-near-v2).
+    static constexpr size_t rows = 256, core_rows = 32, cores = rows / core_rows, chunk = 16, strip = 48, fresh = 16;
     static constexpr size_t key_bytes = chunk * dim * sizeof(uint16_t);
-    static constexpr size_t strip_words = relative_dim * strip, part_words = 4 * strip_words;
+    static constexpr size_t fresh_words = relative_dim * fresh, part_words = 4 * fresh_words;
     static constexpr size_t frame_bytes = key_bytes + part_words * sizeof(uint16_t);
-    static constexpr size_t q_words = (dim + relative_dim) * core_rows;
+    static constexpr size_t q_words = (dim + relative_dim) * core_rows, q_frames = 2, meta_words = 32;
+    static constexpr size_t prime_columns = strip - fresh, prime_words = relative_dim * prime_columns;
+    static constexpr size_t q_object = q_frames * frame_bytes;
     static constexpr size_t out_words = core_rows * dim + 2 * core_rows;
-    static constexpr size_t query_bytes = heads * 2 * cores * frame_bytes;
+    static constexpr size_t query_bytes = heads * 2 * cores * q_object;
     static constexpr size_t output_values = heads * cores * out_words;
-    static_assert(q_words * sizeof(uint16_t) + 64 <= frame_bytes);
+    static_assert((q_words + meta_words + prime_words) * sizeof(uint16_t) <= q_object);
 
     size_t chunks, span;
     xrt::hw_context context;
@@ -1114,8 +1119,13 @@ struct NearAttention {
         output = xrt::ext::bo(device, padded_bo(output_values * sizeof(float)));
     }
 
-    // Strip (chunk c, core i) holds table rows for distances 1024 + 32i - 16c - 15 + x, x < 47.
-    // That geometry assumes the near segment starts 1,024 keys before the block.
+    // Strip (chunk c, core i) holds table rows for distances 1024 + 32i - 16c - 15 + x, x < 47; the frame of
+    // chunk c carries its columns x < 16. That geometry assumes the near segment starts 1,024 keys before the block.
+    static long strip_distance(size_t c, size_t i, size_t x) {
+        return static_cast<long>(extent + core_rows * i) - static_cast<long>(chunk * c) - static_cast<long>(chunk - 1) +
+               static_cast<long>(x);
+    }
+
     const xrt::bo& layer_strips(xrt::device& device, const Inkling2AttentionView& view) {
         auto& bo = strips.at(view.layer);
         if (bo) return bo;
@@ -1125,13 +1135,12 @@ struct NearAttention {
         std::fill_n(dst, words, uint16_t{0});
         for (size_t c = 0; c < chunks; ++c)
             for (size_t i = 0; i < cores; ++i) {
-                auto* out = dst + ((i / 4) * chunks + c) * part_words + (i % 4) * strip_words;
-                const long delta = static_cast<long>(extent + core_rows * i) - static_cast<long>(chunk * c);
-                for (size_t x = 0; x + 1 < strip; ++x) {
-                    const long distance = delta - static_cast<long>(chunk - 1) + static_cast<long>(x);
+                auto* out = dst + ((i / 4) * chunks + c) * part_words + (i % 4) * fresh_words;
+                for (size_t x = 0; x < fresh; ++x) {
+                    const long distance = strip_distance(c, i, x);
                     if (distance < 0 || distance >= static_cast<long>(extent)) continue;
                     for (size_t d = 0; d < relative_dim; ++d)
-                        out[d * strip + x] = f32_to_bf16(view.table[distance * relative_dim + d]);
+                        out[d * fresh + x] = f32_to_bf16(view.table[distance * relative_dim + d]);
                 }
             }
         bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, words * sizeof(uint16_t), 0);
@@ -1144,10 +1153,19 @@ struct NearAttention {
 #pragma omp parallel for schedule(static)
         for (int h = 0; h < static_cast<int>(heads); ++h) {
             for (size_t w = 0; w < cores; ++w) {
-                auto* hi = reinterpret_cast<uint16_t*>(base + ((h * 2 + 0) * cores + w) * frame_bytes);
-                auto* lo = reinterpret_cast<uint16_t*>(base + ((h * 2 + 1) * cores + w) * frame_bytes);
+                auto* hi = reinterpret_cast<uint16_t*>(base + ((h * 2 + 0) * cores + w) * q_object);
+                auto* lo = reinterpret_cast<uint16_t*>(base + ((h * 2 + 1) * cores + w) * q_object);
                 std::fill_n(hi, q_words, uint16_t{0});
                 std::fill_n(lo, q_words, uint16_t{0});
+                // Columns 16..46 of chunk 0's strip, which the core moves up as the chunk's own 16 arrive.
+                auto* prime = hi + q_words + meta_words;
+                std::fill_n(prime, prime_words, uint16_t{0});
+                for (size_t y = 0; y + fresh + 1 < strip; ++y) {
+                    const long distance = strip_distance(0, w, y + fresh);
+                    if (distance < 0 || distance >= static_cast<long>(extent)) continue;
+                    for (size_t d = 0; d < relative_dim; ++d)
+                        prime[d * prime_columns + y] = f32_to_bf16(view.table[distance * relative_dim + d]);
+                }
                 for (size_t r = 0; r < core_rows && w * core_rows + r < view.rows; ++r) {
                     const size_t at = (w * core_rows + r) * heads + h;
                     for (size_t d = 0; d < dim + relative_dim; ++d) {
@@ -1170,7 +1188,7 @@ struct NearAttention {
         auto* base = query.map<uint8_t*>();
         for (size_t h = 0; h < heads; ++h)
             for (size_t w = 0; w < cores; ++w)
-                std::memcpy(base + ((h * 2) * cores + w) * frame_bytes + q_words * sizeof(uint16_t), meta.data(),
+                std::memcpy(base + ((h * 2) * cores + w) * q_object + q_words * sizeof(uint16_t), meta.data(),
                             sizeof(meta));
         query.sync(XCL_BO_SYNC_BO_TO_DEVICE, query_bytes, 0);
     }
@@ -1521,7 +1539,7 @@ public:
                     decode_attention_ = true;
                 }
                 if (const auto block = info.find("near_attention"); block != info.end()) {
-                    if (abi != "inkling2-routed-v11" || block->at("format") != "inkling2-near-v1" ||
+                    if (abi != "inkling2-routed-v11" || block->at("format") != "inkling2-near-v2" ||
                         contexts.at("near-attention") != "near-attention.xclbin" ||
                         kernels.at("near-attention").at("insts") != "near-attention.bin" ||
                         block->at("chunks").get<size_t>() != 80)

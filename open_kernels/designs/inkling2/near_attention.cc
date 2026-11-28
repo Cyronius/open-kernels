@@ -1,4 +1,6 @@
 // Inkling 2 near-range block attention: 32 query rows per core, 16-key chunks, relative bias from per-core strips.
+// A core keeps its 48-column strip in local memory: a key chunk brings the 16 columns that are new for it (the
+// strip of chunk c + 1 is the strip of chunk c moved up by 16), and the head's query object primes the other 32.
 // The output tile is O^T [128 dims][32 rows], then the row maxima and masses.
 // Scores are in log2 units (the host folds log2(e) into Q and the relative query), as in attn_fa.
 
@@ -8,9 +10,12 @@
 
 #include <aie_api/aie.hpp>
 
-constexpr int TQ = 32, LKP = 16, HD = 128, RD = 16, STRIP = 48, EXTENT = 1024;
-constexpr int KEY_BYTES = LKP * HD * 2, STRIP_BYTES = RD * STRIP * 2;
+constexpr int TQ = 32, LKP = 16, HD = 128, RD = 16, STRIP = 48, FRESH = 16, EXTENT = 1024;
+constexpr int KEY_BYTES = LKP * HD * 2, FRESH_BYTES = RD * FRESH * 2;
 constexpr int QWORDS = (HD + RD) * TQ;
+// A query object is two frames: the Q and relative-query plane, 16 meta words, then (high plane) the strip's
+// columns 16..47 for chunk 0 as [dim][32].
+constexpr int FRAME_WORDS = (KEY_BYTES + 4 * FRESH_BYTES) / 2, META_WORDS = 32, PRIME = STRIP - FRESH;
 constexpr int ST_M = 0, ST_L = 32, ST_I = 64;
 constexpr int TAU = 16;
 constexpr float NEG = -1.0e30f;
@@ -194,14 +199,25 @@ void pv_t(const bfloat16 *__restrict p, const bfloat16 *__restrict v, float *__r
 
 extern "C" {
 
-void na_capture(const uint8_t *__restrict obj, bfloat16 *__restrict dst, float *__restrict st, int32_t meta) {
+// Frame `part` (0 or 1) of a query object into dst. With meta, the second frame also sets the state's meta words
+// and primes the strip: columns 0..31 of the buffer take the object's columns, which the first chunk moves up.
+void na_capture(const uint8_t *__restrict obj, bfloat16 *__restrict dst, float *__restrict st,
+                bfloat16 *__restrict strip, int32_t meta, int32_t part) {
   const bfloat16 *src = reinterpret_cast<const bfloat16 *>(obj);
-  for (int i = 0; i < QWORDS; i += 32)
-    aie::store_v(dst + i, aie::load_v<32>(src + i));
-  if (meta) {
-    const int32_t *m = reinterpret_cast<const int32_t *>(obj + QWORDS * 2);
+  // The second frame holds only the object's tail.
+  bfloat16 *to = dst + part * FRAME_WORDS;
+  const int words = part ? QWORDS + META_WORDS + RD * PRIME - FRAME_WORDS : FRAME_WORDS;
+  for (int i = 0; i < words; i += 32)
+    aie::store_v(to + i, aie::load_v<32>(src + i));
+  if (meta && part) {
+    const int32_t *m = reinterpret_cast<const int32_t *>(dst + QWORDS);
     int32_t *si = reinterpret_cast<int32_t *>(st + ST_I);
     aie::store_v(si, aie::load_v<16>(m));
+    const bfloat16 *prime = dst + QWORDS + META_WORDS;
+    for (int d = 0; d < RD; d++) {
+      aie::store_v(strip + d * STRIP, aie::load_v<16>(prime + d * PRIME));
+      aie::store_v(strip + d * STRIP + 16, aie::load_v<16>(prime + d * PRIME + 16));
+    }
   }
 }
 
@@ -215,8 +231,21 @@ void na_init(float *__restrict o, float *__restrict st) {
 
 // Status in si[8]: 0 skip, 1 every key visible to every row, 2 per-element mask.
 void na_qk(bfloat16 *__restrict qh, bfloat16 *__restrict ql, uint8_t *__restrict a, uint8_t *__restrict b,
-           float *__restrict s, float *__restrict st, int32_t core, int32_t chunk) {
+           float *__restrict s, float *__restrict st, bfloat16 *__restrict strip, int32_t core, int32_t chunk) {
   ::aie::set_rounding(::aie::rounding_mode::conv_even);
+  {
+    // Every chunk moves the strip, also the ones this core skips.
+    const uint8_t *frame = core < 4 ? a : b;
+    const bfloat16 *fresh = reinterpret_cast<const bfloat16 *>(frame + KEY_BYTES + (core & 3) * FRESH_BYTES);
+    for (int d = 0; d < RD; d++) {
+      // 16-lane moves: a strip row is 96 bytes, so only they are aligned.
+      bfloat16 *row = strip + d * STRIP;
+      const auto low = aie::load_v<16>(row), middle = aie::load_v<16>(row + 16);
+      aie::store_v(row + 32, middle);
+      aie::store_v(row + 16, low);
+      aie::store_v(row, aie::load_v<16>(fresh + d * FRESH));
+    }
+  }
   int32_t *si = reinterpret_cast<int32_t *>(st + ST_I);
   const Meta m{si[0], si[1], si[2], si[3], si[4]};
   const int32_t q0 = m.pos + core * TQ, ql_ = q0 + TQ - 1;
@@ -232,10 +261,8 @@ void na_qk(bfloat16 *__restrict qh, bfloat16 *__restrict ql, uint8_t *__restrict
   if (!status)
     return;
   if (!(NA_ABL & 1)) qk_t(qh, ql, reinterpret_cast<const bfloat16 *>(a), s);
-  if (!(NA_ABL & 2) && q0 - kl < EXTENT) {
-    const uint8_t *frame = core < 4 ? a : b;
-    bias_t(qh, ql, reinterpret_cast<const bfloat16 *>(frame + KEY_BYTES + (core & 3) * STRIP_BYTES), s);
-  }
+  if (!(NA_ABL & 2) && q0 - kl < EXTENT)
+    bias_t(qh, ql, strip, s);
 }
 
 void na_sm(float *s, float *__restrict st, float *__restrict o, int32_t core, int32_t chunk) {

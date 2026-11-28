@@ -19,17 +19,21 @@ from aie.iron.controlflow import range_
 from aie.iron.device import Tile
 
 HERE = Path(__file__).resolve().parent
-ROWS, CHUNK, DIM, REL, STRIP = 32, 16, 128, 16, 48
+ROWS, CHUNK, DIM, REL, STRIP, FRESH = 32, 16, 128, 16, 48, 16
 GROUPS, COLUMNS, COLUMN_CORES = 4, 2, 4
 CORES = COLUMNS * COLUMN_CORES
 HEADS, KV_HEADS = 24, 8
 KEY_BYTES = CHUNK * DIM * 2
-STRIP_BYTES = REL * STRIP * 2
-PART_BYTES = COLUMN_CORES * STRIP_BYTES
+# A chunk's frame brings each core the 16 strip columns that are new for it; the core keeps the other 32.
+FRESH_BYTES = REL * FRESH * 2
+PART_BYTES = COLUMN_CORES * FRESH_BYTES
 FRAME_BYTES = KEY_BYTES + PART_BYTES
 Q_BYTES = (DIM + REL) * ROWS * 2
+# A query object is two frames: the plane, 64 bytes of meta, then the strip columns that prime chunk 0.
+Q_FRAMES = 2
+PRIME_BYTES = REL * (STRIP - FRESH) * 2
 OUT_WORDS = ROWS * DIM + 2 * ROWS
-assert Q_BYTES + 64 <= FRAME_BYTES
+assert Q_BYTES + 64 + PRIME_BYTES <= Q_FRAMES * FRAME_BYTES
 
 
 def u8(n):
@@ -47,7 +51,8 @@ def linear(total, offset, length):
 def near_attention(Q: In, KV: In, S: In, O: Out, *, chunks: CompileTime[int]):
     assert 0 < chunks <= 1023
     frame_ty, key_ty, part_ty = u8(FRAME_BYTES), u8(KEY_BYTES), u8(PART_BYTES)
-    q_ty = np.ndarray[(Q_BYTES // 2,), np.dtype[np.uint16]]
+    q_ty = np.ndarray[((Q_BYTES + 64 + PRIME_BYTES) // 2,), np.dtype[np.uint16]]
+    strip_ty = np.ndarray[(REL * STRIP,), np.dtype[np.uint16]]
     score_ty = np.ndarray[(ROWS * CHUNK,), np.dtype[np.float32]]
     state_ty = np.ndarray[(2 * ROWS + 16,), np.dtype[np.float32]]
     out_ty = np.ndarray[(OUT_WORDS,), np.dtype[np.float32]]
@@ -59,35 +64,35 @@ def near_attention(Q: In, KV: In, S: In, O: Out, *, chunks: CompileTime[int]):
                                           f"-DNA_PV_DIMS={os.environ.get('INKLING2_NEAR_PV_DIMS', 4)}",
                                           f"-DNA_EXP_PRECISE={os.environ.get('INKLING2_NEAR_EXP_PRECISE', 1)}"]).object_file_name
     kernels = [Kernel(name, obj, types) for name, types in (
-        ('na_capture', [frame_ty, q_ty, state_ty, np.int32]),
+        ('na_capture', [frame_ty, q_ty, state_ty, strip_ty, np.int32, np.int32]),
         ('na_init', [out_ty, state_ty]),
-        ('na_qk', [q_ty, q_ty, frame_ty, frame_ty, score_ty, state_ty, np.int32, np.int32]),
+        ('na_qk', [q_ty, q_ty, frame_ty, frame_ty, score_ty, state_ty, strip_ty, np.int32, np.int32]),
         ('na_sm', [score_ty, state_ty, out_ty, np.int32, np.int32]),
         ('na_pv', [score_ty, frame_ty, out_ty, state_ty]),
         ('na_store', [out_ty, state_ty]),
     )]
 
     def worker(index):
-        def process(a, b, out, barrier, rtp, q_hi, q_lo, scores, state, ks):
+        def process(a, b, out, barrier, rtp, q_hi, q_lo, scores, state, strip, ks):
             capture, initialize, qk, softmax, pv, store = ks
             barrier.wait_for_value(1)
             for _ in range_(HEADS // GROUPS):
                 result = out.acquire(1)
-                for i in range(CORES):
+                for i in range(Q_FRAMES * CORES):
                     frame = a.acquire(1)
-                    if i == index:
-                        capture(frame, q_hi, state, 1)
+                    if i // Q_FRAMES == index:
+                        capture(frame, q_hi, state, strip, 1, i % Q_FRAMES)
                     a.release(1)
-                for i in range(CORES):
+                for i in range(Q_FRAMES * CORES):
                     frame = b.acquire(1)
-                    if i == index:
-                        capture(frame, q_lo, state, 0)
+                    if i // Q_FRAMES == index:
+                        capture(frame, q_lo, state, strip, 0, i % Q_FRAMES)
                     b.release(1)
                 initialize(result, state)
                 for c in range_(rtp[0]):
                     key = a.acquire(1)
                     value = b.acquire(1)
-                    qk(q_hi, q_lo, key, value, scores, state, index, c)
+                    qk(q_hi, q_lo, key, value, scores, state, strip, index, c)
                     softmax(scores, state, result, index, c)
                     pv(scores, value, result, state)
                     a.release(1)
@@ -120,14 +125,17 @@ def near_attention(Q: In, KV: In, S: In, O: Out, *, chunks: CompileTime[int]):
                 counter = Buffer(rtp_ty, name=f'chunks_{suffix}', initial_value=np.zeros(8, dtype=np.int32),
                                  use_write_rtp=True)
                 counters.append(counter)
-                args = [paths[0].cons(depth=1), paths[1].cons(depth=1), parts[r].prod(), barrier, counter,
+                # With INKLING2_NEAR_KEY_DEPTH=2 the next key frame arrives while the core works on this one.
+                args = [paths[0].cons(depth=int(os.environ.get('INKLING2_NEAR_KEY_DEPTH', 1))),
+                        paths[1].cons(depth=int(os.environ.get('INKLING2_NEAR_VALUE_DEPTH', 1))), parts[r].prod(),
+                        barrier, counter,
                         Buffer(q_ty, name=f'qh_{suffix}'), Buffer(q_ty, name=f'ql_{suffix}'),
                         Buffer(score_ty, name=f'scores_{suffix}'), Buffer(state_ty, name=f'state_{suffix}'),
-                        kernels]
+                        Buffer(strip_ty, name=f'strip_{suffix}'), kernels]
                 workers.append(Worker(worker((c - column) * COLUMN_CORES + r), args, tile=Tile(c, r + 2),
                                       stack_size=0x1400))
 
-    q_total = HEADS * 2 * CORES * FRAME_BYTES
+    q_total = HEADS * 2 * Q_FRAMES * CORES * FRAME_BYTES
     kv_total = 2 * KV_HEADS * chunks * KEY_BYTES
     s_total = 2 * chunks * PART_BYTES
     o_total = HEADS * CORES * OUT_WORDS
@@ -144,12 +152,13 @@ def near_attention(Q: In, KV: In, S: In, O: Out, *, chunks: CompileTime[int]):
                 kvh = h // (HEADS // KV_HEADS)
                 for plane in range(2):
                     rows, strips = inputs[g * COLUMNS + plane]
-                    base = (h * 2 + plane) * CORES * FRAME_BYTES
-                    rows.fill(q, tap=TensorAccessPattern((q_total,), base, [1, CORES, KEY_BYTES // 256, 256],
+                    base = (h * 2 + plane) * Q_FRAMES * CORES * FRAME_BYTES
+                    rows.fill(q, tap=TensorAccessPattern((q_total,), base, [1, Q_FRAMES * CORES, KEY_BYTES // 256, 256],
                                                          [0, FRAME_BYTES, 256, 1]), group=tasks)
                     rows.fill(kv, tap=linear(kv_total, (plane * KV_HEADS + kvh) * chunks * KEY_BYTES,
                                              chunks * KEY_BYTES), group=tasks)
-                    strips.fill(q, tap=TensorAccessPattern((q_total,), base + KEY_BYTES, [1, CORES, PART_BYTES // 256, 256],
+                    strips.fill(q, tap=TensorAccessPattern((q_total,), base + KEY_BYTES,
+                                                           [1, Q_FRAMES * CORES, PART_BYTES // 256, 256],
                                                            [0, FRAME_BYTES, 256, 1]), group=tasks)
                     strips.fill(s, tap=linear(s_total, plane * chunks * PART_BYTES, chunks * PART_BYTES), group=tasks)
                 for plane in range(2):
