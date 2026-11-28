@@ -19,7 +19,7 @@ Update this file in the same commit as the evidence. Each model's full audit is 
 | flux2-klein:4b | n/a | done | n/a | done | n/a | done (Q8_0) | **passes** (Linux GGUF run open) |
 | Granite 4.2 3B | done (`attn_fa` to 131k) | open (decode at its floor to 2k, 1.15x at 8k, 1.4x at 32k; prefill 2.2-2.9x the old default, 0.89-1.07x Vulkan) | done (131k runs; needle = llama.cpp to 64k) | done (host stages named) | done (lookup) | done (IBM Q4_1 GGUF) | open: decode attention past 8k ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GRANITE) |
 | Gemma 4 E2B / E4B | done for E4B text (#238); E2B not rerun | open (unprofiled; prefill fell 85 to 62 tok/s) | open (32k once, not repeated) | open (towers refused) | open (Unsloth MTP, prompt lookup) | open (Google QAT Q4_0; Unsloth reason to record) | [planned](specs/open-engine/plans/gemma4e-production-bar.md); vision, video, audio not open |
-| BERT embeddings (bge x3, minilm, nomic, gte) | done (batch encoder) | open (16-case profile recorded; local long-route NPU parity passed) | open (release 64; MiniLM cold 256, BGE 512 and GTE 8192 matched; Nomic rotary control matched 8192) | open (local NPU attention matched at 8192; serving integration pending) | n/a | open (six Q8_0 candidates checked at 512; GTE direct reader and automatic packing open) | [in validation](specs/open-engine/bert-embeddings-production-bar.md) |
+| BERT embeddings (bge x3, minilm, nomic, gte) | done (batch encoder; Nomic/GTE tiers 64/512/2048/8192) | open (profiled and named: host attention 39-60% of MiniLM/BGE-small/BGE-base at the limit; NPU attention pays a per-layer xclbin switch; inputs between tiers pay the next tier) | done (MiniLM 256, BGE 512, Nomic and GTE 8192 matched through Phlegm) | open (attention on the host for three models; host stages named) | n/a (encoder) | done (Q8_0 GGUF; Q4 rejected at cosine 0.861-0.985; Unsloth source not yet checked) | [in validation](specs/open-engine/bert-embeddings-production-bar.md) |
 | whisper-v3:turbo | ? | ? | ? | open (decoder on host) | ? | ? | not started |
 | qwen3.6-moe:35b-a3b | done (layer-major block route; image prompts too) | done (decode 73 ms a step, 1.30x its 56 ms stream floor, on one context; prefill 334 tok/s at 8k: experts at 16 tokens a visit, MoE pipelined, DeltaNet fused, `attn_fa256`) | done (needle at 262,000, also through `phlegm serve` in 36 min; `attn_fa256` 6x at 262k) | done (host stages named; vision tower on the host) | done (MTP head + two-row verify, exact; 1.24-1.40x Strix Point; on Strix Halo's faster one-context decode 1.05x on code, cost-aware fallback elsewhere) | done (Unsloth UD-Q4_K_S, q8 projections kept) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-QWEN36MOE-GGUF); benches are development runs |
 | gpt-oss:20b | done (`attn_fa_gx` to 131k) | done, rest named (decode 82-84 ms short; 409 ms a step at 131k, compute-bound over a 170 ms stream floor) | done (needle at 130,500) | done (host stages named) | done (measured rejection: prompt lookup, DFlash) | done (ggml-org MXFP4 GGUF) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GPTOSS); bench is a development run |
@@ -86,10 +86,20 @@ Audit: `spec.md` OPEN-FAMILY-GPTOSS, "Production bar: gpt-oss:20b" (2026-11-21).
 
 ### BERT embeddings
 
-The five release design families passed the artifact check. MiniLM passed the OFLM embedding
-suite and matched the publisher checkpoint's CPU vectors at 32 and 64 tokens. The current
-release route processes up to 64 tokens. The [production audit](specs/open-engine/bert-embeddings-production-bar.md)
-tracks the longer designs, published weight formats, and the GTE config change affecting clean installs.
+Audit: [bert-embeddings-production-bar.md](specs/open-engine/bert-embeddings-production-bar.md), sections
+"2026-11-28 hardware results" and "Production routes and context sweep".
+
+- Done: all six serve their Q8_0 GGUF through `phlegm serve` / `phlegm bench embed` and match the publisher
+  CPU model (worst cosine 0.9964 Nomic, 0.9994-0.9998 the others) with HTTP 400 at the limit plus one;
+  Nomic dynamic RoPE and Matryoshka widths at 8,192; GTE sparse output at 8,192; length tiers in Phlegm.
+- Speed (Strix Point, Windows, Balanced, Arbiter `--measure`, 2026-11-28): faster than four-thread FP32 CPU
+  in every measured case except inputs that pad to a much larger tier. At the limit, batch one:
+  MiniLM 12.4 ms (2.9x CPU), BGE-small 73.8 ms (2.0x), BGE-base 107.4 ms (4.4x), BGE-large 329 ms (5.2x),
+  Nomic 1.55 s at 8,192 (14.3x), GTE 1.76 s (12.5x).
+- Left: attention on the projection image (R-0003) so MiniLM and BGE-small/base can leave host attention;
+  a 256-row batch-one tier for BGE; GTE conversion cost; one worker for several tiers.
+- OFLM side: registry entries (Q8_0 GGUF, real context), `oflm add` / `serve` / `bench`, benchmark page,
+  README row, HTTP 400 at the limit, Nomic task prompt in `oflm-test`.
 
 ### qwen3.6-moe:35b-a3b
 

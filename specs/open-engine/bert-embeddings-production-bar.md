@@ -14,8 +14,8 @@ metadata and artifact hashes. HTTP remains separately measured with
 
 | Gate | Evidence and remaining work |
 |---|---|
-| Block execution | The checked release designs have four operations per layer and four batch tiers per family, under one resident xclbin. MiniLM loaded all 16 streams on the NPU and passed the batch-identity warm-up. The long-input designs need the same runtime check. |
-| Performance | The published OFLM page measures short-input batching. Add matched CPU comparisons, at-limit latency and throughput, and the cost of the host stages. The Windows host is a Ryzen AI 9 HX PRO 370, Windows build 26200, NPU driver 32.0.20102.3930. |
+| Block execution | Every layer runs its four projections as NPU streams of one resident xclbin, with batch tiers. Phlegm routes each request to the smallest length tier that fits: MiniLM 64/256, BGE 64/512, Nomic and GTE 64/512/2,048/8,192. |
+| Performance | Production-route context sweep for all six from Q8_0 GGUF, with matched four-thread FP32 CPU timings and per-stage costs, is in "Production routes and context sweep" (2026-11-28). Every model beats the CPU at every tested length on its current tiers. Remaining: host attention on three models, tier padding, attention I/O. Host: Ryzen AI 9 HX PRO 370, Windows 26200, NPU driver 32.0.20102.3930. |
 | Context | MiniLM served its published 256-token limit and BGE served 512-token inputs. GTE matched the publisher at 8,192 tokens. The Nomic Q8_0 GGUF pack passed Phlegm HTTP parity at 2,048 and 8,192 tokens with dynamic RoPE, at all five Matryoshka widths and in both request orders (2026-11-28). Nomic and GTE need a 512-token tier between 64 and 8,192; see the 2026-11-28 results. |
 | NPU coverage | QKV projection, attention output projection, and both FFN projections dispatch to the NPU. GTE and Nomic run attention and softmax on the NPU. NPU attention passed end-to-end parity for all four absolute-position encoders, but each layer then switches between two xclbins. It is faster than compact host attention only for BGE-large and BGE-base at batch 4. Tokenization, embedding lookup, normalization, activation, and pooling remain on the host. |
 | Speculative decode | Not applicable to an encoder. |
@@ -918,6 +918,116 @@ Summary `attention-bench-summary.txt`, SHA-256
   maximum score differences of 0.0292, 0.0067 and 0.0486. Raw log
   `phlegm-gte-q8-sparse-20261128.log`, SHA-256
   `a5b9382c0179356b3065b60ec1c6098e45e165d1c94aaab01ceff95495c69fa4`.
+
+### Length tiers in Phlegm
+
+Phlegm now takes any number of shorter routes: `--embed-short-design` plus a
+`;`-separated `--embed-mid-design` list with a matching `--embed-mid-attention`
+list. The smallest route that fits takes the whole request. Each route is one
+resident worker with its own hardware context, so a route change costs one
+context switch per request, not per layer.
+
+Bracketed against the route without the new tier, five runs after one warm-up:
+
+| Model | Case | Without the tier, ms | With the tier, ms | Speedup |
+|---|---|---:|---:|---:|
+| Nomic | 512 × 4, adding 512 | 5,322 | 299.7 | 17.8 |
+| GTE | 512 × 4, adding 512 | 6,340 | 374.9 | 16.9 |
+| Nomic | 1,024 × 1, adding 2,048 | 1,380 | 346.1 | 3.99 |
+| Nomic | 2,048 × 4, adding 2,048 | 5,533 | 1,140.9 | 4.85 |
+| GTE | 1,024 × 1, adding 2,048 | 1,656 | 407.2 | 4.07 |
+| GTE | 2,048 × 4, adding 2,048 | 6,669 | 1,437.8 | 4.64 |
+
+Cases on the unchanged tiers stayed within 0.95–1.04. The 2,048 projection view
+is derived from the 512 image (`shared-seq2048`), and its attention image is
+`attention-validated-2048`. Summaries `three-tier-summary.txt` (SHA-256
+`d1e290fdbe515ec8f0b3fd07db2b07735d34b141d495ce4a487d6fdb48fa6adf`) and
+`four-tier-summary.txt` (SHA-256
+`6f52327a88408be0df74a9efffa78c89f523134a7eecfde34a24fdeb7df610fd`).
+
+Through HTTP on the four-tier route, Nomic matched the publisher CPU model at
+64, 512, 1,024, 2,048 and 4,096 tokens, batches one and four, with worst cosine
+0.996600. GTE matched at the same lengths and batches with worst cosine 0.999054. Raw records
+`tier-parity-all.log`, SHA-256
+`2ce8ce643439252821264f82caae843ce5172355bbfa98af6296bcee0537441c`.
+
+### Production routes and context sweep
+
+Each model served its Q8_0 GGUF through the Phlegm cache, `phlegm bench embed`,
+five runs after one warm-up, under an Arbiter `--measure` hold. The CPU column is
+the publisher model in FP32 PyTorch with four threads (three runs to 512 tokens,
+one run above). Routes:
+
+| Model | Routes (context: attention) |
+|---|---|
+| MiniLM | 64: host, 256: host |
+| BGE small | 64: host, 512: host |
+| BGE base | 64: host, 512: host |
+| BGE large | 64: host, 512: NPU (16 × 64 native BF16) |
+| Nomic, GTE | 64: host, 512: NPU, 2,048: NPU, 8,192: NPU |
+
+The sweep ran before the 2,048 tier existed. Its 1,024–4,096 rows for Nomic and
+GTE used the 8,192 design; the tier table above gives the current 1,024 and 2,048
+figures. Medians in ms:
+
+| Model | Tokens × batch | Phlegm | CPU | CPU / NPU |
+|---|---|---:|---:|---:|
+| MiniLM | 64 × 1 / 64 × 16 | 8.8 / 23.2 | 11.1 / 121.5 | 1.26 / 5.24 |
+| MiniLM | 256 × 1 / 256 × 16 | 12.4 / 104.4 | 35.3 / 519.5 | 2.85 / 4.98 |
+| BGE small | 64 × 1 / 64 × 16 | 18.4 / 58.7 | 21.3 / 236.2 | 1.15 / 4.02 |
+| BGE small | 512 × 1 / 512 × 16 | 73.8 / 907.1 | 143.9 / 2,265.7 | 1.95 / 2.50 |
+| BGE base | 64 × 1 / 64 × 16 | 25.6 / 94.2 | 58.9 / 873.7 | 2.30 / 9.28 |
+| BGE base | 512 × 1 / 512 × 16 | 107.4 / 1,373.4 | 474.9 / 7,727.2 | 4.42 / 5.63 |
+| BGE large | 64 × 1 / 64 × 16 | 72.6 / 300.9 | 240.0 / 3,073.9 | 3.31 / 10.21 |
+| BGE large | 512 × 1 / 512 × 16 | 329.0 / 3,367.3 | 1,718.4 / 26,477.3 | 5.22 / 7.86 |
+| Nomic | 64 × 1 / 64 × 16 | 29.9 / 103.2 | 95.4 / 1,237.8 | 3.19 / 12.00 |
+| Nomic | 512 × 1 / 512 × 16 | 126.6 / 1,036.3 | 647.1 / 10,643.6 | 5.11 / 10.27 |
+| Nomic | 2,048 × 1 (2,048 tier) | 351.3 | 3,225.5 | 9.18 |
+| Nomic | 8,192 × 1 | 1,552.0 | 22,226.4 | 14.32 |
+| GTE | 64 × 1 / 64 × 16 | 44.2 / 144.0 | 89.2 / 1,248.3 | 2.02 / 8.67 |
+| GTE | 512 × 1 / 512 × 16 | 153.8 / 1,253.0 | 673.8 / 10,554.0 | 4.38 / 8.42 |
+| GTE | 2,048 × 1 (2,048 tier) | 474.7 | 3,064.7 | 6.46 |
+| GTE | 8,192 × 1 | 1,764.4 | 22,103.5 | 12.53 |
+
+Every length and batch in the sweep, 128 and 256 tokens included, is in
+`final-matrix-summary.md` (SHA-256
+`41dae3c8a215f21189b41b7085fa04322144361f2711a08c7ed516c6a2ad87a0`). CPU records
+`cpu-sweep-20261128.jsonl` (SHA-256
+`ee679b0a9b51006d5aac17cb1e8e7d439fffa30ec755186e0be1448b7b2dd116`). The six
+reports are `*-final-20261128-*.json` under `.plans/bert/bench-results/`.
+
+Stage costs at each model's largest case, median ms of one encoder call:
+
+| Model, case | Encode | NPU projection + sync | NPU attention | Host attention + softmax | Host norm | Conversion and bias | Other host |
+|---|---:|---:|---:|---:|---:|---:|---|
+| MiniLM 256 × 16 | 101.5 | 34.3 | — | 39.5 | 5.4 | 14.5 | input 3.8, pooling 0.7 |
+| BGE small 512 × 16 | 904.3 | 276.6 | — | 516.0 | 30.0 | 76.0 | input 6.7 |
+| BGE base 512 × 16 | 1,369.2 | 350.0 | — | 828.2 | 58.9 | 114.1 | input 9.1 |
+| BGE large 512 × 16 | 3,362.5 | 1,146.8 | 1,318.2 | — | 156.7 | 299.1 | attention I/O 411.9, input 10.3 |
+| Nomic 8,192 × 4 | 6,126.9 | 1,630.1 | 2,776.0 | — | 249.6 | 509.3 | attention I/O 770.4, rotary 106.3, input 37.0, pooling 8.3 |
+| GTE 8,192 × 4 | 7,028.3 | 1,661.3 | 2,758.7 | — | 246.1 | 1,428.6 | attention I/O 741.4, rotary 97.3, input 46.2 |
+
+Host stages: tokenization and input preparation, embedding lookup (in input
+preparation), LayerNorm, GELU or SwiGLU (fused in conversion and bias), rotary
+transforms, attention for the three models that keep host attention, attention
+packing and unpacking, and pooling.
+
+### What is left
+
+- Host attention for MiniLM, BGE-small and BGE-base is 39–60% of their encode
+  time at the limit. NPU attention passes parity, but each layer switches between
+  the projection and attention xclbins. R-0003 says to put attention on the layer
+  image or one full ELF. That is the largest remaining NPU item.
+- Inputs between tiers pay the next tier's full cost: BGE-large at 128 tokens takes
+  307.8 ms, against 72.6 ms at 64. A derived view keeps the compiled row counts, so
+  a 256 tier needs a new compile with a 256-row batch-one stream.
+- GTE spends 1,428.6 ms in conversion and bias at 8,192 × 4, against 509.3 ms for
+  Nomic with the same geometry. The difference is not yet explained.
+- Attention I/O (packing and syncing Q/K/V for the attention image) costs
+  0.41–0.77 s at the largest cases.
+- Each tier is a separate worker with its own staged weights. Nomic and GTE run
+  four workers. One worker with several sequence views of one image would remove
+  the extra copies.
 
 ## Cold packing from GGUF
 
