@@ -6142,6 +6142,50 @@ What is left of a 256-token share at this point (about 2.0-2.2 s under that load
 convolutions and depth mixes 300-360 ms (host, already threaded, and the most sensitive to load), dense 170 ms,
 the rest about 400 ms. Attention on the bfp16 multiply is the next kernel of the same kind as the experts.
 
+## Speed program: within 20% of Artlite (goal set 2026-11-27 evening)
+
+The user's goal for this model, replacing the earlier one: a flagship for the open kernels, within 20% of Artlite's
+prefill and decode speed, using its techniques (boundary alignment, loop unrolling and re-rolling for program
+space, several tiles a stage, fused kernels). Read as targets from Artlite's reported Strix Halo figures:
+
+| | Artlite (reported) | Target (80%) | Ours when the goal was set |
+| --- | ---: | ---: | ---: |
+| Decode, short context | 11.5 tok/s (87 ms) | 9.2 tok/s (109 ms) | 6.8-7.1 tok/s idle (152 ms) |
+| Decode at 32K | 9.7 tok/s (103 ms) | 7.8 tok/s (129 ms) | 4.4 tok/s (loaded; idle not measured) |
+| Prefill at 1K | 472 tok/s | 378 tok/s | about 130 tok/s |
+| Prefill at 32K | 578 tok/s | 462 tok/s | about 100-110 tok/s |
+
+Where a decode token goes (idle, 8K context, 152 ms): device wait 125 ms for 3.78 GB in about 193 launches
+(experts 55 ms in 48, dense input 30 and output 15 in 96, attention 31 in 48 or more, head 11 in 1), host 27 ms
+(controller 9, K/V 6, the rest). The head alone streams at 45 GB/s; the experts and dense projections at 32-34,
+so about 0.15-0.3 ms of every launch is launch overhead: roughly 40 ms a token.
+
+Where 256 prompt tokens go (bfp16 dense and experts, 4,096-token chunks, load average near 3, about 1.9-2.2 s):
+experts 540-580 ms (device wait 164; the rest is host work between launches), attention 480-540 ms (device-bound,
+64 launches of about 7.8 ms), convolutions and depth mixes 170-360 ms, dense 120-170 ms, the rest about 400 ms.
+The target is about 0.55-0.68 s.
+
+Ordered work, largest first within each half. Each item is a hypothesis until measured:
+
+Decode:
+
+1. Fewer launches a token: the visit's dense output after its attention in one launch (the gate and the packing
+   on the cores, the intermediate through a DDR region as the fused experts do), then the dense input of the
+   next visit with it. About 100 launches a token fewer if both land. Needs program space in the singleton image
+   (15.6 of 16 KB used): re-roll the unrolled loops that are not on the critical path.
+2. Screened head: stream a 4-bit plane and compute the candidates exactly on the host (about 6 ms).
+3. The decode controller off the host or vectorized (9 ms idle, 46-59 ms under load).
+
+Prefill:
+
+1. Attention on the fast multiply with hi and lo operands where scores need them (480-540 ms; target a third).
+2. Experts in one launch a group: gate and up, SiTU and the bfp16 encode on the cores, down; 32-row slots if the
+   three sum tiles do not fit a core's memory otherwise. Removes the host SiTU, one pack, one unpack and half of
+   the launches.
+3. Gather-and-pack and unpack-and-reduce fused on the host for what stays there; then the convolutions and depth
+   mixes into the dispatches around them.
+4. 4,096-token chunks by default once cancel and progress granularity is acceptable at the higher rate.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools
