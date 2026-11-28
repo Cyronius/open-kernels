@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from recipes.inkling2_routed import (DENSE_BFP16, DENSE_BFP16_ROWS, FORMATS, KV_FORMATS, NEAR_ATTENTION_CHUNKS,
+from recipes.inkling2_routed import (BFP_EXPERT_ROWS, DENSE_BFP16, DENSE_BFP16_ROWS, FORMATS, KV_FORMATS, NEAR_ATTENTION_CHUNKS,
                                      VISION_ATTENTION_ROWS, VISION_PROJECTIONS, WIDE_OLD_ATTENTION_KEYS,
                                      static_kv_chunks)
 
@@ -22,17 +22,24 @@ SPECIALIZATION_PREFIXES = ("INKLING2_", "LMHEAD_", "AF_", "GB_")
 
 
 def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=False, near_attention=False,
-                  int_sums=False, kv_format="bf16", dense_bfp16=False):
+                  int_sums=False, kv_format="bf16", dense_bfp16=False, expert_bfp16=False):
     for quant in FORMATS:
         for leg, width in (("up", 2304), ("down", 1152)):
             yield f"shared-{quant}-{leg}", "inkling2/shared_decode.py", dict(
                 INKLING2_SHARED_FORMAT=quant, INKLING2_SHARED_K=width, INKLING2_SHARED_CHUNKS=0)
             # With singleton decode, grouped Q8 prefill reads the same packed experts.
+            if expert_bfp16:
+                # The bfp16 multiply over 64 rows a slot (grouped_expert_bfp.cc); no fused stream.
+                yield f"prefill-{quant}-{leg}", "inkling2/compact_decode.py", dict(
+                    INKLING2_COMPACT_FORMAT=quant, INKLING2_COMPACT_K=width, INKLING2_COMPACT_TOKENS=BFP_EXPERT_ROWS,
+                    INKLING2_COMPACT_ROWS=4, INKLING2_COMPACT_BFP=1,
+                    INKLING2_COMPACT_SPLIT_SCALE=int(singleton_decode and quant == "q8"))
+                continue
             yield f"prefill-{quant}-{leg}", "inkling2/compact_decode.py", dict(
                 INKLING2_COMPACT_FORMAT=quant, INKLING2_COMPACT_K=width,
                 INKLING2_COMPACT_TOKENS=16, INKLING2_COMPACT_ROWS=4, INKLING2_COMPACT_INT_SUMS=int(int_sums),
                 INKLING2_COMPACT_SPLIT_SCALE=int(singleton_decode and quant == "q8"))
-        if singleton_decode:
+        if singleton_decode and not expert_bfp16:
             # Gate/up, SiTU and down in one launch; reads the paired gate/up order of the singleton pools.
             yield f"prefill-{quant}-moe", "inkling2/compact_decode.py", dict(
                 INKLING2_COMPACT_FORMAT=quant, INKLING2_COMPACT_K=1152, INKLING2_COMPACT_TOKENS=16,
@@ -99,10 +106,10 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
 
 
 def build_kernels(build_dir: Path, wide_old_attention=False, head_pair=False, singleton_decode=False, near_attention=False,
-                  kv_format="bf16", int_sums=False, dense_bfp16=False):
+                  kv_format="bf16", int_sums=False, dense_bfp16=False, expert_bfp16=False):
     env = {name: value for name, value in os.environ.items() if not name.startswith(SPECIALIZATION_PREFIXES)}
     for name, design, settings in kernel_builds(wide_old_attention, head_pair, singleton_decode, near_attention,
-                                                int_sums, kv_format, dense_bfp16):
+                                                int_sums, kv_format, dense_bfp16, expert_bfp16):
         print(f"Building {name}", flush=True)
         stream_env = dict(env, **{key: str(value) for key, value in settings.items()})
         # Every stream of the singleton image is built for the same K/V cache format.
@@ -163,6 +170,9 @@ def main():
     parser.add_argument("--prefill-dense-bfp16", action=argparse.BooleanOptionalAction, default=True,
                         help="the dense projections of prefill blocks of 16 rows or more as whole-block bfp16 GEMMs "
                              "(designs/gemm_bfp16, about 0.8 GiB more memory); decode and verify keep the Q8 kernels")
+    parser.add_argument("--prefill-expert-bfp16", action=argparse.BooleanOptionalAction, default=False,
+                        help="the grouped prefill expert legs on the bfp16 multiply, 64 rows a slot "
+                             "(designs/inkling2/grouped_expert_bfp.cc); decode and verify keep their kernels")
     args = parser.parse_args()
     if args.kv_format is None:
         args.kv_format = "k4v4" if args.singleton_decode else "bf16"
@@ -183,7 +193,7 @@ def main():
         if build_dir.exists() and (not build_dir.is_dir() or any(build_dir.iterdir())):
             parser.error(f"choose an empty build directory: {build_dir}")
         build_kernels(build_dir, args.wide_old_attention, args.head_pair, args.singleton_decode, args.near_attention,
-                      args.kv_format, args.prefill_int_sums, args.prefill_dense_bfp16)
+                      args.kv_format, args.prefill_int_sums, args.prefill_dense_bfp16, args.prefill_expert_bfp16)
     package(build_dir, out, args.wide_old_attention, args.head_pair, args.singleton_decode, args.reclaim_packed_keys,
             args.near_attention, args.kv_format, args.prefill_dense_bfp16)
     print(f"Wrote Inkling 2 Mini v11 kernels to {out}")

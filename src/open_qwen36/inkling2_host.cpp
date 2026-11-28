@@ -567,9 +567,14 @@ struct Layer {
             } release{projector};
             const auto stage_up = [&](size_t g) {
                 const Group& group = groups[g];
-                for (size_t slot = 0; slot < group.slots; ++slot)
-                    for (size_t row = 0; row < group.counts[slot]; ++row)
-                        std::copy_n((*gathered)[group.routes[slot][row].token], hidden, input[slot * block_rows + row]);
+                // Rows are independent; a slot of 32 rows or more is worth the threads.
+                for (size_t slot = 0; slot < group.slots; ++slot) {
+                    const long long count = static_cast<long long>(group.counts[slot]);
+#pragma omp parallel for schedule(static) if (count >= 32)
+                    for (long long row = 0; row < count; ++row)
+                        std::copy_n((*gathered)[group.routes[slot][static_cast<size_t>(row)].token], hidden,
+                                    input[slot * block_rows + static_cast<size_t>(row)]);
+                }
                 projector->stage_grouped(*gate_up.file, gate_up.name, layer, false, g & 1, group.ids, group.counts,
                                          input.data.data());
             };

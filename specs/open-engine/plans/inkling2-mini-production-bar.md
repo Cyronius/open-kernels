@@ -6068,6 +6068,50 @@ The `gemm_bfp16` route as measured above, for comparison, would need:
    overlaps the launches.
 3. Gates: KL against llama.cpp at 2,048 and 8,192, partial accept (verify keeps the exact kernels), 32K recall.
 
+### Experts on the bfp16 multiply: built (2026-11-27)
+
+`grouped_expert_bfp.cc` is the grouped expert image of the section above: the pools, streams and slots of
+`compact_decode.py` with 64 rows a slot, a weight frame converted to a bfp16 tile in the core (pair lookup, the
+scale mantissa multiplied in and rounded to 8 bits, an 8 x 8 transpose by three perfect shuffles, the exponent
+byte), then `mm_bfp_acc.cc`'s multiply with fp32 sums. One sum tile of 24.6 KB is resident in a core
+(`depths` 1 on the join). Export `--prefill-expert-bfp16`, manifest `prefill_expert_sums: bfp16-rows-v1` with
+`grouped_block_rows` 64.
+
+Standalone (`make_test_bfp.py`, random frames with negative and zero scales, 8 slots of 64 rows;
+`inkling2/bfp-expert`):
+
+| Stream | ms a launch | Against the operands as the core holds them | Against unrounded operands |
+| --- | ---: | ---: | ---: |
+| IQ4_NL gate and up (K 2,304) | 1.1-1.5 | 7.2e-8 | 9.2e-3 |
+| IQ4_NL down (K 1,152) | 0.64-0.81 | 4.4e-8 | 9.2e-3 |
+| Q8_0 gate and up | 1.6-2.2 | 7.6e-8 | 8.7e-3 |
+| IQ4_NL gate and up, 32 rows a slot | 0.94-1.17 | 7.2e-8 | 9.2e-3 |
+
+Builds with the conversion or the multiply left out (`INKLING2_EXPERT_BFP_SKIP`) take the same 1.2 ms: the launch
+is bound by the transfer of its eight experts' weights (24 MB for gate and up), at four times the rows of the
+16-row image.
+
+In the engine (BF16 K/V bundle `bundle-eb16` against `bundle-bd`, bridge `inkling2-prof-z`; another session kept
+the load average near 3, so the absolute rates are below the idle figures above; `gates/bfp-expert2`,
+`gates/phaseE3.log`):
+
+| | int32-sum kernels | bfp16 multiply |
+| --- | ---: | ---: |
+| Mean KL against llama.cpp, 2,048 + 256 decode rows | 0.00150 (0.00127 with Q8 dense too) | 0.00164 |
+| Same top token as llama.cpp | 254 of 257 | 255 of 257 |
+| Steady prefill at 8K, 4,096-token chunks | 97.2 tok/s | 131.8 tok/s |
+| Experts per 256 tokens | 1,198 ms | 540 ms |
+| Expert launches / device wait per 256 tokens | 1,584 / 464 ms | 437 / 164 ms |
+| Steady prefill at 8K, 2,048-token chunks | - | 122.6 tok/s |
+
+Partial accept (prefixes 5, 1,021, 3,000): 30 of 30 on the BF16 K/V bundle and 30 of 30 on the K4/V4 one. The
+first K4/V4 bundle failed to load with "projection DMA does not match": `rsync -a` had skipped a rebuilt
+instruction stream of the same size and second, and the engine's stream check caught the stale file.
+
+The experts are host-bound now (467 ms from launch to completion against 164 ms of device wait per 256 tokens):
+pack 67, unpack 78, gather 45, reduce 43 and SiTU 35 ms sit between the launches. The full-output finite scan
+(145 ms per 256 tokens at this slot size) is gone: rows are checked as they are unpacked.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools

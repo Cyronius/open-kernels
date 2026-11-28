@@ -27,7 +27,7 @@ def compact_decode(w: In, x: In, y: Out, *,
                    k: CompileTime[int], iq4: CompileTime[bool], rows: CompileTime[int],
                    token_rows: CompileTime[int] = 4, split_scale: CompileTime[bool] = False,
                    moe: CompileTime[bool] = False, int_sums: CompileTime[bool] = False,
-                   source_hash: CompileTime[int] = 0):
+                   bfp: CompileTime[bool] = False, source_hash: CompileTime[int] = 0):
     if moe:
         # Gate/up, SiTU and down of 16 rows per slot in one launch; the down leg sets the band geometry.
         if rows != 4 or token_rows != 16:
@@ -35,13 +35,17 @@ def compact_decode(w: In, x: In, y: Out, *,
         k = DOWN_K
     if k not in (1152, 2304) or rows not in (1, 2, 4):
         raise ValueError("expected the Inkling expert widths and 1, 2 or 4 core rows")
-    if token_rows not in (4, 16):
+    if bfp:
+        # The bfp16 multiply (grouped_expert_bfp.cc): 32 or 64 rows a slot as a bfp16 A tile, fp32 sums.
+        if moe or int_sums or rows != 4 or token_rows not in (32, 64):
+            raise ValueError("the bfp16 grouped stream needs 4 core rows, 32 or 64 token rows and plain legs")
+    elif token_rows not in (4, 16):
         raise ValueError("expected 4 or 16 token rows per expert")
     if split_scale and iq4:
         raise ValueError("the split-scale weight layout is Q8 only")
     tiles_k = k // TK
     bands = N // TN // rows
-    tile_a = token_rows * (8 + TK) * 2
+    tile_a = token_rows * (TK // 8) * 9 if bfp else token_rows * (8 + TK) * 2
     tile_b = TN * (4 + TK) if split_scale else TN * (2 + (TK // 2 if iq4 else TK))
     tile_c = token_rows * TN
     a_bytes = tile_a * tiles_k
@@ -73,6 +77,15 @@ def compact_decode(w: In, x: In, y: Out, *,
                                               if os.environ.get("INKLING2_EXPERT_REPEAT") else []) +
                                              (["-DEXPERT_INT_SUMS=1"] if int_sums else []) +
                                              (["-DSPLIT_SCALE=1", "-DSPLIT_SCALE_HIGH_ONLY=1"] if split_scale else []))
+    if bfp:
+        project = ExternalFunction("inkling_block_expert_bfp", source_file=str(HERE / "grouped_expert_bfp.cc"),
+                                   arg_types=[a_ty, b_ty, table_ty, table_ty, c_ty, np.int32],
+                                   include_dirs=include_dirs(),
+                                   compile_flags=[os.environ.get("INKLING2_EXPERT_OPT", "-O2"),
+                                                  f"-DIQ4_WEIGHTS={int(iq4)}", f"-DBLOCK_ROWS={token_rows}",
+                                                  "-DIQ4_PAIR_LUT=1", f"-DSPLIT_SCALE={int(split_scale)}"] +
+                                                 ([f"-DEXPERT_BFP_SKIP={os.environ['INKLING2_EXPERT_BFP_SKIP']}"]
+                                                  if os.environ.get("INKLING2_EXPERT_BFP_SKIP") else []))
     situ = Kernel("inkling_grouped_situ", project.object_file_name, [c_ty, c_ty, c_ty])
     # The separate legs keep int32 sums (the host applies the exponents); the fused stream's SiTU reads FP32.
     plain = (Kernel("inkling_block_expert_int", project.object_file_name,
@@ -134,6 +147,22 @@ def compact_decode(w: In, x: In, y: Out, *,
                 band(a, b, out, DOWN_K // TK, gemv, lut0, lut1)
                 c.release(1)
 
+    def compute_bfp(a, b, c, lut0, lut1, ctrl, leg):
+        first_x = a.acquire(1)
+        first_w = b.acquire(1)
+        remaining = ctrl[0] - 1
+        out = c.acquire(1)
+        leg(first_x, first_w, lut0, lut1, out, 1)
+        a.release(1)
+        b.release(1)
+        for _ in range_(remaining):
+            x = a.acquire(1)
+            w = b.acquire(1)
+            leg(x, w, lut0, lut1, out, 0)
+            a.release(1)
+            b.release(1)
+        c.release(1)
+
     a_prods, b_prods, c_conss, workers, rtps = [], [], [], [], []
     for col in range(SLOTS):
         mem = Tile(col, 1)
@@ -143,14 +172,20 @@ def compact_decode(w: In, x: In, y: Out, *,
         b = ObjectFifo(byte_type(tile_b * rows), depth=2, name=f"B_{col}")
         b_core = b.cons().split([tile_b * row for row in range(rows)], tile=mem, obj_types=[b_ty] * rows)
         c = ObjectFifo(float_type(tile_c * rows), depth=2, name=f"C_{col}")
-        c_core = c.prod().join([tile_c * row for row in range(rows)], tile=mem, obj_types=[c_ty] * rows)
+        # A 64-row sum tile is 24.6 KB: one of them in a core's memory, not two.
+        c_core = c.prod().join([tile_c * row for row in range(rows)], tile=mem, obj_types=[c_ty] * rows,
+                               **({"depths": [1] * rows} if bfp else {}))
         for row in range(rows):
             chunks = Buffer(rtp_ty, initial_value=np.zeros(2, np.int32), use_write_rtp=True)
             rtps.append(chunks)
+            tables = [Buffer(table_ty, initial_value=lookup, address=0xA000),
+                      Buffer(table_ty, initial_value=lookup, address=0xC000)]
+            if bfp:
+                workers.append(Worker(compute_bfp, tile=Tile(col, 2 + row), stack_size=0x1000, fn_args=[
+                    a_core.cons(), b_core[row].cons(), c_core[row].prod(), *tables, chunks, project]))
+                continue
             workers.append(Worker(compute, tile=Tile(col, 2 + row), stack_size=0x2000, fn_args=[
-                a_core.cons(), b_core[row].cons(), c_core[row].prod(),
-                Buffer(table_ty, initial_value=lookup, address=0xA000),
-                Buffer(table_ty, initial_value=lookup, address=0xC000), chunks, project, situ,
+                a_core.cons(), b_core[row].cons(), c_core[row].prod(), *tables, chunks, project, situ,
                 Buffer(c_ty), Buffer(c_ty), plain,
             ]))
         a_prods.append(a.prod(tile=shim))
@@ -229,9 +264,11 @@ SPECIALIZE = {
     "split_scale": os.environ.get("INKLING2_COMPACT_SPLIT_SCALE", "0") == "1",
     "moe": os.environ.get("INKLING2_COMPACT_MOE", "0") == "1",
     "int_sums": os.environ.get("INKLING2_COMPACT_INT_SUMS", "0") == "1",
+    "bfp": os.environ.get("INKLING2_COMPACT_BFP", "0") == "1",
     "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + IQ4_NL_PAIRS.tobytes()
                                       + os.environ.get("INKLING2_IQ4_PAIR_LUT", "1").encode()
                                       + b"".join((HERE / name).read_bytes() for name in (
-        "iq4_lut.h", "block_expert.cc", "grouped_expert.cc", "situ.h")) + (HERE.parents[1] / "include/vecmath.h").read_bytes()
+        "iq4_lut.h", "block_expert.cc", "grouped_expert.cc", "grouped_expert_bfp.cc", "situ.h",
+        "../gemm_bfp16/mm_bfp_acc.cc")) + (HERE.parents[1] / "include/vecmath.h").read_bytes()
     ).hexdigest()[:8], 16),
 }

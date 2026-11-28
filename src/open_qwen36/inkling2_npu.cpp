@@ -112,11 +112,14 @@ struct CompactStream {
     std::vector<std::pair<size_t, uint32_t>> fills;
 
     CompactStream(const xrt::device& device, uint32_t group, const std::filesystem::path& path,
-                  size_t rows, size_t cols, bool iq4, bool grouped, size_t outputs = width, bool split_scale = false) {
+                  size_t rows, size_t cols, bool iq4, bool grouped, size_t outputs = width, bool split_scale = false,
+                  bool bfp = false) {
         const auto words = read_stream(path);
         bytes = block_layout::weight_bytes(iq4, outputs, cols, split_scale);
         stride = (bytes + 4095) / 4096 * 4096;
-        const std::array<size_t, 3> spans{bytes * (grouped ? slots : 1), block_layout::input_bytes(rows, cols),
+        // bfp16 activations: nine bytes for eight inputs of a row.
+        const std::array<size_t, 3> spans{bytes * (grouped ? slots : 1),
+                                         bfp ? rows * cols / 8 * BFP16_BLOCK_BYTES : block_layout::input_bytes(rows, cols),
                                          rows * outputs * sizeof(float)};
         const std::array<size_t, 3> slices = grouped
             ? std::array<size_t, 3>{slots, slots, slots}
@@ -213,7 +216,7 @@ struct CompactFormat {
 
     CompactFormat(xrt::device& device, const std::filesystem::path& root, const char* prefix, size_t rows,
                   bool iq4, bool grouped, const xrt::kernel* singleton = nullptr, bool shared_q8 = false,
-                  bool with_fused = false) {
+                  bool with_fused = false, bool bfp = false) {
         const std::string name = std::string(prefix) + (iq4 ? "-iq4" : "-q8");
         if (singleton) {
             kernel = *singleton;
@@ -225,8 +228,9 @@ struct CompactFormat {
         const auto group = kernel.group_id(1);
         const bool split_scale = (singleton || shared_q8) && !iq4;
         streams.reserve(2);
-        streams.emplace_back(device, group, root / (name + "-up.bin"), rows, width, iq4, grouped, width, split_scale);
-        streams.emplace_back(device, group, root / (name + "-down.bin"), rows, expert_width, iq4, grouped, width, split_scale);
+        streams.emplace_back(device, group, root / (name + "-up.bin"), rows, width, iq4, grouped, width, split_scale, bfp);
+        streams.emplace_back(device, group, root / (name + "-down.bin"), rows, expert_width, iq4, grouped, width, split_scale,
+                             bfp);
         if (with_fused)
             fused = std::make_unique<FusedExpertStream>(device, group, root / (name + "-moe.bin"), iq4, split_scale,
                                                         rows / slots);
@@ -1455,11 +1459,15 @@ public:
         }
         if (grouped_prefill) {
             grouped_rows_ = info.at("grouped_block_rows").get<size_t>();
-            if (grouped_rows_ != block_layout::tile_m) fail("unsupported grouped expert block row count");
             if (const auto sums = info.find("prefill_expert_sums"); sums != info.end()) {
-                if (*sums != "int32-pair-shift-v1") fail("unsupported grouped expert sums");
-                prefill_int_sums_ = true;
+                // bfp16-rows-v1: bfp16 activation tiles of 64 rows a slot, fp32 sums in 8 x 8 blocks
+                // (designs/inkling2/grouped_expert_bfp.cc).
+                if (*sums == "bfp16-rows-v1") prefill_bfp_ = true;
+                else if (*sums == "int32-pair-shift-v1") prefill_int_sums_ = true;
+                else fail("unsupported grouped expert sums");
             }
+            if (grouped_rows_ != (prefill_bfp_ ? bfp_slot_rows : block_layout::tile_m))
+                fail("unsupported grouped expert block row count");
         } else if (block) {
             block_rows_ = info.at("block_rows").get<size_t>();
             if (block_rows_ != 16 && block_rows_ != 32 && block_rows_ != 64)
@@ -1589,6 +1597,7 @@ public:
             }
             paired_gate_up_ = !singleton_->fused.empty();
             grouped_fused_ = info.value("prefill_fused_experts", false);
+            if (grouped_fused_ && prefill_bfp_) fail("the bfp16 grouped experts have no fused stream");
             if (grouped_fused_ && (!paired_gate_up_ || !grouped_rows_))
                 fail("fused grouped experts need the paired singleton pools and grouped prefill");
             for (const char* name : {"prefill-iq4-moe", "prefill-q8-moe"})
@@ -1710,19 +1719,35 @@ public:
         if (cold) settle();
         if (!format)
             format = std::make_unique<CompactFormat>(device_, root_, "prefill", slots * grouped_rows_, iq4, true, nullptr, split,
-                                                     grouped_fused_);
+                                                     grouped_fused_, prefill_bfp_);
         auto& stream = format->streams[down];
         auto& lane = lane_at((down ? 2 : 0) + index);
         if (&lane == overlap_flight_ || lane.done) fail("an overlapped expert lane is still in use");
         const size_t tile_m = std::max(grouped_rows_, block_layout::decode_tile_m);
-        const size_t a_bytes = block_layout::input_bytes(tile_m, cols);
+        const size_t a_bytes = prefill_bfp_ ? grouped_rows_ * cols / 8 * BFP16_BLOCK_BYTES
+                                            : block_layout::input_bytes(tile_m, cols);
         ExpertIds ids = group;
         auto* activation = lane.input.map<uint8_t*>();
         for (size_t slot = 0; slot < slots; ++slot) {
             if (counts[slot]) pack_compact_expert(pool, stream, file, tensor, iq4, cols, ids[slot], split);
             else ids[slot] = ids.front();
         }
-        if (prefill_int_sums_) {
+        if (prefill_bfp_) {
+            // One bfp16 A tile of grouped_rows_ rows for each 32 inputs, zero rows past a slot's count.
+            const Bfp16Tiling tiling{grouped_rows_, block_layout::tile_k, block_layout::tile_n, 8, 4};
+            const long long total = static_cast<long long>(slots * grouped_rows_);
+#pragma omp parallel for schedule(static)
+            for (long long at = 0; at < total; ++at) {
+                const size_t slot = static_cast<size_t>(at) / grouped_rows_, row = static_cast<size_t>(at) % grouped_rows_;
+                const float* source = input + (slot * grouped_rows_ + row) * cols;
+                auto* tile = activation + slot * a_bytes;
+                for (size_t cb = 0; cb < cols / 8; ++cb) {
+                    auto* block = tile + bfp16_a_offset(row, cb, cols, tiling);
+                    if (row < counts[slot]) bfp16_encode_block(source + 8 * cb, block);
+                    else std::memset(block, 0, BFP16_BLOCK_BYTES);
+                }
+            }
+        } else if (prefill_int_sums_) {
             for (size_t slot = 0; slot < slots; ++slot) {
                 lane.weight_shifts[slot] = pool.shift[ids[slot]];
                 block_layout::pack_input_rows(input + slot * grouped_rows_ * cols, counts[slot], block_layout::tile_m,
@@ -1735,6 +1760,7 @@ public:
                                          activation + slot * a_bytes);
         }
         lane.int_sums = prefill_int_sums_;
+        lane.bfp = prefill_bfp_;
         lane.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, slots * a_bytes, 0);
         // The stream takes these expert addresses in launch(), between launches.
         lane.patch = &stream;
@@ -1761,11 +1787,41 @@ public:
         settle();
     }
 
+    // Sums of a bfp16 grouped launch: per slot the bands in drain order, each a tile of 8 x 8 blocks, block
+    // (row / 8, output / 8) at (row / 8 * 12 + output / 8) * 64, row-major.
+    void unpack_grouped_bfp(const float* result, const ExpertRows& counts, bool paired, float* output) {
+        const size_t groups = width / block_layout::tile_n, per_column = groups / block_layout::array_cols;
+        const size_t per_core = groups / decode_core_rows_, tile = grouped_rows_ * block_layout::tile_n;
+        const size_t blocks = block_layout::tile_n / 8;
+        const long long total = static_cast<long long>(slots * groups);
+        bool finite = true;
+#pragma omp parallel for schedule(static) reduction(&& : finite)
+        for (long long at = 0; at < total; ++at) {
+            const size_t slot = static_cast<size_t>(at) / groups, group = static_cast<size_t>(at) % groups;
+            const size_t stripe = paired ? block_layout::paired_band(group, groups, decode_core_rows_)
+                                         : (group % block_layout::array_cols) * per_column + group / block_layout::array_cols;
+            const size_t dma_group = (stripe % per_core) * decode_core_rows_ + stripe / per_core;
+            const float* source = result + (slot * groups + dma_group) * tile;
+            for (size_t row = 0; row < counts[slot]; ++row) {
+                float* out = output + (slot * grouped_rows_ + row) * width + group * block_layout::tile_n;
+                const float* from = source + (row / 8) * blocks * 64 + (row % 8) * 8;
+                for (size_t block = 0; block < blocks; ++block) std::memcpy(out + block * 8, from + block * 64, 8 * sizeof(float));
+                finite = finite && all_finite(out, block_layout::tile_n);
+            }
+        }
+        if (!finite) {
+            failed_ = true;
+            fail("non-finite output from a bfp16 expert group");
+        }
+    }
+
     void read_grouped(bool down, size_t index, const ExpertRows& counts, float* output) override {
         if (index > 1) fail("invalid overlapped expert lane");
         auto& lane = lanes_[(down ? 2 : 0) + index];
         const float* result = fetch(lane);
-        if (lane.int_sums)
+        if (lane.bfp)
+            unpack_grouped_bfp(result, counts, paired_gate_up_ && !down, output);
+        else if (lane.int_sums)
             block_layout::unpack_grouped_sums(result, counts.data(), slots, decode_core_rows_, width,
                                               lane.row_shifts.data(), lane.weight_shifts.data(), output,
                                               paired_gate_up_ && !down);
@@ -2167,6 +2223,7 @@ public:
                                 float* output) override {
         if (!grouped_rows_) return false;
         if (failed_) fail("the previous dispatch failed; recreate the projector");
+        if (prefill_bfp_) fail("the bfp16 grouped experts run on the overlapped route only");
         const size_t cols = down ? expert_width : width;
         const auto& info = file.tensor(tensor);
         const bool iq4 = info.type == GgufFile::Type::IQ4_NL;
@@ -2177,7 +2234,7 @@ public:
         auto& format = block_formats_[iq4 ? 0 : 1];
         if (!format)
             format = std::make_unique<CompactFormat>(device_, root_, "prefill", slots * grouped_rows_, iq4, true, nullptr, split,
-                                                     grouped_fused_);
+                                                     grouped_fused_, prefill_bfp_);
         project_packed_group(*format, file, tensor, layer, down, iq4, cols, grouped_rows_, ids, counts, input, output, split);
         return true;
     }
@@ -2897,6 +2954,9 @@ private:
     size_t kv_static_chunks_ = 0;
     // The separate grouped prefill legs return int32 sums, and this side applies the exponents.
     bool prefill_int_sums_ = false;
+    // The grouped prefill legs run the bfp16 multiply (manifest prefill_expert_sums bfp16-rows-v1).
+    bool prefill_bfp_ = false;
+    static constexpr size_t bfp_slot_rows = 64;
     // The same for the block dense projections (manifest prefill_dense_sums).
     bool dense_int_sums_ = false;
     static constexpr size_t decode_rows = 8;
@@ -2940,6 +3000,8 @@ private:
         bool expert = false, staged = false, done = false, fresh = false;
         // The launch returns int32 sums (prefill_expert_sums); these are the exponents to apply.
         bool int_sums = false;
+        // The launch took bfp16 activations and returns fp32 sums in the multiply's 8 x 8 blocks.
+        bool bfp = false;
         std::array<int, slots * block_layout::tile_m> row_shifts{};
         std::array<int, slots> weight_shifts{};
     };
@@ -3040,8 +3102,8 @@ private:
         if (&lane == overlap_flight_ || !lane.done) fail("an overlapped result is not ready");
         read_back(lane);
         const auto* result = lane.output.map<const float*>();
-        // Integer sums have no non-finite pattern.
-        const bool finite = lane.int_sums || all_finite(result, lane.floats);
+        // Integer sums have no non-finite pattern. A bfp16 launch is checked row by row as it is unpacked.
+        const bool finite = lane.int_sums || lane.bfp || all_finite(result, lane.floats);
         lane.done = false;
         if (!finite) {
             failed_ = true;

@@ -236,7 +236,7 @@ def instrument_npu_overlap(npu):
         ('        lane.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, slots * a_bytes, 0);', 'activation_sync', 'true'),
         ('            lane.instruction.sync(XCL_BO_SYNC_BO_TO_DEVICE);', 'instruction_sync', 'true'),
         ('        const auto state = overlap_run_.wait(timeout_);', 'wait', 'lane.expert'),
-        ('        const bool finite = lane.int_sums || all_finite(result, lane.floats);', 'finite_scan', 'lane.expert'),
+        ('        const bool finite = lane.int_sums || lane.bfp || all_finite(result, lane.floats);', 'finite_scan', 'lane.expert'),
     ):
         indent = line[:len(line) - len(line.lstrip())]
         prefix = '' if condition == 'true' else f'if ({condition}) '

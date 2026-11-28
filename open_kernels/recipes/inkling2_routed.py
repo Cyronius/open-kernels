@@ -16,6 +16,8 @@ DENSE_BFP16 = {"dense-bfp16-fused": (2304, 9216), "dense-bfp16-query": (2304, 71
                "dense-bfp16-kv": (2304, 1024), "dense-bfp16-output": (3072, 3072)}
 DENSE_BFP16_FORMAT = "bfp16ebs8-m64-k64-n128"
 DENSE_BFP16_ROWS = 256
+PREFILL_BFP_SUMS = "bfp16-rows-v1"
+BFP_EXPERT_ROWS = 64
 VISION_PROJECTIONS = ((1024, 1024), (1024, 3072), (1024, 4096), (4096, 1024), (4096, 2304), (4096, 4096))
 VISION_ATTENTION_ROWS = (256, 512, 1024, 2304, 4096, 8192, 16384, 32768, 42496)
 WIDE_OLD_ATTENTION_KEYS = (4096, 16384)
@@ -117,6 +119,15 @@ def int_sums_image(root):
     marked = sum(b"inkling_block_expert_int\0" in elf for elf in cores.values())
     if marked not in (0, len(cores)):
         raise ValueError(f"inconsistent integer-sum entry points in {root}")
+    return marked != 0
+
+
+def bfp_expert_image(root):
+    # Cores of the bfp16 grouped expert stream carry this entry point (grouped_expert_bfp.cc).
+    cores = image_parts(root, "elfs_main_core_*/*.elf")
+    marked = sum(b"inkling_block_expert_bfp\0" in elf for elf in cores.values())
+    if marked not in (0, len(cores)):
+        raise ValueError(f"inconsistent bfp16 expert entry points in {root}")
     return marked != 0
 
 
@@ -247,7 +258,11 @@ def main():
         block_rows = 16 * check_formats(blocks) if blocks else 0
         if grouped and check_formats(grouped) != 4:
             raise ValueError("grouped prefill requires 32 worker cores")
-        if grouped and args.fused_experts:
+        bfp_experts = {bfp_expert_image(root) for root in grouped.values()} if grouped else {False}
+        if len(bfp_experts) != 1:
+            raise ValueError("the prefill expert images disagree on the bfp16 multiply")
+        bfp_experts = bfp_experts.pop()
+        if grouped and args.fused_experts and not bfp_experts:
             # One-launch grouped experts share the core image of their format's up and down streams.
             for name in FUSED_EXPERTS:
                 grouped[name] = args.grouped_blocks / f"prefill-{name}"
@@ -354,11 +369,14 @@ def main():
                 direct["kernels"][name] = {"insts": name + ".bin"}
     if grouped:
         version = 7
-        manifest["grouped_block_rows"] = 16
+        manifest["grouped_block_rows"] = BFP_EXPERT_ROWS if bfp_experts else 16
         sums = {int_sums_image(root) for root in grouped.values()}
         if len(sums) != 1:
             raise ValueError("the prefill expert images disagree on integer sums")
-        if sums.pop():
+        if bfp_experts:
+            # bfp16 activation tiles of 64 rows a slot and fp32 sums in 8 x 8 blocks (grouped_expert_bfp.cc).
+            manifest["prefill_expert_sums"] = PREFILL_BFP_SUMS
+        elif sums.pop():
             # The up and down legs return int32 sums; inkling2_npu.cpp applies the row and scale exponents.
             manifest["prefill_expert_sums"] = PREFILL_INT_SUMS
         copy_formats(grouped, args.output, direct, "prefill")
@@ -440,7 +458,8 @@ def main():
         }
         if args.fused_experts:
             manifest["singleton_decode"]["gate_up_order"] = GATE_UP_ORDER
-            manifest["prefill_fused_experts"] = True
+            if not bfp_experts:
+                manifest["prefill_fused_experts"] = True
         if args.split_prefill_q8:
             manifest["shared_prefill_q8"] = True
         if args.kv_format != "bf16":

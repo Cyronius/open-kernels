@@ -6352,6 +6352,15 @@ one launch per overlapped group of 8 slots x 16 rows, with the same core SiTU an
 singleton stream. Verify rows on IQ4_NL layers then match direct decode bit for bit; Q8_0 layers verify row by row
 on the singleton stream because grouped Q8 keeps the one-scale prefill arithmetic.
 
+`prefill_expert_sums: bfp16-rows-v1` (`--prefill-expert-bfp16`) says the grouped prefill legs run the bfp16
+multiply (`designs/inkling2/grouped_expert_bfp.cc`) with `grouped_block_rows` 64. The streams and the weight pools
+are the same; a slot's rows go out as bfp16 A tiles (64 rows by 32 inputs, 2,304 bytes, in `gemm_bfp16`'s
+sub-tile order, zero rows past the slot's count), and each core converts a weight frame to a bfp16 tile before the
+multiply: a code's value times the 8-bit mantissa of its BF16 block scale, rounded to 8 bits, with the scale's
+exponent plus 7 as the block exponent. The sums come back as fp32, a band a tile of 8 x 8 blocks, block
+(row / 8, output / 8) at element (row / 8 * 12 + output / 8) * 64, row-major. Such an image has no fused
+(`prefill-*-moe`) stream, so `prefill_fused_experts` is absent. Decode and verify keep their kernels.
+
 The optional `prefill_dense_bfp16` object (`--prefill-dense-bfp16`, on by default) names a second route for the
 dense attention projections of a prefill block of 16 rows or more: `format` `bfp16ebs8-m64-k64-n128`, `rows` 256,
 and `streams`, each `[inputs, outputs]`, of `dense-bfp16.xclbin` (`designs/gemm_bfp16`, one image, a stream a shape:
