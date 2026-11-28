@@ -6108,6 +6108,23 @@ Partial accept (prefixes 5, 1,021, 3,000): 30 of 30 on the BF16 K/V bundle and 3
 first K4/V4 bundle failed to load with "projection DMA does not match": `rsync -a` had skipped a rebuilt
 instruction stream of the same size and second, and the engine's stream check caught the stale file.
 
+**Shipped as the default** (`--prefill-expert-bfp16` on; bundle K4/V4 + static tier + bfp16 dense + bfp16 experts,
+manifest SHA-256 `79a4f272...`, installed in the model folder; the previous one kept at
+`inkling2/model-open_kernels-2026-11-27-fb`). Through Phlegm `120a5f9` with the load average still near 3:
+`serve_smoke.py` 9 of 9 (`serve/smoke6.log`); 32K recall exact in 343 s (31,817 prompt tokens, 145 completion
+tokens; `serve/needle32k-eb.json`; 321 s for the bundle before it on the idle machine, so the two do not compare);
+`phlegm bench --development` (`bench/dev-4.json`, load average 2.6-3.6):
+
+| Input tokens | Prefill tok/s | Decode tok/s | First token ms |
+| ---: | ---: | ---: | ---: |
+| 512 | 109.50 | 5.16 | 4,676 |
+| 1,024 | 127.33 | 4.96 | 8,042 |
+| 2,048 | 135.86 | 5.20 | 15,074 |
+| 4,096 | 129.83 | 4.91 | 31,548 |
+
+Prefill under this load equals the idle figures of the bundle before it (118-135); decode, which did not change,
+shows the load (6.84-7.06 tok/s idle). An idle-machine sweep of this bundle is still to run.
+
 The experts are host-bound now (467 ms from launch to completion against 164 ms of device wait per 256 tokens):
 pack 67, unpack 78, gather 45, reduce 43 and SiTU 35 ms sit between the launches. The full-output finite scan
 (145 ms per 256 tokens at this slot size) is gone: rows are checked as they are unpacked.

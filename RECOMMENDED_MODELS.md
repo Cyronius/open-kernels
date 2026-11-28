@@ -107,6 +107,9 @@ Audit: `spec.md` OPEN-FAMILY-GPTOSS, "Production bar: gpt-oss:20b" (2026-11-21).
   Prefill calls can be longer than the 256-row attention block (Phlegm sends 2,048 tokens): 93 to 133 tok/s at
   8K on an idle machine with the same kernels, 32K recall exact in 321 s. The dense prefill projections run on
   `gemm_bfp16` (`--prefill-dense-bfp16`, on by default).
+  The grouped prefill experts run the bfp16 multiply over 64-row slots (`--prefill-expert-bfp16`, on by default):
+  97 to 132 tok/s at 8K under the same load, mean KL against llama.cpp 0.0016 over 256 positions, partial accept
+  30 of 30, 32K recall exact.
   [Section](specs/open-engine/plans/inkling2-mini-production-bar.md#quantized-kv-cache-and-prefill-arithmetic-2026-11-27).
 - IQ4_NL and Q8_0 experts run on the NPU during block prefill and decode, alongside the Q8 logits head.
   The version-4 five-token block followed by NPU decode matched 64 llama.cpp greedy IDs on the Ryzen AI 9 HX PRO 370.
