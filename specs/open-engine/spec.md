@@ -6352,8 +6352,9 @@ deviation from the exact ones). With the kernel present every row takes the scre
 row's logits are a decode row's bit for bit; the two-row head is then unused. `INKLING2_TEST_NO_HEAD_SCREEN` keeps
 the whole Q8 head.
 
-`INKLING2_POLL_US=<microseconds>` (off by default) makes a launch's wait sleep for the stream's usual duration
-less that margin and then poll the command's state before the blocking wait; the results are the same.
+`INKLING2_POLL_US=<microseconds>` (100 on Linux, where it was measured; 0, the blocking wait, elsewhere) makes a
+launch's wait sleep for the stream's usual duration less that margin and then poll the command's state before the
+blocking wait; the results are the same.
 
 A prefill chunk longer than an attention block overlaps host work with its launches, with the same bits as the
 serial order. `after_dense_rows(work)` hands the projector the row work of the next attention input projection:

@@ -3565,13 +3565,20 @@ private:
     // Host work for the rows of the next input projection's launches (after_dense_rows).
     std::function<void(size_t, size_t)> dense_rows_work_;
 
-    // INKLING2_POLL_US=<microseconds> (off by default): meet a launch's completion awake. A blocking wait costs
-    // the sleep and the wake-up on top of the launch, about 25 us of a 0.1-1 ms launch, 190 times a token. With
-    // the option the thread sleeps until the stream's usual duration less this margin and then polls the
-    // command's state, so it spends about the margin a launch on a busy processor.
+    // INKLING2_POLL_US=<microseconds> (100 on Linux, 0 elsewhere; 0 is the blocking wait): meet a launch's
+    // completion awake. A blocking wait costs the sleep and the wake-up on top of the launch, 190 times a token.
+    // The thread sleeps until the stream's usual duration less this margin and then polls the command's state, so
+    // it spends about the margin a launch on a busy processor. On a quiet Strix Halo a decode token went from
+    // 111.1 to 109.7 ms with 100, 200 or 400 (the same bits); with other work on the machine it measured the same
+    // as the blocking wait.
     const long poll_us_ = [] {
+#ifdef __linux__
+        constexpr long usual = 100;
+#else
+        constexpr long usual = 0;
+#endif
         const char* text = std::getenv("INKLING2_POLL_US");
-        const long value = text ? std::max(0L, std::atol(text)) : 0L;
+        const long value = text ? std::max(0L, std::atol(text)) : usual;
 #ifdef __linux__
         // The nap before the poll has to end on time: a thread's default timer slack is 50 us.
         if (value) prctl(PR_SET_TIMERSLACK, 1000UL, 0UL, 0UL, 0UL);

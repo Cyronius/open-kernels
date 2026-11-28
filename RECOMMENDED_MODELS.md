@@ -23,7 +23,7 @@ Update this file in the same commit as the evidence. Each model's full audit is 
 | whisper-v3:turbo | ? | ? | ? | open (decoder on host) | ? | ? | not started |
 | qwen3.6-moe:35b-a3b | ? | ? | open (32k test) | ? | open (DFlash planned) | ? | not started |
 | gpt-oss:20b | done (`attn_fa_gx` to 131k) | done, rest named (decode 82-84 ms short; 409 ms a step at 131k, compute-bound over a 170 ms stream floor) | done (needle at 130,500) | done (host stages named) | done (measured rejection: prompt lookup, DFlash) | done (ggml-org MXFP4 GGUF) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GPTOSS); bench is a development run |
-| Inkling 2 Mini | done (256-token blocks; 131K recall on Linux) | open (reopened 2026-11-27: Artlite reports 1.65x the decode and 3.5-4x the prefill on the same machine class; ours: Linux dev sweep 118-135 / 6.8-7.1 tok/s on the K4/V4 default with 2,048-token prefill chunks, idle machine; power mode `performance` measures the same as `default`) | done (bar limit 262,144, set 2026-11-28: 32K, 131K and 262K exact on Linux; the model's stated 1,048,576 is not a bar target) | done (host stages named) | done (DSpark opt-in: bit-equal, -8% to +17%; lookup slower; measured reason) | done (ggml-org IQ4_NL + Q8_0; Unsloth needs NVFP4 kernels) | [in development](specs/open-engine/plans/inkling2-mini-production-bar.md), outside #240 |
+| Inkling 2 Mini | done (256-token blocks; 131K recall on Linux) | open (reopened 2026-11-27 against Artlite's reported 472 tok/s prefill at 1K and 11.5 tok/s decode on the same machine class; ours on 2026-11-28: Linux dev sweep 240-436 tok/s prefill at 512-4,096 tokens (333 at 1K) and 8.8-9.2 tok/s decode on the K4/V4 default, quiet machine, 16 host threads) | done (bar limit 262,144, set 2026-11-28: 32K, 131K and 262K exact on Linux; the model's stated 1,048,576 is not a bar target) | done (host stages named) | done (DSpark opt-in: bit-equal, -8% to +17%; lookup slower; measured reason) | done (ggml-org IQ4_NL + Q8_0; Unsloth needs NVFP4 kernels) | [in development](specs/open-engine/plans/inkling2-mini-production-bar.md), outside #240 |
 | qwen3.5:4b (or :9b) | ? | open (prefill numbers) | open | ? | open | open | not started |
 | Ternary Bonsai 2 27B | ? | ? | open (8k of 262k) | ? | done (DFlash 2 + lookup) | open (reads PQ2_0 via q4nx-build) | not started; work not on main |
 
@@ -129,7 +129,9 @@ Audit: `spec.md` OPEN-FAMILY-GPTOSS, "Production bar: gpt-oss:20b" (2026-11-21).
   [Sampling and overlap](specs/open-engine/plans/inkling2-mini-production-bar.md#speed-program-the-hosts-time-measured-by-sampling-and-host-work-behind-the-launches-2026-11-28).
 - 2026-11-28 (Linux), kernels: the prefill expert stream converts in stages and takes two weight frames a pass
   (a launch pair about 2.0 to about 1.3 ms, the same bits), and the decode image reads IQ4_NL codes two a lookup.
-  With a GPU job running: prefill at 8K 233 to 249 tok/s, decode 171 to 162 ms a token.
+  With a GPU job running: prefill at 8K 233 to 249 tok/s, decode 171 to 162 ms a token. Development sweep on the
+  quiet machine afterwards: 240 / 333 / 399 / 436 tok/s prefill at 512 / 1,024 / 2,048 / 4,096 tokens and 8.8-9.2
+  tok/s decode (the goal: 378 at 1K and 9.2).
   [Compiler report](specs/open-engine/plans/inkling2-mini-production-bar.md#speed-program-the-compilers-report-on-the-expert-and-decode-kernels-2026-11-28).
 - 2026-11-28: the production-bar context limit for this model is 262,144 tokens (exact recall at 256,016 prompt
   tokens on Linux). The 1,048,576 the model states is not a bar target, and the 1M run named in the entries below is
