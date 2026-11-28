@@ -362,15 +362,15 @@ NPUE-scaled QKV layout, and returns token-major FP32. Raw replay
 `604a8d1f6d2ef11a3c3438a35936aa5d04a127af31c0b337f8d91a434f2c3a0c`.
 
 The [NPUE probe build](../../utilities/bert-embeddings/build_npue_probe.py) builds
-the same route from tracked sources in an x64 MSVC developer shell. It archives
-`src/open_npue` from OFLM commit `9b1409d3e150e3602936307f5ff725c7bb4ac8af`
-and applies the [encoder patch](../../open_kernels/upstream-patches/bert-embedding-probe-runtime.patch)
-in a temporary directory. The build checks the patch and both versions of the
-encoder header against the SHA-256 values in `open_kernels/upstream-patches/sources.json`,
-using LF line endings for the hashes. Use `--oflm` for a checkout containing that commit,
-`--xrt-include` for the XRT core include directory, `--xrt-lib` for the coreutil
-import library, `--boost-include` for the Boost headers, and `--output` for the
-executable. Put the matching XRT runtime libraries on `PATH` for execution.
+the probe, the resident worker (`--worker`) and the packer (`--packer`) from this
+repo's `src/open_npue`, in an x64 MSVC developer shell. That directory was imported
+unchanged from OFLM commit `9b1409d3e150e3602936307f5ff725c7bb4ac8af`; the BERT
+encoder changes, formerly a patch, are commits on top of it (2026-11-28). The
+in-tree worker returned the same bytes as the patched build on Nomic requests at
+64, 512 and 2,048 tokens and a reduced-width batch. Use `--xrt-include` for the XRT
+core include directory, `--xrt-lib` for the coreutil import library,
+`--boost-include` for the Boost headers, and `--output` for the executable. Put the
+matching XRT runtime libraries on `PATH` for execution.
 
 Set `NPUE_BERT_ATTENTION_PROBE` to an exported attention directory. Set
 `NPUE_NOMIC_DYNAMIC_ROPE=1` for Nomic v1.5. Run the executable with `PACK DESIGN
@@ -1032,7 +1032,7 @@ packing and unpacking, and pooling.
 ## Cold packing from GGUF
 
 Build the CPU-only packer from an x64 MSVC developer shell with
-`build_npue_probe.py --packer --oflm CHECKOUT --output pack-npue.exe`.
+`build_npue_probe.py --packer --output pack-npue.exe`.
 `pack_gguf.py WEIGHTS DESIGN OUTPUT --packer EXE --gguf-sha256 HASH` converts
 one of the six Q8_0 files to a deployable NPUE container. The input directory
 needs only the GGUF, and the tool rebuilds the tokenizer and staged tensors.

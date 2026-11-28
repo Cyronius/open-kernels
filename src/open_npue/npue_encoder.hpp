@@ -39,7 +39,10 @@
 
 #pragma once
 
+#include "nomic_rope.hpp"
+
 #include <algorithm>
+#include <span>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -339,6 +342,27 @@ struct AnyTokenizer {
 
   size_t vocab_size() const {
     return wordpiece ? wordpiece->vocab_size() : xlmr->vocab_size();
+  }
+
+  npue::Encoded encode_token_ids(const std::vector<int32_t> &ids, size_t index,
+                                  int64_t sequence) const {
+    if (ids.size() > static_cast<size_t>(sequence))
+      throw npue::InputTooLong(index, ids.size(), sequence);
+    const auto vocab = vocab_size();
+    if (ids.empty() || std::any_of(ids.begin(), ids.end(), [vocab](int32_t id) {
+          return id < 0 || static_cast<size_t>(id) >= vocab;
+        }))
+      throw std::invalid_argument("input " + std::to_string(index) +
+                                  " must contain valid model token IDs");
+    const auto pad = wordpiece ? wordpiece->pad_id : xlmr->pad_id;
+    npue::Encoded encoded;
+    encoded.n_tokens = encoded.n_tokens_full = static_cast<int32_t>(ids.size());
+    encoded.input_ids = ids;
+    encoded.input_ids.resize(sequence, pad);
+    encoded.attention_mask.assign(ids.size(), 1);
+    encoded.attention_mask.resize(sequence, 0);
+    encoded.token_type_ids.assign(sequence, 0);
+    return encoded;
   }
 
   npue::Encoded encode(const std::string &text, int max_len) const {
@@ -1372,6 +1396,38 @@ struct Encoder {
 
   // Staged once: the mask, in the form softmax consumes.
   std::vector<float> add_mask;   // [batch, g_seq]
+  // The embedding service only consumes occupied rows. Other callers leave
+  // this empty and retain the full-query behavior.
+  std::vector<int64_t> active_queries;
+  int64_t query_count(int64_t input) const {
+    return active_queries.empty() ? g_seq : active_queries[input];
+  }
+  // Keep the final partial AVX row intact. The suffix consists only of
+  // masked keys; it cannot contribute meaningful weight to an occupied row.
+  int64_t key_span(int64_t input) const {
+    return std::min<int64_t>(g_seq, (query_count(input) + 7) & ~int64_t(7));
+  }
+
+  // Packed host scores have one [query_count, key_span] matrix per head.
+  // The fixed-stride layout still serves the device softmax and full requests.
+  std::vector<int64_t> score_offsets;
+  void prepare_score_storage(std::vector<float>& scores) {
+    if (active_queries.empty()) {
+      score_offsets.clear();
+      scores.resize(batch * g_heads * g_seq * g_seq);
+      return;
+    }
+    score_offsets.resize(batch + 1);
+    score_offsets[0] = 0;
+    for (int64_t b = 0; b < batch; ++b)
+      score_offsets[b + 1] = score_offsets[b] + g_heads * query_count(b) * key_span(b);
+    scores.resize(score_offsets.back());
+  }
+
+  int64_t score_plane(int64_t input, int64_t head) const {
+    if (score_offsets.empty()) return (input * g_heads + head) * g_seq * g_seq;
+    return score_offsets[input] + head * query_count(input) * key_span(input);
+  }
 
   // Unified gemm_rtp mode (tasks/0032): all four GEMM refs above point at ONE
   // design; each op is an instruction-stream slot bound before dispatch. The
@@ -1445,6 +1501,8 @@ struct Encoder {
   // MB of allocate-and-touch per encode at batch 128, and ~280 MB at
   // bge-large's width. resize() after the first call is a no-op.
   std::vector<float> qkvbuf, ctx, proj, up, down, scores;
+  std::function<void(const std::vector<float>&, const std::vector<float>&,
+                     std::vector<float>&, int64_t)> attention_probe;
   // arch=2 only: swiglu_cpu()'s output, [rows][g_ffn] -- a separate buffer
   // from `up` because an in-place version of this compaction is NOT safe
   // under threading (see swiglu_cpu's own comment). Empty/unused for every
@@ -1460,6 +1518,39 @@ struct Encoder {
   // duplicating it for a second arch would be the actual mistake.
   std::vector<float> rope_cos, rope_sin;
   bool rope_ready = false;
+  bool nomic_dynamic_rope = false;
+  using RotaryTable = std::pair<std::vector<float>, std::vector<float>>;
+  std::map<int64_t, RotaryTable> rotary_tables;
+  std::vector<const RotaryTable*> rotary_by_input;
+
+  void prepare_dynamic_nomic_rope() {
+    rotary_by_input.clear();
+    rotary_tables.clear();
+    const char* opt = std::getenv("NPUE_NOMIC_DYNAMIC_ROPE");
+    if (!(nomic_dynamic_rope || (opt && std::string(opt) == "1")) ||
+        g_rope_theta != 1000.0 ||
+        model.config_string("arch") != "nomic_bert_rope_swiglu")
+      return;
+    constexpr int64_t original_context = 2048;
+    if (add_mask.size() != static_cast<size_t>(batch * g_seq))
+      throw std::runtime_error("Nomic rotary mask shape disagrees with the batch");
+    rotary_by_input.resize(batch, nullptr);
+    for (int64_t b = 0; b < batch; ++b) {
+      const auto begin = add_mask.begin() + b * g_seq;
+      const int64_t context = std::count(begin, begin + g_seq, 0.0f);
+      if (context <= original_context) continue;
+      auto [table, added] = rotary_tables.try_emplace(context);
+      rotary_by_input[b] = &table->second;
+      if (added) {
+        auto &[cosine, sine] = table->second;
+        cosine.resize(g_seq * g_head_dim);
+        sine.resize(g_seq * g_head_dim);
+        const auto theta = npue::npu::nomic_v15_rope_base(context);
+        npue::gemma_rope_tables(g_seq, g_head_dim, theta, cosine.data(), sine.data());
+      }
+    }
+    if (rotary_tables.empty()) rotary_by_input.clear();
+  }
 
   // Device-resident weights, one slot per layer per design, plus the bias
   // pointers straight into the mapped file. Filled by stage_all().
@@ -1499,6 +1590,7 @@ struct Encoder {
   // (narrow-to-bf16 instead of quantise, no scale) -- one flag, two datapaths,
   // so --no-fuse-ffn A/Bs whichever one the loaded container actually uses.
   bool fuse_ffn_epilogue = true;
+  double t_rope = 0.0;
   double t_hostln = 0.0, t_hostsm = 0.0, t_hostgelu = 0.0;
 
 
@@ -1531,7 +1623,7 @@ struct Encoder {
     // from everything printed beside it (tasks/0086).
     t_qk = t_av = 0.0;
     t_npu = t_attn = 0.0;
-    t_hostln = t_hostsm = t_hostgelu = 0.0;
+    t_hostln = t_hostsm = t_hostgelu = t_rope = 0.0;
     t_conv = t_in = t_disp = t_out = t_bias = 0.0;
     n_dispatch = 0;
   }
@@ -1756,54 +1848,59 @@ struct Encoder {
 
   void softmax_cpu(std::vector<float> &scores) {
     double t0 = now_s();
-    const int64_t n_rows = static_cast<int64_t>(scores.size()) / g_seq;
+    const int64_t n_rows = batch * g_heads * g_seq;
     pool->run([&](int w, int nw) {
       const int64_t chunk = (n_rows + nw - 1) / nw;
       const int64_t lo = std::min<int64_t>(n_rows, chunk * w);
       const int64_t hi = std::min<int64_t>(n_rows, lo + chunk);
-      const int64_t rows_per_seq = g_heads * g_seq;
-      for (int64_t r = lo; r < hi; ++r) {
-        float *row = scores.data() + r * g_seq;
-        // The additive padding mask, folded in here rather than in qk(): the
-        // row is already resident, so this is free, and it leaves qk() as the
-        // pure matmul an array kernel could run. Same single float addition
-        // qk() used to do, so the result is unchanged to the bit.
-        const float *mk = add_mask.data() + (r / rows_per_seq) * g_seq;
-        for (int64_t j = 0; j < g_seq; ++j) row[j] += mk[j];
+      for (int64_t r = lo; r < hi;) {
+        const int64_t pair = r / g_seq;
+        const int64_t input = pair / g_heads, head = pair % g_heads;
+        const int64_t first = pair * g_seq;
+        const int64_t next = std::min(hi, first + g_seq);
+        const int64_t keys = key_span(input);
+        const float *mk = add_mask.data() + input * g_seq;
+        float *plane = scores.data() + score_plane(input, head);
+        const int64_t end = std::min(next - first, query_count(input));
+        for (int64_t query = r - first; query < end; ++query) {
+          float *row = plane + query * keys;
+          for (int64_t j = 0; j < keys; ++j) row[j] += mk[j];
 #if defined(__AVX2__)
-        __m256 mx = _mm256_loadu_ps(row);
-        for (int64_t j = 8; j < g_seq; j += 8)
-          mx = _mm256_max_ps(mx, _mm256_loadu_ps(row + j));
-        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(mx),
-                               _mm256_extractf128_ps(mx, 1));
-        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-        m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
-        const __m256 mv = _mm256_set1_ps(_mm_cvtss_f32(m4));
-        const __m256 log2e = _mm256_set1_ps(1.4426950408889634f);
-        const __m256 argfloor = _mm256_set1_ps(-120.0f);
-        __m256 sum = _mm256_setzero_ps();
-        for (int64_t j = 0; j < g_seq; j += 8) {
-          __m256 a = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(row + j), mv),
-                                   log2e);
-          __m256 e = exp2_avx2(_mm256_max_ps(a, argfloor));
-          _mm256_storeu_ps(row + j, e);
-          sum = _mm256_add_ps(sum, e);
-        }
-        const __m256 inv = _mm256_set1_ps(1.0f / hsum256(sum));
-        for (int64_t j = 0; j < g_seq; j += 8)
-          _mm256_storeu_ps(row + j,
-                           _mm256_mul_ps(_mm256_loadu_ps(row + j), inv));
+          __m256 mx = _mm256_loadu_ps(row);
+          for (int64_t j = 8; j < keys; j += 8)
+            mx = _mm256_max_ps(mx, _mm256_loadu_ps(row + j));
+          __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(mx),
+                                 _mm256_extractf128_ps(mx, 1));
+          m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+          m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
+          const __m256 mv = _mm256_set1_ps(_mm_cvtss_f32(m4));
+          const __m256 log2e = _mm256_set1_ps(1.4426950408889634f);
+          const __m256 argfloor = _mm256_set1_ps(-120.0f);
+          __m256 sum = _mm256_setzero_ps();
+          for (int64_t j = 0; j < keys; j += 8) {
+            __m256 a = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(row + j), mv),
+                                     log2e);
+            __m256 e = exp2_avx2(_mm256_max_ps(a, argfloor));
+            _mm256_storeu_ps(row + j, e);
+            sum = _mm256_add_ps(sum, e);
+          }
+          const __m256 inv = _mm256_set1_ps(1.0f / hsum256(sum));
+          for (int64_t j = 0; j < keys; j += 8)
+            _mm256_storeu_ps(row + j,
+                             _mm256_mul_ps(_mm256_loadu_ps(row + j), inv));
 #else
-        float m = row[0];
-        for (int64_t j = 1; j < g_seq; ++j) m = std::max(m, row[j]);
-        float sum = 0.f;
-        for (int64_t j = 0; j < g_seq; ++j) {
-          row[j] = std::exp(row[j] - m);
-          sum += row[j];
-        }
-        const float inv = 1.0f / sum;
-        for (int64_t j = 0; j < g_seq; ++j) row[j] *= inv;
+          float m = row[0];
+          for (int64_t j = 1; j < keys; ++j) m = std::max(m, row[j]);
+          float sum = 0.f;
+          for (int64_t j = 0; j < keys; ++j) {
+            row[j] = std::exp(row[j] - m);
+            sum += row[j];
+          }
+          const float inv = 1.0f / sum;
+          for (int64_t j = 0; j < keys; ++j) row[j] *= inv;
 #endif
+        }
+        r = next;
       }
     });
     t_hostsm += now_s() - t0;
@@ -2547,9 +2644,11 @@ struct Encoder {
     pool->run([&](int w, int nw) {
       for (int64_t p = w; p < pairs; p += nw) {
         const int64_t b = p / g_heads, h = p % g_heads;
-        for (int64_t i = 0; i < g_seq; ++i) {
+        const int64_t keys = key_span(b);
+        const int64_t plane = score_plane(b, h);
+        for (int64_t i = 0, end = query_count(b); i < end; ++i) {
           const float *q = &qkv_p[(b * g_seq + i) * 3 * g_hidden + h * g_head_dim];
-          float *dst = &sc_p[(p * g_seq + i) * g_seq];
+          float *dst = sc_p + plane + i * keys;
           // head_dim / 8 vectors, held across the j loop. head_dim is 32 for
           // MiniLM and bge-small and 64 for bge-large; kMaxHeadVecs bounds the
           // stack array and apply_model_shape() refuses anything larger.
@@ -2581,7 +2680,7 @@ struct Encoder {
           const int64_t nv = NV ? NV : g_head_dim / 8;
           for (int64_t v = 0; v < nv; ++v) qv[v] = _mm256_loadu_ps(q + v * 8);
 #endif
-          for (int64_t j = 0; j < g_seq; ++j) {
+          for (int64_t j = 0; j < keys; ++j) {
             const float *k = &qkv_p[(b * g_seq + j) * 3 * g_hidden + g_hidden +
                                     h * g_head_dim];
 #if defined(__AVX512F__)
@@ -2631,8 +2730,10 @@ struct Encoder {
     pool->run([&](int w, int nw) {
       for (int64_t p = w; p < pairs; p += nw) {
         const int64_t b = p / g_heads, h = p % g_heads;
-        for (int64_t i = 0; i < g_seq; ++i) {
-          const float *a = &sc_p[(p * g_seq + i) * g_seq];
+        const int64_t keys = key_span(b);
+        const int64_t plane = score_plane(b, h);
+        for (int64_t i = 0, end = query_count(b); i < end; ++i) {
+          const float *a = sc_p + plane + i * keys;
           float *o = &ctx_p[(b * g_seq + i) * g_hidden + h * g_head_dim];
 #if defined(__AVX2__)
 #if defined(__AVX512F__)
@@ -2662,7 +2763,7 @@ struct Encoder {
           for (int64_t v = 0; v < nz; ++v) zacc[v] = _mm512_setzero_ps();
           const bool tail = (nv & 1) != 0;
           if (tail) yacc = _mm256_setzero_ps();
-          for (int64_t j = 0; j < g_seq; ++j) {
+          for (int64_t j = 0; j < keys; ++j) {
             const float *v = &qkv_p[(b * g_seq + j) * 3 * g_hidden +
                                     2 * g_hidden + h * g_head_dim];
             const __m512 zaj = _mm512_set1_ps(a[j]);
@@ -2680,7 +2781,7 @@ struct Encoder {
           __m256 acc[NV ? NV : kMaxHeadVecs];
           const int64_t nv = NV ? NV : g_head_dim / 8;
           for (int64_t v = 0; v < nv; ++v) acc[v] = _mm256_setzero_ps();
-          for (int64_t j = 0; j < g_seq; ++j) {
+          for (int64_t j = 0; j < keys; ++j) {
             const float *v = &qkv_p[(b * g_seq + j) * 3 * g_hidden +
                                     2 * g_hidden + h * g_head_dim];
             const __m256 aj = _mm256_set1_ps(a[j]);
@@ -2692,7 +2793,7 @@ struct Encoder {
 #endif
 #else
           for (int64_t d = 0; d < g_head_dim; ++d) o[d] = 0.f;
-          for (int64_t j = 0; j < g_seq; ++j) {
+          for (int64_t j = 0; j < keys; ++j) {
             const float *v = &qkv_p[(b * g_seq + j) * 3 * g_hidden +
                                     2 * g_hidden + h * g_head_dim];
             for (int64_t d = 0; d < g_head_dim; ++d) o[d] += a[j] * v[d];
@@ -2795,8 +2896,16 @@ struct Encoder {
     pool->run([&](int w, int nw) {
       for (int64_t row = w; row < n_rows; row += nw) {
         const int64_t s = row % g_seq;    // [b][s] row order -> s = row % seq
-        const float *cs = cos_p + s * g_head_dim;
-        const float *sn = sin_p + s * g_head_dim;
+        const float* cos_base = cos_p;
+        const float* sin_base = sin_p;
+        if (!rotary_by_input.empty()) {
+          if (const auto* table = rotary_by_input[row / g_seq]) {
+            cos_base = table->first.data();
+            sin_base = table->second.data();
+          }
+        }
+        const float *cs = cos_base + s * g_head_dim;
+        const float *sn = sin_base + s * g_head_dim;
         float *row_base = p + row * row_stride;
         for (int64_t h = 0; h < g_heads; ++h) {
           rotate_pair(row_base + h * g_head_dim, cs, sn);              // Q
@@ -2808,15 +2917,25 @@ struct Encoder {
 
   std::vector<float> run(const std::vector<float> &emb_in) {
     std::vector<float> x = emb_in;
+    if (g_rope) {
+      const double rotary_start = now_s();
+      prepare_dynamic_nomic_rope();
+      t_rope += now_s() - rotary_start;
+    }
     layer_norm(x, s_ln[0]);
 
     qkvbuf.resize(rows * 3 * g_hidden);
     ctx.resize(rows * g_hidden);
+    if (!active_queries.empty()) {
+      for (int64_t b = 0; b < batch; ++b)
+        std::fill(ctx.begin() + (b * g_seq + active_queries[b]) * g_hidden,
+                  ctx.begin() + (b + 1) * g_seq * g_hidden, 0.0f);
+    }
     proj.resize(rows * g_hidden);
     up.resize(rows * (g_gated_ffn ? 2 : 1) * g_ffn);
     if (g_gated_ffn) gated.resize(rows * g_ffn);
     down.resize(rows * g_hidden);
-    scores.resize(batch * g_heads * g_seq * g_seq);
+    if (!attention_probe) prepare_score_storage(scores);
 
     residual.resize(x.size());
     // Set by the PREVIOUS iteration's fused LayerNorm, which already wrote
@@ -2833,32 +2952,40 @@ struct Encoder {
       // per-position rotation of the projected q/k, not of the input) and
       // strictly before qk() reads them. No-op (false) for every arch=0
       // container.
-      if (g_rope) apply_rope_qkv(qkvbuf);
-
-      double ta = now_s();
-      // QK^T per head, on the host: [64,32]x[32,64] does not tile (head_dim 32
-      // fails the whole-array design's M % (m*4) == 0).
-      // 1/sqrt(head_dim) is already folded into Q by the .npue.
-      //
-      // head_dim is 32 = four AVX2 vectors, and the 32 floats of one head ARE
-      // contiguous even though consecutive rows are 3*hidden apart. So the dot
-      // product vectorises without any repacking.
-      qk(qkvbuf, scores);
-      t_attn += now_s() - ta; t_qk += now_s() - ta;
-
-      if (host_sm) {
-        softmax_cpu(scores);  // applies add_mask itself
-      } else {
-        add_additive_mask(scores);
-        eltwise(softmax, scores.data(), scores.size());
+      if (g_rope) {
+        const double rotary_start = now_s();
+        apply_rope_qkv(qkvbuf);
+        t_rope += now_s() - rotary_start;
       }
 
-      ta = now_s();
-      // A.V. Each (b, h, i) owns its own 32 output floats, so this accumulates
-      // in registers and stores once -- no zero-fill of ctx needed, and no
-      // sharing between threads.
-      av(scores, qkvbuf, ctx);
-      t_attn += now_s() - ta; t_av += now_s() - ta;
+      if (attention_probe) {
+        attention_probe(qkvbuf, add_mask, ctx, batch);
+      } else {
+        double ta = now_s();
+        // QK^T per head, on the host: [64,32]x[32,64] does not tile (head_dim 32
+        // fails the whole-array design's M % (m*4) == 0).
+        // 1/sqrt(head_dim) is already folded into Q by the .npue.
+        //
+        // head_dim is 32 = four AVX2 vectors, and the 32 floats of one head ARE
+        // contiguous even though consecutive rows are 3*hidden apart. So the dot
+        // product vectorises without any repacking.
+        qk(qkvbuf, scores);
+        t_attn += now_s() - ta; t_qk += now_s() - ta;
+
+        if (host_sm) {
+          softmax_cpu(scores);  // applies add_mask itself
+        } else {
+          add_additive_mask(scores);
+          eltwise(softmax, scores.data(), scores.size());
+        }
+
+        ta = now_s();
+        // A.V. Each (b, h, i) owns its own 32 output floats, so this accumulates
+        // in registers and stores once -- no zero-fill of ctx needed, and no
+        // sharing between threads.
+        av(scores, qkvbuf, ctx);
+        t_attn += now_s() - ta; t_av += now_s() - ta;
+      }
 
       gemm(attn_out, is_ao, ctx, s_ao[L], b_ao[L], proj, g_hidden,
            i8w(ws_ao, L), i8w(as_ao, L));
@@ -4504,6 +4631,10 @@ struct EmbedService {
   Encoder *lead;
   std::vector<Encoder *> all;
   int64_t fallback_batch;
+  struct HostTiming {
+    double prepare_s = 0.0, pooling_s = 0.0;
+  };
+  HostTiming *host_timing = nullptr;
 
   // Greedy against the tier ladder: 64 texts with tiers {4,16,32,128}
   // becomes 32+32, both exact, instead of one half-padded 128.
@@ -4524,32 +4655,36 @@ struct EmbedService {
     return jobs;
   }
 
-  // `prefix_text` is the literal text to prepend, "" for none. It is an
-  // ARGUMENT rather than a member (tasks/0118) because --serve now takes the
-  // prompt per request: holding it as state is what made one server able to
-  // answer only one kind of query. Prepended to the RAW text before
-  // tokenization, the same place tools/verify_embed_e2e.py does it, so the
-  // two agree on what "applying a prefix" means.
-  void chunk(Encoder &e, const std::vector<std::string> &texts,
-             int64_t base, int64_t take, const std::string &prefix_text,
-             std::vector<float> &out, int64_t *tokens) const {
+  // Receives each input's final hidden states and occupied token IDs.
+  using InspectRows = std::function<void(size_t, std::span<const float>,
+                                         std::span<const int32_t>)>;
+  using EncodeInput = std::function<npue::Encoded(int64_t)>;
+
+  void chunk(Encoder &e, const EncodeInput &encode_input,
+             int64_t base, int64_t take, std::vector<float> &out,
+             int64_t *tokens, const InspectRows &inspect) const {
+    const double prepare_start = host_timing ? now_s() : 0.0;
     const size_t row_floats = static_cast<size_t>(g_seq) * g_hidden;
     const int64_t bt = e.use_tier(take);
     std::vector<float> buf(static_cast<size_t>(bt) * row_floats, 0.f);
     std::vector<float> cmask(static_cast<size_t>(bt) * g_seq, -1.0e30f);
     std::vector<float> cam(static_cast<size_t>(bt) * g_seq, 0.f);
     int64_t ntok = 0;
+    std::vector<std::vector<int32_t>> input_ids;
+    if (inspect) input_ids.reserve(take);
+    e.active_queries.clear();
+    if (e.host_sm && !e.attention_probe)
+      e.active_queries.resize(bt, 0);
     for (int64_t b = 0; b < take; ++b) {
-      const auto en = prefix_text.empty()
-          ? tok.encode(texts[base + b], static_cast<int>(g_seq))
-          : tok.encode(prefix_text + texts[base + b],
-                      static_cast<int>(g_seq));
+      auto en = encode_input(base + b);
       // `base + b` is the caller's own index. Tiers are an implementation
       // detail of how this runtime batches, and naming a tier-local row
       // would send someone looking at the wrong text.
       check_truncation(en.truncated, en.n_tokens_full,
                        static_cast<size_t>(base + b), g_seq);
       ntok += en.n_tokens;
+      if (!e.active_queries.empty())
+        e.active_queries[b] = en.n_tokens;
       for (int64_t s = 0; s < g_seq; ++s) {
         const int32_t id = en.input_ids[s];
         const float m = static_cast<float>(en.attention_mask[s]);
@@ -4561,18 +4696,52 @@ struct EmbedService {
         for (int64_t c = 0; c < g_hidden; ++c)
           dst[c] = wv[c] + pv[c] + w_typ[c];
       }
+      if (inspect) {
+        en.input_ids.resize(en.n_tokens);
+        input_ids.push_back(std::move(en.input_ids));
+      }
     }
+    if (std::all_of(e.active_queries.begin(), e.active_queries.end(),
+                    [](int64_t active) { return active == g_seq; }))
+      e.active_queries.clear();
     e.add_mask = cmask;
+    if (host_timing) host_timing->prepare_s += now_s() - prepare_start;
     auto h = e.run(buf);
+    if (inspect) {
+      for (int64_t b = 0; b < take; ++b)
+        inspect(base + b, {h.data() + b * row_floats, input_ids[b].size() * g_hidden},
+                input_ids[b]);
+    }
+    const double pooling_start = host_timing ? now_s() : 0.0;
     pool_rows(h.data(), cam.data(), take, out.data() + base * g_hidden);
+    if (host_timing) host_timing->pooling_s += now_s() - pooling_start;
     if (tokens) *tokens += ntok;
   }
 
   std::vector<float> embed(const std::vector<std::string> &texts,
                            const std::string &prefix_text,
-                           int64_t *tokens = nullptr) {
-    std::vector<float> out(texts.size() * g_hidden, 0.f);
-    const auto jobs = plan(static_cast<int64_t>(texts.size()));
+                           int64_t *tokens = nullptr,
+                           const InspectRows &inspect = {}) {
+    return embed_encoded(texts.size(), [&](int64_t index) {
+      // Task prompts precede the raw text, before tokenization.
+      return prefix_text.empty()
+          ? tok.encode(texts[index], static_cast<int>(g_seq))
+          : tok.encode(prefix_text + texts[index], static_cast<int>(g_seq));
+    }, tokens, inspect);
+  }
+
+  std::vector<float> embed_token_ids(const std::vector<std::vector<int32_t>> &inputs,
+                                     int64_t *tokens, const InspectRows &inspect = {}) {
+    return embed_encoded(inputs.size(), [&](int64_t index) {
+      return tok.encode_token_ids(inputs[index], index, g_seq);
+    }, tokens, inspect);
+  }
+
+ private:
+  std::vector<float> embed_encoded(size_t count, const EncodeInput &encode_input,
+                                   int64_t *tokens, const InspectRows &inspect) {
+    std::vector<float> out(count * g_hidden, 0.f);
+    const auto jobs = plan(static_cast<int64_t>(count));
     std::atomic<int64_t> tok_total{0};
     if (all.size() > 1 && jobs.size() > 1) {
       std::atomic<size_t> next{0};
@@ -4591,8 +4760,7 @@ struct EmbedService {
           if (stop.load(std::memory_order_relaxed)) return;
           try {
             int64_t nt = 0;
-            chunk(*e, texts, jobs[j].first, jobs[j].second, prefix_text,
-                  out, &nt);
+            chunk(*e, encode_input, jobs[j].first, jobs[j].second, out, &nt, inspect);
             tok_total += nt;
           } catch (...) {
             // First one wins. Which job reports first is a thread race, so
@@ -4616,7 +4784,7 @@ struct EmbedService {
     } else {
       for (const auto &j : jobs) {
         int64_t nt = 0;
-        chunk(*lead, texts, j.first, j.second, prefix_text, out, &nt);
+        chunk(*lead, encode_input, j.first, j.second, out, &nt, inspect);
         tok_total += nt;
       }
     }
@@ -4692,15 +4860,56 @@ class Embedder {
   // allowed to be guessed.
   std::vector<float> embed(const std::vector<std::string> &texts,
                            const std::string &prompt_name = std::string(),
-                           int64_t *tokens = nullptr) {
+                           int64_t *tokens = nullptr,
+                           const EmbedService::InspectRows &inspect = {}) {
     const std::string prefix = resolve_prompt(prompt_name);
     std::lock_guard<std::mutex> lk(call_mu_);
-    return svc_.embed(texts, prefix, tokens);
+    return svc_.embed(texts, prefix, tokens, inspect);
   }
 
+  std::vector<float> embed_token_ids(const std::vector<std::vector<int32_t>> &inputs,
+                                     int64_t *tokens, const EmbedService::InspectRows &inspect = {}) {
+    std::lock_guard<std::mutex> lk(call_mu_);
+    return svc_.embed_token_ids(inputs, tokens, inspect);
+  }
+
+  bool fits_texts(const std::vector<std::string> &texts, const std::string &prompt_name) const {
+    const auto prefix = resolve_prompt(prompt_name);
+    return std::all_of(texts.begin(), texts.end(), [&](const std::string &text) {
+      return !svc_.tok.encode(prefix + text, static_cast<int>(g_seq)).truncated;
+    });
+  }
+
+  void set_request_timing(bool enabled) {
+    if (enabled && stack_.n_lanes != 1)
+      throw std::invalid_argument("NPUE request timing requires one encoder lane");
+    svc_.host_timing = enabled ? &host_timing_ : nullptr;
+    if (enabled) {
+      host_timing_ = {};
+      stack_.lead->reset_timers();
+    }
+  }
+
+  const Encoder &last_request_timing() const { return *stack_.lead; }
+  const EmbedService::HostTiming &last_host_timing() const { return host_timing_; }
+
+  const npue::File &packed_model() const { return model_; }
+  std::array<int32_t, 4> unigram_special_ids() const {
+    const auto *tok = svc_.tok.xlmr.get();
+    if (!tok) throw std::runtime_error("expected an XLM-R tokenizer");
+    return {tok->bos_id, tok->eos_id, tok->pad_id, tok->unk_id};
+  }
   int64_t hidden() const { return g_hidden; }
   int64_t seq() const { return g_seq; }
   int64_t batch() const { return stack_.batch; }
+  void enable_nomic_dynamic_rope() {
+    stack_.lead->nomic_dynamic_rope = true;
+  }
+  void set_attention_probe(decltype(Encoder::attention_probe) callback) {
+    if (stack_.n_lanes != 1)
+      throw std::invalid_argument("BERT NPU attention requires one lane");
+    stack_.lead->attention_probe = std::move(callback);
+  }
   int lanes() const { return stack_.n_lanes; }
   size_t vocab_size() const { return svc_.tok.vocab_size(); }
   std::vector<std::string> prompt_names() const { return prompt_names_sorted(); }
@@ -4760,6 +4969,7 @@ class Embedder {
   npu::Device dev_;
   Stack stack_;
   EmbedService svc_;
+  EmbedService::HostTiming host_timing_;
   std::mutex call_mu_;
 };
 

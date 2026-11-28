@@ -10,8 +10,8 @@
 
 ## Direction
 
-- This repository is the canonical home of `open_kernels/`, `src/open_qwen36/`, `npu_offload/`, `viz/` and
-  `specs/open-engine/`. Consult `open_kernels/UPSTREAM.md` before kernel or engine work.
+- This repository is the canonical home of `open_kernels/`, `src/open_qwen36/`, `src/open_npue/`, `npu_offload/`,
+  `viz/` and `specs/open-engine/`. Consult `open_kernels/UPSTREAM.md` before kernel or engine work.
 - Every kernel development item belongs here: kernels, designs, and the engine or worker code that runs them,
   including code that currently lives in OFLM (for example the BERT encoder in `src/open_npue`). Move such code
   into this repo to change it; do not carry it as a growing patch. OFLM gets the work by a port from a periodic
