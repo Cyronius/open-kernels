@@ -1205,8 +1205,21 @@ struct NearAttention {
     xrt::hw_context context;
     xrt::kernel kernel;
     xrt::bo insts, query, kv, output;
+    // A second set of launch buffers: one launch is packed while the other set's launch is on the device.
+    xrt::bo query_other, kv_other, output_other;
     size_t count = 0;
     std::array<xrt::bo, layers> strips;
+
+    void flip(xrt::device& device) {
+        if (!query_other) {
+            query_other = xrt::ext::bo(device, padded_bo(query_bytes));
+            kv_other = xrt::ext::bo(device, padded_bo(2 * kv_heads * chunks * key_bytes));
+            output_other = xrt::ext::bo(device, padded_bo(output_values * sizeof(float)));
+        }
+        std::swap(query, query_other);
+        std::swap(kv, kv_other);
+        std::swap(output, output_other);
+    }
     // Encoded chunks of committed keys, per visit: a chunk is the same bytes for every block that reads it (up to
     // five near launches), and a sequence's committed keys do not change, so it is encoded once. A slot holds the
     // chunk with that index modulo the slot count; reset_attention_cache() empties them.
@@ -1480,6 +1493,8 @@ constexpr std::array<dense_layout::Shape, 4> shapes{{
 
 struct Stream {
     xrt::bo instruction, input, output;
+    // A second pair of launch buffers: a launch is packed while the other pair's launch is on the device.
+    xrt::bo input_other, output_other;
     size_t count = 0;
 };
 
@@ -2245,18 +2260,22 @@ public:
             return true;
         }
         const bool bfp = bfp_block(rows);
+        // The host's row work (after_dense_rows) goes behind the launches of the projection that completes a row.
+        const auto work = std::move(dense_rows_work_);
+        dense_rows_work_ = nullptr;
         if (inputs[0] == inputs[1] && inputs[0] == inputs[2]) {
-            if (bfp) project_bfp_dense(file, layer, Fused, rows, inputs[0], {q, k, v, gate, rel, sink});
+            if (bfp) project_bfp_dense(file, layer, Fused, rows, inputs[0], {q, k, v, gate, rel, sink}, work);
             else project_dense(file, layer, Fused, rows, inputs[0], {q, k, v, gate, rel, sink});
         } else if (bfp) {
             project_bfp_dense(file, layer, Query, rows, inputs[0], {q, gate, rel, sink});
             project_bfp_dense(file, layer, Key, rows, inputs[1], {k});
-            project_bfp_dense(file, layer, Value, rows, inputs[2], {v});
+            project_bfp_dense(file, layer, Value, rows, inputs[2], {v}, work);
         } else {
             project_dense(file, layer, Query, rows, inputs[0], {q, gate, rel, sink});
             project_dense(file, layer, Key, rows, inputs[1], {k});
             project_dense(file, layer, Value, rows, inputs[2], {v});
         }
+        if (work && !bfp) work(0, rows);
         return true;
     }
 
@@ -2780,7 +2799,8 @@ private:
     bool bfp_block(size_t rows) const { return bfp_dense_ && rows >= 16; }
 
     void project_bfp_dense(const GgufFile& file, size_t layer, dense_layout::Role role, size_t count,
-                           const float* input, std::initializer_list<dense_layout::Part> parts) {
+                           const float* input, std::initializer_list<dense_layout::Part> parts,
+                           const std::function<void(size_t, size_t)>& after = {}) {
         using namespace bfp_dense_layout;
         if (failed_) fail("the previous dispatch failed; recreate the projector");
         if (layer >= layers || !count) fail("invalid bfp16 dense projection layer or row count");
@@ -2830,52 +2850,77 @@ private:
             packed.sync(XCL_BO_SYNC_BO_TO_DEVICE, bytes, 0);
             weights = std::move(packed);
         }
-        // A chunk longer than the image's 256 rows goes out in launches of 256.
-        for (size_t base = 0; base < count; base += rows) {
-        const size_t valid = std::min(rows, count - base);
-        const float* source = input + base * shape.inputs;
-        auto* a = stream.input.map<uint8_t*>();
+        // A chunk longer than the image's 256 rows goes out in launches of 256, and the host's share is overlapped
+        // with them: a launch's activations are encoded into the other pair of buffers while the one before it is
+        // on the device, and its sums are copied out (and `after` runs on its rows) once the next has started.
+        if (count > rows && !stream.input_other) {
+            stream.input_other = xrt::ext::bo(device_, padded_bo(rows * shape.inputs / 8 * BFP16_BLOCK_BYTES));
+            stream.output_other = xrt::ext::bo(device_, padded_bo(rows * shape.outputs * sizeof(float)));
+        }
+        const auto encode = [&](size_t base, xrt::bo& into) {
+            const size_t valid = std::min(rows, count - base);
+            const float* source = input + base * shape.inputs;
+            auto* a = into.map<uint8_t*>();
 #pragma omp parallel for schedule(static)
-        for (long long r = 0; r < static_cast<long long>(rows); ++r)
-            for (size_t cb = 0; cb < blocks; ++cb) {
-                auto* block = a + bfp16_a_offset(static_cast<size_t>(r), cb, shape.inputs, tiling);
-                if (static_cast<size_t>(r) < valid)
-                    bfp16_encode_block(source + static_cast<size_t>(r) * shape.inputs + 8 * cb, block);
-                else std::memset(block, 0, BFP16_BLOCK_BYTES);
-            }
-        stream.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, rows * blocks * BFP16_BLOCK_BYTES, 0);
-        failed_ = true;
-        xrt::run run(bfp_dense_->kernel);
-        run.set_arg(0, 3);
-        run.set_arg(1, stream.instruction);
-        run.set_arg(2, static_cast<int>(stream.count));
-        run.set_arg(3, weights);
-        run.set_arg(4, stream.input);
-        run.set_arg(5, stream.output);
-        run.start();
-        const auto status = run.wait(timeout_);
-        if (status != ERT_CMD_STATE_COMPLETED) {
-            if (status == ERT_CMD_STATE_TIMEOUT) run.abort();
-            fail("dispatch failed for " + prefix + shape.name + " (state " + std::to_string(status) + ")");
-        }
-        stream.output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, rows * shape.outputs * sizeof(float), 0);
-        NpuExperts::read_fence();
-        failed_ = false;
-        const auto* c = stream.output.map<const float*>();
-        size_t first = 0;
-        bool finite = true;
-        for (const auto& part : parts) {
+            for (long long r = 0; r < static_cast<long long>(rows); ++r)
+                for (size_t cb = 0; cb < blocks; ++cb) {
+                    auto* block = a + bfp16_a_offset(static_cast<size_t>(r), cb, shape.inputs, tiling);
+                    if (static_cast<size_t>(r) < valid)
+                        bfp16_encode_block(source + static_cast<size_t>(r) * shape.inputs + 8 * cb, block);
+                    else std::memset(block, 0, BFP16_BLOCK_BYTES);
+                }
+            into.sync(XCL_BO_SYNC_BO_TO_DEVICE, rows * blocks * BFP16_BLOCK_BYTES, 0);
+        };
+        const auto begin = [&](xrt::bo& from, xrt::bo& into) {
+            failed_ = true;
+            xrt::run launch(bfp_dense_->kernel);
+            launch.set_arg(0, 3);
+            launch.set_arg(1, stream.instruction);
+            launch.set_arg(2, static_cast<int>(stream.count));
+            launch.set_arg(3, weights);
+            launch.set_arg(4, from);
+            launch.set_arg(5, into);
+            launch.start();
+            return launch;
+        };
+        // The sums of the launch at `base` into the host's arrays.
+        const auto collect = [&](size_t base, xrt::bo& from) {
+            const size_t valid = std::min(rows, count - base);
+            from.sync(XCL_BO_SYNC_BO_FROM_DEVICE, rows * shape.outputs * sizeof(float), 0);
+            NpuExperts::read_fence();
+            const auto* c = from.map<const float*>();
+            size_t first = 0;
+            bool finite = true;
+            for (const auto& part : parts) {
 #pragma omp parallel for schedule(static) reduction(&& : finite)
-            for (long long r = 0; r < static_cast<long long>(valid); ++r) {
-                float* to = part.dst + (base + static_cast<size_t>(r)) * part.outputs;
-                for (size_t at = 0; at < part.outputs; at += tiling.n)
-                    std::memcpy(to + at, c + bfp16_c_offset(static_cast<size_t>(r), first + at, rows, shape.outputs, tiling),
-                                std::min(tiling.n, part.outputs - at) * sizeof(float));
-                finite = finite && all_finite(to, part.outputs);
+                for (long long r = 0; r < static_cast<long long>(valid); ++r) {
+                    float* to = part.dst + (base + static_cast<size_t>(r)) * part.outputs;
+                    for (size_t at = 0; at < part.outputs; at += tiling.n)
+                        std::memcpy(to + at, c + bfp16_c_offset(static_cast<size_t>(r), first + at, rows, shape.outputs, tiling),
+                                    std::min(tiling.n, part.outputs - at) * sizeof(float));
+                    finite = finite && all_finite(to, part.outputs);
+                }
+                first += step(part.outputs);
             }
-            first += step(part.outputs);
-        }
-        if (!finite) fail("non-finite output from " + prefix + shape.name);
+            if (!finite) fail("non-finite output from " + prefix + shape.name);
+            if (after) after(base, valid);
+        };
+        std::array<xrt::bo*, 2> inputs{&stream.input, &stream.input_other}, outputs{&stream.output, &stream.output_other};
+        size_t pair = 0;
+        encode(0, *inputs[0]);
+        xrt::run flight = begin(*inputs[0], *outputs[0]);
+        for (size_t base = 0; base < count; base += rows) {
+            const bool more = base + rows < count;
+            if (more) encode(base + rows, *inputs[pair ^ 1]);
+            const auto status = flight.wait(timeout_);
+            if (status != ERT_CMD_STATE_COMPLETED) {
+                if (status == ERT_CMD_STATE_TIMEOUT) flight.abort();
+                fail("dispatch failed for " + prefix + shape.name + " (state " + std::to_string(status) + ")");
+            }
+            failed_ = false;
+            if (more) flight = begin(*inputs[pair ^ 1], *outputs[pair ^ 1]);
+            collect(base, *outputs[pair]);
+            pair ^= 1;
         }
     }
 
@@ -3027,6 +3072,12 @@ private:
     }
 
     void while_waiting(std::function<void()> work) override { waiting_work_ = std::move(work); }
+
+    bool after_dense_rows(std::function<void(size_t, size_t)> work) override {
+        if (!dense_) return false;
+        dense_rows_work_ = std::move(work);
+        return true;
+    }
 
     bool project_routed(const GgufFile& gate_up_file, const std::string& gate_up, const GgufFile& down_file,
                         const std::string& down, size_t layer, const ExpertIds& ids, float gate_cap, float up_cap,
@@ -3218,6 +3269,98 @@ private:
         return out;
     }
 
+    // The near attention of a chunk's blocks with the host's packing overlapped: while a launch is on the device
+    // the next one (the same block's next key segment, or the next block's first) is packed into the other set of
+    // buffers, and a launch's rows are merged after the next has started. The launches and their arithmetic are
+    // project_near()'s.
+    bool project_attention_blocks(size_t blocks, const std::function<Inkling2AttentionView(size_t)>& view_of,
+                                  const std::function<void(size_t, std::vector<float>&&)>& done) override {
+        using namespace attention_layout;
+        using Near = NearAttention;
+        static const bool serial = std::getenv("INKLING2_TEST_NEAR_SERIAL") != nullptr;
+        if (!attention_ || !near_chunks_ || near_bypass_ || blocks < 2 || serial ||
+            std::getenv("INKLING2_TEST_NEAR_CHECK"))
+            return false;
+        if (failed_) fail("the previous dispatch failed; recreate the projector");
+        if (!near_) near_ = std::make_unique<Near>(device_, root_, near_chunks_);
+        auto& attention = *near_;
+        struct Block {
+            size_t index = 0, rows = 0;
+            std::vector<float> out, peaks, masses;
+        };
+        // The launch on the device, with its block and its output buffer.
+        std::unique_ptr<Block> flying;
+        xrt::run run;
+        xrt::bo flying_output;
+        // Waits for the launch in flight and returns its tile; the caller merges it after starting the next one.
+        const auto land = [&]() -> const float* {
+            const auto landed_state = run.wait(timeout_);
+            if (landed_state != ERT_CMD_STATE_COMPLETED) {
+                if (landed_state == ERT_CMD_STATE_TIMEOUT) run.abort();
+                fail("dispatch failed for near attention (state " + std::to_string(landed_state) + ")");
+            }
+            flying_output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, Near::output_values * sizeof(float), 0);
+            NpuExperts::read_fence();
+            const auto* tile = flying_output.map<const float*>();
+            if (!all_finite(tile, Near::output_values)) fail("non-finite output from near attention");
+            failed_ = false;
+            return tile;
+        };
+        const auto finish = [&](const float* tile, std::unique_ptr<Block> block) {
+            Near::merge(tile, block->out.data(), block->peaks.data(), block->masses.data(), block->rows);
+            for (size_t lane = 0; lane < block->masses.size(); ++lane) {
+                if (!(block->masses[lane] > 0) || !std::isfinite(block->masses[lane]))
+                    fail("invalid near attention denominator");
+                const float recip = 1.0f / block->masses[lane];
+                auto* dest = block->out.data() + lane * dim;
+                for (size_t d = 0; d < dim; ++d) dest[d] *= recip;
+            }
+            done(block->index, std::move(block->out));
+        };
+        for (size_t b = 0; b < blocks; ++b) {
+            const Inkling2AttentionView view = view_of(b);
+            const long kbase = static_cast<long>(view.position) - static_cast<long>(extent);
+            if (!near_eligible(view) || !view.window) {
+                // A full-attention block (older keys take several launches, the wide kernel first), or one the
+                // near kernel does not take, runs alone.
+                if (flying) finish(land(), std::move(flying));
+                done(b, project_attention(view));
+                continue;
+            }
+            auto block = std::make_unique<Block>();
+            block->index = b;
+            block->rows = view.rows;
+            block->out.assign(view.rows * q_width, 0.0f);
+            block->peaks.assign(view.sinks, view.sinks + view.rows * heads);
+            block->masses.assign(view.rows * heads, 1.0f);
+            const xrt::bo& table = attention.layer_strips(device_, view);
+            // Pack this block's one launch (the segment that ends at the block) into the set that is not on the
+            // device.
+            if (flying) attention.flip(device_);
+            attention.pack_query(view);
+            attention.set_meta(view, kbase, std::max(kbase, 0L));
+            attention.pack_kv(view, kbase, std::max(kbase, 0L), true);
+            const float* landed = flying ? land() : nullptr;
+            xrt::run next(attention.kernel);
+            next.set_arg(0, 3);
+            next.set_arg(1, attention.insts);
+            next.set_arg(2, static_cast<int>(attention.count));
+            next.set_arg(3, attention.query);
+            next.set_arg(4, attention.kv);
+            next.set_arg(5, table);
+            next.set_arg(6, attention.output);
+            failed_ = true;
+            next.start();
+            // The launch that landed is merged while this one runs.
+            if (landed) finish(landed, std::move(flying));
+            run = next;
+            flying_output = attention.output;
+            flying = std::move(block);
+        }
+        if (flying) finish(land(), std::move(flying));
+        return true;
+    }
+
     // Resident decode/verify K/V: one buffer per visit and key tile, kept across tokens of a sequence.
     struct ResidentTile {
         size_t first = SIZE_MAX, chunks = 0, packed = 0, fixed = 0, bytes = 0;
@@ -3392,6 +3535,8 @@ private:
 
     // Host work for the next launch's time on the device (while_waiting).
     std::function<void()> waiting_work_;
+    // Host work for the rows of the next input projection's launches (after_dense_rows).
+    std::function<void(size_t, size_t)> dense_rows_work_;
 
     // INKLING2_POLL_US=<microseconds> (off by default): meet a launch's completion awake. A blocking wait costs
     // the sleep and the wake-up on top of the launch, about 25 us of a 0.1-1 ms launch, 190 times a token. With

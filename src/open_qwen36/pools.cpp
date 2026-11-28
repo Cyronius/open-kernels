@@ -660,7 +660,14 @@ void pack_quantized_weights(const uint8_t* src, size_t n, size_t k, uint8_t* dst
     constexpr size_t packed_bytes = block_bytes + (SplitScale ? 2 : 0);
     const size_t chunks_k = k / tile_k;
     const size_t chunks_n = n / tile_n, per_column = chunks_n / array_cols;
-    for (size_t group = 0; group < chunks_n; ++group) {
+    // Checked here: a band's place must not throw inside the threaded loop.
+    if (paired) paired_band(0, chunks_n, worker_rows);
+    // A band's tiles are its own, so the bands pack on the threads: an expert's plane is megabytes of nibble
+    // moves, and a cold prefill packs thousands of planes.
+    const long long bands = static_cast<long long>(chunks_n);
+#pragma omp parallel for schedule(static)
+    for (long long band = 0; band < bands; ++band) {
+        const size_t group = static_cast<size_t>(band);
         const size_t packed_group = paired ? paired_band(group, chunks_n, worker_rows)
                                            : (group % array_cols) * per_column + group / array_cols;
         for (size_t kb = 0; kb < chunks_k; ++kb) {

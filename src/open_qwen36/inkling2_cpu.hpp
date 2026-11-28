@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -22,12 +23,99 @@ using Type = GgufFile::Type;
     throw std::runtime_error("inkling2: " + reason);
 }
 
+// Storage for large row arrays, recycled. A prefill chunk's arrays are tens of megabytes: the allocator maps each
+// one anew, the kernel clears its pages, and the vector clears them again, all on one thread. A buffer that comes
+// back from the pool has its pages, and an array whose every value is written before it is read takes it as it is.
+namespace row_pool {
+constexpr size_t smallest = size_t{1} << 18;                    // floats: 1 MB
+constexpr size_t most = 48, limit = size_t{1} << 29;            // buffers, and floats in all (2 GB)
+struct State {
+    std::mutex lock;
+    std::vector<std::vector<float>> spare;
+    size_t floats = 0;
+};
+inline State& state() {
+    static State pool;
+    return pool;
+}
+// `zero` clears the values; without it the values of a recycled buffer are whatever its last user left.
+inline std::vector<float> take(size_t n, bool zero) {
+    std::vector<float> buffer;
+    if (n >= smallest) {
+        auto& pool = state();
+        const std::lock_guard<std::mutex> guard(pool.lock);
+        size_t best = pool.spare.size();
+        for (size_t i = 0; i < pool.spare.size(); ++i)
+            if (pool.spare[i].capacity() >= n && (best == pool.spare.size() || pool.spare[i].capacity() < pool.spare[best].capacity()))
+                best = i;
+        // A buffer more than twice the size is left for a larger array.
+        if (best != pool.spare.size() && pool.spare[best].capacity() <= 2 * n) {
+            buffer = std::move(pool.spare[best]);
+            pool.floats -= buffer.capacity();
+            pool.spare.erase(pool.spare.begin() + static_cast<std::ptrdiff_t>(best));
+        }
+    }
+    if (buffer.capacity() < n || !n) return std::vector<float>(n);
+    buffer.resize(n);
+    if (zero) {
+        const long long count = static_cast<long long>(n);
+        float* values = buffer.data();
+#pragma omp parallel for schedule(static)
+        for (long long at = 0; at < count; at += 65536)
+            std::fill_n(values + at, std::min<long long>(65536, count - at), 0.0f);
+    }
+    return buffer;
+}
+inline void give(std::vector<float>& buffer) noexcept {
+    if (buffer.capacity() < smallest) return;
+    auto& pool = state();
+    const std::lock_guard<std::mutex> guard(pool.lock);
+    if (pool.spare.size() >= most || pool.floats + buffer.capacity() > limit) return;
+    pool.floats += buffer.capacity();
+    pool.spare.push_back(std::move(buffer));
+    buffer = {};
+}
+// Frees the spare buffers: a pass over a chunk ends with one, so the pool holds memory only while it is reused.
+struct Release {
+    ~Release() {
+        auto& pool = state();
+        const std::lock_guard<std::mutex> guard(pool.lock);
+        pool.spare.clear();
+        pool.floats = 0;
+    }
+};
+}  // namespace row_pool
+
 struct Rows {
     size_t width = 0;
     std::vector<float> data;
 
+    // For an array whose every value is written before it is read: a large one may hold another array's values.
+    struct Raw {};
+
     Rows() = default;
-    Rows(size_t count, size_t dim) : width(dim), data(count * dim) {}
+    Rows(size_t count, size_t dim) : width(dim), data(row_pool::take(count * dim, true)) {}
+    Rows(size_t count, size_t dim, Raw) : width(dim), data(row_pool::take(count * dim, false)) {}
+    Rows(const Rows& other) : width(other.width), data(row_pool::take(other.data.size(), false)) {
+        std::copy(other.data.begin(), other.data.end(), data.begin());
+    }
+    Rows(Rows&& other) noexcept : width(other.width), data(std::move(other.data)) {}
+    Rows& operator=(const Rows& other) {
+        if (this != &other) {
+            width = other.width;
+            data = other.data;
+        }
+        return *this;
+    }
+    Rows& operator=(Rows&& other) noexcept {
+        if (this != &other) {
+            row_pool::give(data);
+            width = other.width;
+            data = std::move(other.data);
+        }
+        return *this;
+    }
+    ~Rows() { row_pool::give(data); }
     size_t count() const { return data.size() / width; }
     float* operator[](size_t row) { return data.data() + row * width; }
     const float* operator[](size_t row) const { return data.data() + row * width; }
@@ -241,7 +329,7 @@ struct Projection {
     Rows apply(const Rows& x, size_t plane = 0, size_t rows = 0) const {
         if (!rows) rows = outputs;
         const size_t count = x.count();
-        Rows y(count, rows);
+        Rows y(count, rows, Rows::Raw{});
 #ifdef __AVX2__
         // Small drafts and verify blocks benefit from reading packed Q8_0 directly.
         // Larger blocks reuse one dequantized weight row through the general path.
@@ -288,9 +376,9 @@ struct Projection {
             return y;
         }
 #endif
-        // A narrow F32 controller or router can still be a large batched product.
-        // Waking a thread team costs more than a small single-row F32 product.
-        const bool threaded = f32 ? rows * inputs * count >= 2 * 1024 * 1024 : rows >= 512;
+        // A narrow controller, router or convolution-tap matrix can still be a large batched product.
+        // Waking a thread team costs more than a small single-row product.
+        const bool threaded = rows * inputs * count >= 2 * 1024 * 1024 || (!f32 && rows >= 512);
 #pragma omp parallel if(threaded)
         {
             std::array<float, 2 * 2304> stack;
@@ -303,7 +391,8 @@ struct Projection {
                 const float* weight = f32 ? f32 + index * inputs : scratch;
                 if (!f32) file->embed_row(name, index, inputs, scratch);
 #ifdef __AVX2__
-                if (f32 && inputs % 4 == 0) {
+                // Four rows against the weight row, F32 or dequantized: the lanes are dot()'s four sums.
+                if (inputs % 4 == 0) {
                     constexpr size_t tile = 4;
                     size_t t = 0;
                     for (; t + tile <= count; t += tile) {

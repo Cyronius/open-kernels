@@ -35,6 +35,9 @@ def instrument_host(src):
     host = load(src, 'inkling2_host.cpp')
     host = insert(host, 'const std::vector<float>& query, float eps) {', '    perf::Measure measure{perf::residual_mix};')
     host = insert(host, 'std::vector<float>* tape) const {', '        perf::Measure measure{perf::conv};')
+    host = change(host, '    Rows dynamic_taps(const Rows* input) const { return input ? dynamic.apply(*input) : Rows{}; }',
+                  '    Rows dynamic_taps(const Rows* input) const {\n        perf::Measure measure{perf::conv_taps};\n'
+                  '        return input ? dynamic.apply(*input) : Rows{};\n    }')
     host = insert(host, 'void apply(Rows& x, const Rows& message, float eps) const {', '        perf::Measure measure{perf::controller};')
     host = insert(host, '        const Rows g = gain.apply(z), f = forget.apply(z);',
                   '        perf::Measure update{perf::controller_update};')
@@ -46,10 +49,11 @@ def instrument_host(src):
         spaces = line[:len(line) - len(line.lstrip())]
         host = change(host, line, f'{spaces}const auto norm_start = perf::Clock::now();\n{line}\n'
                       f'{spaces}perf::add(perf::layer_norm, norm_start);')
-    host = change(host, '        const long long post_rows = static_cast<long long>(x.count());\n',
+    host = change(host, '        if (!rows_finished) {\n            finish_rows(0, x.count());\n',
                   '        const auto qkv_start = perf::Clock::now();\n'
-                  '        const long long post_rows = static_cast<long long>(x.count());\n')
-    host = insert(host, '        encode_kv(v, next.value, next.value_scale, kv.value_bits, kv.block, true);', '        perf::add(perf::qkv_post, qkv_start);')
+                  '        if (!rows_finished) {\n            finish_rows(0, x.count());\n')
+    host = insert(host, '            encode_kv(v, next.value, next.value_scale, kv.value_bits, kv.block, true);\n        }',
+                  '        perf::add(perf::qkv_post, qkv_start);')
     host = change(host, '            a = attend(l, q, r, sinks, pos, state, next);',
                   '            perf::Measure measure{perf::attention_host};\n'
                   '            a = attend(l, q, r, sinks, pos, state, next);')
@@ -139,6 +143,14 @@ def instrument_npu(src):
                      '            perf::add(large ? perf::attention_old_dispatch_16k : perf::attention_old_dispatch_4k, old_stage);\n'
                      '            perf::Measure merge{perf::attention_old_merge};')
     npu = insert(npu, 'project_attention(const Inkling2AttentionView& view) override {', '        perf::Measure measure{perf::attention};')
+    if 'bool project_attention_blocks(' in npu:
+        # The chunk-level call: its time contains `attention` for the blocks that run alone.
+        npu = insert(npu, '                                  const std::function<void(size_t, std::vector<float>&&)>& done) override {',
+                     '        perf::Measure blocks_measure{perf::attention_blocks};')
+        npu = change(npu, '            const auto landed_state = run.wait(timeout_);',
+                     '            const auto landed_start = perf::Clock::now();\n'
+                     '            const auto landed_state = run.wait(timeout_);\n'
+                     '            perf::add(perf::attention_blocks_wait, landed_start);')
     if 'std::vector<float> project_near(' in npu:
         anchor = '        const auto& strips = attention.layer_strips(device_, view);'
         npu = change(npu, anchor, '        auto near_stage = perf::Clock::now();\n' + anchor)

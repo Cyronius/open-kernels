@@ -171,10 +171,11 @@ void add_rows(Rows& a, const Rows& b) {
 std::vector<Rows> mix(const std::vector<Rows>& bank, const Rows& current,
                       const std::vector<float>& query, float eps) {
     const size_t n = bank.size() + 1, nq = query.size() / hidden;
-    // One allocation an output: copying a zeroed block-sized array costs more than the mix itself.
+    // One allocation an output: copying a zeroed block-sized array costs more than the mix itself. A row is
+    // cleared by the thread that fills it.
     std::vector<Rows> out;
     out.reserve(nq);
-    for (size_t q = 0; q < nq; ++q) out.emplace_back(current.count(), hidden);
+    for (size_t q = 0; q < nq; ++q) out.emplace_back(current.count(), hidden, Rows::Raw{});
     const float scale = 1.0f / std::sqrt(static_cast<float>(hidden));
     const long long mix_rows = static_cast<long long>(current.count());
     // Token rows are independent, so splitting them keeps every output bit.
@@ -191,6 +192,7 @@ std::vector<Rows> mix(const std::vector<Rows>& bank, const Rows& current,
                 rms(normalized[b], hidden, eps);
             }
             for (size_t q = 0; q < nq; ++q) {
+                std::fill_n(out[q][t], hidden, 0.0f);
                 for (size_t b = 0; b < n; ++b)
 #ifdef __AVX2__
                     scores[b] = dot_wide(query.data() + q * hidden, normalized[b], hidden) * scale;
@@ -225,18 +227,29 @@ struct Conv {
                 weights[lag * width + j] = tensor[j * taps + taps - lag - 1];
     }
 
-    // In place: rows are replaced from the last one back, so a row's three predecessors are still inputs when it
-    // is computed. A thread keeps a copy of the three rows before its range, taken before any row is written.
+    // The dynamic taps of a full-attention convolution: a row of [head][tap] offsets for each input row.
+    Rows dynamic_taps(const Rows* input) const { return input ? dynamic.apply(*input) : Rows{}; }
+
     Rows run(Rows x, const Rows* input, std::vector<float>& history, std::vector<float>* tape) const {
-        const size_t width = x.width, count = x.count();
         if (tape) *tape = x.data;
-        Rows projected;
-        if (input) projected = dynamic.apply(*input);
+        const Rows projected = dynamic_taps(input);
+        run_rows(x.data.data(), x.count(), x.width, input ? projected.data.data() : nullptr, history);
+        return x;
+    }
+
+    // `count` rows in place, with `history` as the three input rows before them and, after the call, the last
+    // three input rows of this run: a block convolved in several runs gives the rows of one run over all of it.
+    // Rows are replaced from the last one back, so a row's three predecessors are still inputs when it is
+    // computed. A thread keeps a copy of the three rows before its range, taken before any row is written.
+    // `projected` is the rows' dynamic taps (dynamic_taps() of the same rows), or null.
+    void run_rows(float* rows, size_t count, size_t width, const float* projected, std::vector<float>& history) const {
+        const bool input = projected != nullptr;
+        const size_t tap_width = width / dim * taps;
         if (history.empty()) history.resize((taps - 1) * width);
         // The original (pre-convolution) inputs are the state for future tokens.
         auto history_row = [&](long long t) {
             return t < 0 ? history.data() + static_cast<size_t>(t + static_cast<long long>(taps - 1)) * width
-                         : x[static_cast<size_t>(t)];
+                         : rows + static_cast<size_t>(t) * width;
         };
         std::vector<float> state((taps - 1) * width);
         for (size_t r = 0; r < taps - 1; ++r) {
@@ -260,11 +273,12 @@ struct Conv {
                             before.data() + (lag - 1) * width);
 #pragma omp barrier
             for (size_t t = end; t-- > begin;) {
-                float* dst = x[t];
+                float* dst = rows + t * width;
+                const float* row_taps = input ? projected + t * tap_width : nullptr;
                 // Lag 0 reads the row itself, before any other lag has been added to it.
                 if (input) {
                     for (size_t head = 0; head < width / dim; ++head) {
-                        const float delta = projected[t][head * taps];
+                        const float delta = row_taps[head * taps];
                         const size_t first = head * dim;
                         for (size_t j = first; j < first + dim; ++j) dst[j] += dst[j] * (weights[j] + delta);
                     }
@@ -272,11 +286,12 @@ struct Conv {
                     for (size_t j = 0; j < width; ++j) dst[j] += dst[j] * weights[j];
                 }
                 for (size_t lag = 1; lag < taps; ++lag) {
-                    const float* src = t >= begin + lag ? x[t - lag] : before.data() + (begin + lag - t - 1) * width;
+                    const float* src = t >= begin + lag ? rows + (t - lag) * width
+                                                        : before.data() + (begin + lag - t - 1) * width;
                     const float* weight = weights.data() + lag * width;
                     if (input) {
                         for (size_t head = 0; head < width / dim; ++head) {
-                            const float delta = projected[t][head * taps + lag];
+                            const float delta = row_taps[head * taps + lag];
                             const size_t first = head * dim;
                             for (size_t j = first; j < first + dim; ++j)
                                 dst[j] += src[j] * (weight[j] + delta);
@@ -289,7 +304,6 @@ struct Conv {
             }
         }
         history = std::move(state);
-        return x;
     }
 };
 
@@ -318,7 +332,8 @@ struct Controller {
     // device controller's size all take this path, so they agree with each other.
     void apply_wide(Rows& x, const Rows& message, float eps) const {
         // Eight rows against a weight row at a time: a block reads the 2.4 MB of weights once for every eight
-        // rows, not for every row. Each (row, weight row) dot is the one a single row computes.
+        // rows, not for every row. Each (row, weight row) dot is the one a single row computes. (Groups of 32
+        // measured the same.)
         constexpr size_t group = 8;
         const size_t count = x.count();
         const long long groups = static_cast<long long>((count + group - 1) / group);
@@ -809,12 +824,15 @@ struct Layer {
             if (group_count > 1) stage_up(1);
             projector->wait_grouped();
             if (group_count > 1) projector->start_grouped(false, 1);
+            // While gate/up(g + 1) is on the device the host packs down(g) and gate/up(g + 2); while down(g) is, it
+            // adds down(g - 1) into the token rows. The gate/up launch is the longer one, so it takes the two packs
+            // (they were split one to each launch, which left the device waiting on the shorter).
             for (size_t g = 0; g < group_count; ++g) {
                 finish_up(g);
+                if (g + 2 < group_count) stage_up(g + 2);
                 projector->wait_grouped();  // gate/up(g + 1), when there is one
                 projector->start_grouped(true, g & 1);
                 if (g) finish_down(g - 1);
-                if (g + 2 < group_count) stage_up(g + 2);
                 projector->wait_grouped();
                 if (g + 2 < group_count) projector->start_grouped(false, g & 1);
             }
@@ -963,15 +981,13 @@ const KvQuant& kv_quant_override() {
 // step is the block's peak over the largest code. Value rows at 4 bits or fewer take the step with the least
 // squared error instead (down to 0.4 of that one): at 16K it halved their cost (mean KL 0.0177 to 0.0083 with K
 // at 8 bits). The same fit on key rows doubled theirs (0.0051 to 0.0111), so keys keep the peak step.
-void encode_kv(const Rows& rows, std::vector<uint16_t>& out, std::vector<uint16_t>& scales, int bits, size_t block,
-               bool values) {
-    out.resize(rows.data.size());
-    scales.clear();
+// `count` values at `data` into `out`, and their block scales into `scales` when the cache is quantized.
+void encode_kv_values(const float* data, size_t count, uint16_t* out, uint16_t* scales, int bits, size_t block,
+                      bool values) {
     if (!bits) {
-        std::transform(rows.data.begin(), rows.data.end(), out.begin(), f32_to_bf16);
+        std::transform(data, data + count, out, f32_to_bf16);
         return;
     }
-    scales.resize(rows.data.size() / block);
     const float top = static_cast<float>((1 << (bits - 1)) - 1);
     // Test-only: INKLING2_TEST_KV_FIT=0 keeps the peak step everywhere, 1 fits key rows too.
     static const int fit_mode = [] {
@@ -979,12 +995,12 @@ void encode_kv(const Rows& rows, std::vector<uint16_t>& out, std::vector<uint16_
         return text ? std::atoi(text) : -1;
     }();
     const bool fit = bits <= 4 && fit_mode != 0 && (values || fit_mode == 1);
-    const long long blocks = static_cast<long long>(rows.data.size() / block);
+    const long long blocks = static_cast<long long>(count / block);
     // Blocks are independent; a prefill block has thousands of them.
 #pragma omp parallel for schedule(static) if (blocks >= 2048)
     for (long long index = 0; index < blocks; ++index) {
         const size_t at = static_cast<size_t>(index) * block;
-        const float* x = rows.data.data() + at;
+        const float* x = data + at;
         float peak = 0;
         for (size_t j = 0; j < block; ++j) peak = std::max(peak, std::fabs(x[j]));
         uint16_t packed = f32_to_bf16(peak / top);
@@ -1012,6 +1028,14 @@ void encode_kv(const Rows& rows, std::vector<uint16_t>& out, std::vector<uint16_
             out[at + j] = f32_to_bf16(
                 scale > 0 ? std::clamp(std::nearbyint(x[j] / scale), -top, top) * scale : 0.0f);
     }
+}
+
+void encode_kv(const Rows& rows, std::vector<uint16_t>& out, std::vector<uint16_t>& scales, int bits, size_t block,
+               bool values) {
+    out.resize(rows.data.size());
+    scales.clear();
+    if (bits) scales.resize(rows.data.size() / block);
+    encode_kv_values(rows.data.data(), rows.data.size(), out.data(), scales.data(), bits, block, values);
 }
 
 }  // namespace
@@ -1151,7 +1175,7 @@ struct Inkling2Host::Impl {
             } else {
                 // A block's rows are copied on the threads; the controller and the norm work on the copy.
                 const Rows& source = inputs[l.sliding ? 0 : n];
-                u = Rows(source.count(), source.width);
+                u = Rows(source.count(), source.width, Rows::Raw{});
                 const long long rows = static_cast<long long>(source.count());
 #pragma omp parallel for schedule(static) if (rows >= 64)
                 for (long long row = 0; row < rows; ++row)
@@ -1166,16 +1190,39 @@ struct Inkling2Host::Impl {
         const Rows q_input = normalized_input(0);
         Rows q, k, v, r, sinks, gate;
         bool projected_inputs = dense;
+        // The clip, the temperature and the value norm of rows [first, first + rows).
+        const auto finish_rows = [&](size_t first, size_t rows) {
+            const long long post_rows = static_cast<long long>(rows);
+#pragma omp parallel for schedule(static) if (post_rows >= 64)
+            for (long long post_row = 0; post_row < post_rows; ++post_row) {
+                const size_t t = first + static_cast<size_t>(post_row);
+                const float tau = l.sliding ? 1.0f :
+                    1.0f + alpha * std::log(std::max(1.0f, static_cast<float>(pos + t + 1) / log_floor));
+                for (size_t h = 0; h < heads; ++h) {
+                    clip(q[t] + h * dim, dim, qk_clip, l.q_clip.data() + h * dim);
+                    clip(r[t] + h * rel_dim, rel_dim, rel_clip, l.rel_clip.data() + h * rel_dim);
+                    for (size_t j = 0; j < dim; ++j) q[t][h * dim + j] *= tau;
+                    for (size_t j = 0; j < rel_dim; ++j) r[t][h * rel_dim + j] *= tau;
+                }
+                for (size_t h = 0; h < kv_heads; ++h) {
+                    clip(k[t] + h * dim, dim, qk_clip);
+                    rms(v[t] + h * dim, dim, eps);
+                }
+            }
+        };
+        // Set when the projector ran the per-row work above behind its launches.
+        bool rows_finished = false;
         if (dense) {
             const size_t count = x.count();
             const Rows k_input = shared_input ? Rows{} : normalized_input(1);
             const Rows v_input = shared_input ? Rows{} : normalized_input(2);
-            q = Rows(count, q_width);
-            k = Rows(count, kv_width);
-            v = Rows(count, kv_width);
-            r = Rows(count, heads * rel_dim);
-            sinks = Rows(count, heads);
-            gate = Rows(count, q_width);
+            // The projections write every value.
+            q = Rows(count, q_width, Rows::Raw{});
+            k = Rows(count, kv_width, Rows::Raw{});
+            v = Rows(count, kv_width, Rows::Raw{});
+            r = Rows(count, heads * rel_dim, Rows::Raw{});
+            sinks = Rows(count, heads, Rows::Raw{});
+            gate = Rows(count, q_width, Rows::Raw{});
             const float* q_data = q_input.data.data();
             const std::array<const float*, 3> normalized{q_data,
                 shared_input ? q_data : k_input.data.data(), shared_input ? q_data : v_input.data.data()};
@@ -1209,12 +1256,38 @@ struct Inkling2Host::Impl {
                         sources[leg] = coarse[shared_input ? 0 : leg].data.data();
                     }
                 }
+                // A prefill chunk: the projector hands back the rows of each of its launches while the next one is
+                // on the device, and the host convolves, clips and quantizes them then. The convolution carries its
+                // history from one run of rows to the next, so the rows are those of one pass over the chunk.
+                Rows k_taps, v_taps;  // read by the row work during the projection below
+                if (!verify && count > attention_block) {
+                    k_taps = l.conv[0].dynamic_taps(l.sliding ? nullptr : &k_input);
+                    v_taps = l.conv[1].dynamic_taps(l.sliding ? nullptr : &v_input);
+                    next.key.resize(count * kv_width);
+                    next.value.resize(count * kv_width);
+                    next.key_scale.assign(kv.key_bits ? count * kv_width / kv.block : 0, 0);
+                    next.value_scale.assign(kv.value_bits ? count * kv_width / kv.block : 0, 0);
+                    rows_finished = expert_projector->after_dense_rows([&](size_t first, size_t rows) {
+                        l.conv[0].run_rows(k[first], rows, kv_width, l.sliding ? nullptr : k_taps[first], next.conv[0]);
+                        l.conv[1].run_rows(v[first], rows, kv_width, l.sliding ? nullptr : v_taps[first], next.conv[1]);
+                        finish_rows(first, rows);
+                        const size_t scale_at = first * kv_width / kv.block;
+                        encode_kv_values(k[first], rows * kv_width, next.key.data() + first * kv_width,
+                                         kv.key_bits ? next.key_scale.data() + scale_at : nullptr, kv.key_bits, kv.block,
+                                         false);
+                        encode_kv_values(v[first], rows * kv_width, next.value.data() + first * kv_width,
+                                         kv.value_bits ? next.value_scale.data() + scale_at : nullptr, kv.value_bits,
+                                         kv.block, true);
+                    });
+                }
                 if (!expert_projector->project_attention_inputs(file, i, count, sources,
                         {q.data.data(), k.data.data(), v.data.data(), r.data.data(), sinks.data.data(), gate.data.data()}))
                     fail("dense attention input projection is unavailable");
             }
-            k = l.conv[0].run(std::move(k), l.sliding ? nullptr : &k_input, next.conv[0], tape(0));
-            v = l.conv[1].run(std::move(v), l.sliding ? nullptr : &v_input, next.conv[1], tape(1));
+            if (!rows_finished) {
+                k = l.conv[0].run(std::move(k), l.sliding ? nullptr : &k_input, next.conv[0], tape(0));
+                v = l.conv[1].run(std::move(v), l.sliding ? nullptr : &v_input, next.conv[1], tape(1));
+            }
         } else {
             const Rows k_input = shared_input ? Rows{} : normalized_input(1);
             const Rows v_input = shared_input ? Rows{} : normalized_input(2);
@@ -1231,25 +1304,11 @@ struct Inkling2Host::Impl {
             k = l.conv[0].run(std::move(k), l.sliding ? nullptr : &k_source, next.conv[0], tape(0));
             v = l.conv[1].run(std::move(v), l.sliding ? nullptr : &v_source, next.conv[1], tape(1));
         }
-        const long long post_rows = static_cast<long long>(x.count());
-#pragma omp parallel for schedule(static) if (post_rows >= 64)
-        for (long long post_row = 0; post_row < post_rows; ++post_row) {
-            const size_t t = static_cast<size_t>(post_row);
-            const float tau = l.sliding ? 1.0f :
-                1.0f + alpha * std::log(std::max(1.0f, static_cast<float>(pos + t + 1) / log_floor));
-            for (size_t h = 0; h < heads; ++h) {
-                clip(q[t] + h * dim, dim, qk_clip, l.q_clip.data() + h * dim);
-                clip(r[t] + h * rel_dim, rel_dim, rel_clip, l.rel_clip.data() + h * rel_dim);
-                for (size_t j = 0; j < dim; ++j) q[t][h * dim + j] *= tau;
-                for (size_t j = 0; j < rel_dim; ++j) r[t][h * rel_dim + j] *= tau;
-            }
-            for (size_t h = 0; h < kv_heads; ++h) {
-                clip(k[t] + h * dim, dim, qk_clip);
-                rms(v[t] + h * dim, dim, eps);
-            }
+        if (!rows_finished) {
+            finish_rows(0, x.count());
+            encode_kv(k, next.key, next.key_scale, kv.key_bits, kv.block, false);
+            encode_kv(v, next.value, next.value_scale, kv.value_bits, kv.block, true);
         }
-        encode_kv(k, next.key, next.key_scale, kv.key_bits, kv.block, false);
-        encode_kv(v, next.value, next.value_scale, kv.value_bits, kv.block, true);
         if (!projected_inputs) sinks = host_projection(l.sink, q_input);
         Rows a;
         if (expert_projector) {
@@ -1258,17 +1317,35 @@ struct Inkling2Host::Impl {
             // prefill call would have built; the chunk commits the same rows again at its end.
             const size_t step = !verify && x.count() > attention_block ? attention_block : x.count();
             const bool iq4 = l.gate_up.file->tensor(l.gate_up.name).type == GgufFile::Type::IQ4_NL;
-            for (size_t t = 0; t < x.count(); t += step) {
+            // Block t's view; the keys of the block before it go into the visit's cache first.
+            const auto view_at = [&](size_t t) {
                 const size_t rows = std::min(step, x.count() - t);
                 if (t) publish_keys(visit, next, l.sliding ? std::min(window, capacity) : 0, t - step, step);
-                auto part = expert_projector->project_attention({i, pos + t, rows, state.ring, l.sliding ? window : 0,
+                return Inkling2AttentionView{i, pos + t, rows, state.ring, l.sliding ? window : 0,
                     q[t], r[t], sinks[t], l.rel_bias.data(),
                     state.key.data(), state.value.data(), next.key.data() + t * kv_width,
                     next.value.data() + t * kv_width, iq4, visit, sequence,
                     &state.key, state.key.can_retire_keys() ? CachedKvRows::retire_key_rows : nullptr,
                     kv_scales ? state.key_scale.data() : nullptr, kv_scales ? state.value_scale.data() : nullptr,
                     kv_scales ? next.key_scale.data() + t * kv_scale_width : nullptr,
-                    kv_scales ? next.value_scale.data() + t * kv_scale_width : nullptr});
+                    kv_scales ? next.value_scale.data() + t * kv_scale_width : nullptr};
+            };
+            // A chunk's blocks in one call where the projector overlaps their packing with the launches.
+            bool blocks_done = false;
+            if (step != x.count()) {
+                Rows all(x.count(), q_width, Rows::Raw{});
+                blocks_done = expert_projector->project_attention_blocks(
+                    (x.count() + step - 1) / step, [&](size_t b) { return view_at(b * step); },
+                    [&](size_t b, std::vector<float>&& part) {
+                        const size_t rows = std::min(step, x.count() - b * step);
+                        if (part.size() != rows * q_width) fail("chunked prefill needs attention on the NPU for every block");
+                        std::copy(part.begin(), part.end(), all[b * step]);
+                    });
+                if (blocks_done) a = std::move(all);
+            }
+            for (size_t t = 0; t < x.count() && !blocks_done; t += step) {
+                const size_t rows = std::min(step, x.count() - t);
+                auto part = expert_projector->project_attention(view_at(t));
                 if (step == x.count()) {
                     a.data = std::move(part);
                     break;
@@ -1290,7 +1367,7 @@ struct Inkling2Host::Impl {
         for (long long j = 0; j < gated; ++j) a.data[j] *= sigmoid(gate.data[j]);
         Rows attention_output;
         if (dense) {
-            attention_output = Rows(x.count(), hidden);
+            attention_output = Rows(x.count(), hidden, Rows::Raw{});
             const size_t batch = match_singleton ? expert_projector->singleton_rows() : 0;
             if (batch > 1) {
                 for (size_t t = 0; t < x.count(); t += batch)
@@ -1476,6 +1553,7 @@ struct Inkling2Host::Impl {
 
     std::vector<float> append_rows(Rows x, bool want_logits, const VisitObserver& observe, bool verify,
                                    std::vector<float>* draft_features) {
+        const inkling2_cpu::row_pool::Release release_arrays;
         const size_t count = x.count();
         if (count == 1 || verify) pad_context();
         constexpr std::array<size_t, 3> tap_visits{5, 23, 41};

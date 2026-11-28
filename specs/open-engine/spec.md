@@ -6355,6 +6355,19 @@ the whole Q8 head.
 `INKLING2_POLL_US=<microseconds>` (off by default) makes a launch's wait sleep for the stream's usual duration
 less that margin and then poll the command's state before the blocking wait; the results are the same.
 
+A prefill chunk longer than an attention block overlaps host work with its launches, with the same bits as the
+serial order. `after_dense_rows(work)` hands the projector the row work of the next attention input projection:
+the projector encodes a launch's activations into a second pair of buffers while the launch before it is on the
+device and calls `work(first, rows)` on a launch's rows (the K and V convolutions with their history carried
+from run to run, the clip, the K/V quantization) once the next has started. `project_attention_blocks(blocks,
+view_of, done)` takes a chunk's attention blocks in one call: a sliding-window block is packed into a second set
+of query, K/V and output buffers while the block before it runs (`view_of(b)` publishes block b - 1's keys
+first, as the per-block loop does); a full-attention block or one the near kernel does not take goes through
+`project_attention()` alone. `INKLING2_TEST_NEAR_SERIAL` keeps the per-block loop. During a pass over a chunk,
+row arrays of a megabyte or more are recycled (`inkling2_cpu::row_pool`), and `Rows::Raw` marks an array whose
+every value is written before it is read, which is then not cleared; the pool is emptied when the pass ends.
+An expert's weight plane is packed for the device by band on the host threads.
+
 A singleton dense stream may read fewer than the array's eight columns: the reader takes the stream's count of
 weight transfers as its columns and then places the projection's output tiles a column at a time, so the tiles it
 does not compute are whole columns. The output projection (24 tiles) is built on six columns

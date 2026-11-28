@@ -6468,8 +6468,8 @@ the memtile and replayed from there (29 KB a row; the replay is what an ObjectFi
 ### Speed program: the round as a whole (2026-11-28)
 
 The bridge and bundle of the round (`prof-p2`, K4/V4 with the six-column output stream and the screening head)
-against those before it (`prof-e2`, the near-v3 bundle), alternating, 16 host threads as Phlegm uses, the GPU at
-99-100% throughout (`gates/round-p2`, `gates/idle-p2`; the second name was a hope, the GPU job's gap had closed):
+against those before it (`prof-e2`, the near-v3 bundle), alternating, six host threads (the runs were meant to
+have Phlegm's 16 and did not: see "the thread count of these runs" below), the GPU at 99-100% throughout (`gates/round-p2`, `gates/idle-p2`; the second name was a hope, the GPU job's gap had closed):
 
 | | Before | After |
 | --- | ---: | ---: |
@@ -6587,7 +6587,7 @@ mostly the pair lookup, 32 table reads a sub-tile.
 **96 rows a slot.** A core's sum tile grows to 36.9 KB, which fits beside the frame queues. Standalone
 (`bfp-expert/test-iq4-*`, 44 runs each, best / median ms a launch, a GPU job running): gate and up 1.09 / 1.20 for
 512 rows before, 1.28-1.29 / 1.45-1.48 for 768 rows now (0.86-0.98 per 512 rows); down 0.63 / 0.72 against
-0.72 / 0.81 (0.48-0.54 per 512). In the engine at 8K (`gates/rows96`, bridge `prof-r2`, 16 threads, GPU at 99%),
+0.72 / 0.81 (0.48-0.54 per 512). In the engine at 8K (`gates/rows96`, bridge `prof-r2`, six host threads, GPU at 99%),
 the bits are equal (prefill logits and the decode rows after them, at 4,096- and 8,192-token chunks):
 
 | | 64 rows | 96 rows |
@@ -6616,7 +6616,7 @@ after every loop): `GOMP_SPINCOUNT` 30,000 and 300,000 against the default gave 
 divisions by the run-time tile size, for 432 blocks a routed row.
 
 One run of that test fell in a gap between GPU jobs and is the first prefill figure of the 96-row bundle
-without one (`gates/spincount/p-none-1`, 8K, 4,096-token chunks, 16 threads): **208.6 tok/s**, a block of
+without one (`gates/spincount/p-none-1`, 8K, 4,096-token chunks, six host threads): **208.6 tok/s**, a block of
 1,227 ms per 256 tokens (experts 393 with 126 of device wait, attention 338, convolutions 93, controllers 90,
 depth mix 56), and 152.9 ms a token over the 24 decode steps after it.
 
@@ -6635,6 +6635,90 @@ margin and then polls the command's state, to meet a completion awake. Decode wi
 against the blocking wait, three rounds with a GPU job running: 220.4 / 220.4 / 221.9 and 164.2 / 223.3 / 220.5
 against 217.1 / 217.3 / 179.3 ms a token (the two short ones are gaps in the GPU's load). No gain to see under
 this load; whether an idle machine's deeper sleep states change that is open.
+
+### Speed program: the host's time measured by sampling, and host work behind the launches (2026-11-28)
+
+**The thread count of these runs.** Every comparison of this plan's speed program up to here ran with six host
+threads, not Phlegm's 16. `dump.sh` was given `DUMP_THREADS=16` in its environment, and `npu-run.sh` starts the
+run as a transient service that does not inherit the caller's environment; `result.json` recorded `threads: 6`
+all along. The setting now goes in the tool's `VAR=VALUE` arguments, and the tables print the recorded count.
+On the bridge of this section (`gates/threads`, 8K, 4,096-token chunks, GPU at 92-100%): 168 tok/s with 6 threads,
+183 with 12, 184 with 16, 189 with 24. `phlegm bench` had been run with `--threads 6` as well; Phlegm's default
+on this machine is 16.
+
+**A sampler.** `perf` is not installed and `ptrace` is limited to descendants, so the profile comes from a
+preloaded library (`.plans/inkling2-tools/sampler/`: `SIGPROF` on a timer, a 16-frame `backtrace`, samples in a
+file-backed map so a killed bridge keeps them; `addr2line -i` on a bridge built with `-g`). Two modes: process
+CPU time (which thread works on what) and wall time of the main thread (where the chunk's time goes, blocked or
+not). The stage timers could not show three things that the wall samples did, for the steady 4,096-token chunk
+at 8K with 16 threads (21.8 s, `gates/sample`):
+
+| Main thread, wall | Share |
+| --- | ---: |
+| The convolutions' dynamic tap projection (a Q8 matrix, 2,304 to 32, for every row) | 8.9% |
+| Clearing and mapping the chunk's row arrays (38-50 MB each, several a visit) | 7.6% |
+| Waiting on a launch | 32% (experts 11.9, full-attention blocks 13.0, sliding blocks 4.8, dense 2.4) |
+| Inside a parallel loop | 37% |
+| Waiting for the thread team | 9.3% |
+
+The tap projection took the general path of `Projection::apply`: one thread, a scalar dot. It now goes four rows
+at a time through the SSE dot that keeps the scalar sum order (as F32 matrices already did) and on the threads.
+The row arrays come from a pool for the length of a pass over a chunk, and the arrays whose every value is
+written are not cleared; the pool is emptied when the pass ends (17.5 GiB after an 8K prefill against 17.8).
+
+**Host work behind the launches.** Three stages now pack or finish rows while a launch is on the device:
+
+- Attention input projection: a launch's activations are encoded into a second pair of buffers while the
+  launch before it runs, and its rows are copied out, convolved (K and V, with the convolution's history
+  carried from run to run), clipped and quantized into the K/V cache rows while the next one runs
+  (`Inkling2ExpertProjector::after_dense_rows`). The output projection gets the same two buffer pairs.
+- Sliding-window attention: a chunk's blocks go to the projector in one call
+  (`project_attention_blocks`); block b + 1 is packed into a second set of query, K/V and output buffers
+  while block b runs, and b is merged and normalized after b + 1 has started. Full-attention blocks with older
+  keys (several launches, two kernels) still run one by one.
+- Experts: the next gate/up operand is packed while a gate/up launch runs, not while a down launch runs (the
+  down launches are the short ones).
+
+The first prefill of a process packs each expert's weight plane into the device layout once: 23.5 s of the first
+4,096-token chunk, on one thread. The bands of a plane now pack on the threads (6.1 s).
+
+Same load, alternating, 16 host threads, K4/V4 bundle with 96-row slots (`bundle-r6`), 8K with 4,096-token
+chunks, GPU at 87-90% (`gates/ab-s2-y2`, `gates/phaseGY.log`); per 256 tokens of the steady chunk:
+
+| | Before (`e99de84`) | After |
+| --- | ---: | ---: |
+| Steady prefill, tok/s | 182.3 / 183.1 | 232.1 / 231.6 |
+| 8K prefill from a fresh process, s | 65.4 / 64.8 | 40.0 / 39.5 |
+| Block, ms | 1,404 / 1,398 | 1,103 / 1,105 |
+| Attention | 400 / 397 | 360 (blocks that run alone 206; the rest overlapped) |
+| Convolutions and their taps | 110 / 113 | 12 (5.6 + 6.8) |
+| Experts | 442 / 433 | 413 / 410 |
+| Depth mix | 60 / 59 | 46 / 44 |
+| Dense input and output | 114 + 52 | 99 + 38 (the input stage now holds the convolutions, clip and quantization) |
+| Memory after the prefill, GiB | 17.8 | 17.5 |
+
+The prefill logits and the decode rows after them are bit-equal to the bridge before (8K: 8 of 8 rows; 2K: 72 of
+72), partial accept is 30 of 30 on the BF16 and the K4/V4 bundle, and decode is unchanged (172 ms a token under
+this load). A 2,048-token prefill from a fresh process went from 33.2-33.5 s to 14.8-15.0 s.
+
+What the steady chunk is made of now (17.6 s for 4,096 tokens, the same run): experts 6.6 s (4,978 launches, 6.0 s
+with one in flight, 2.7 s of it blocked), attention 5.8 s (full-attention blocks 3.3 s: 96 older-key launches of
+14.2 ms and 368 near launches of 3.5 ms; the 672 overlapped sliding blocks 2.5 s), dense projections 2.2 s,
+controllers 1.1 s, depth mix 0.7 s, router 0.26 s, gate 0.19 s. The device's own time is about two thirds of it:
+5.3 s of expert launches at their standalone 1.36 + 0.77 ms a pair, 4.6 s of attention launches, about 1 s of
+dense launches. With no host time at all this chunk would take about 11 s (370 tok/s at 8K under this load), so
+the host stages are no longer where a factor of two is: the two device stages are, and the six full-attention
+visits (of 48) are a fifth of the chunk at 8K and grow with the context.
+
+Tried and dropped in this step:
+
+- `GOMP_SPINCOUNT` at 16 threads, with the passive wait policy Phlegm sets (`gates/spin16`): none 232.4 / 237.7
+  tok/s, 3,000 228.7 / 232.5, 30,000 223.5 / 227.5, 300,000 203.7 / 209.4. Spinning threads make the launches'
+  waits longer (the expert wait 168 to 263 ms per 256 tokens). The six-thread result recorded above (a small
+  gain) does not carry over.
+- The large buffer syncs split over the threads (a sync is a cache-line flush loop; 0.6 s a chunk for the
+  experts' sums): correct and no faster (231 against 233-235 tok/s), taken out.
+- Controller groups of 32 rows against a weight row in place of eight: the same.
 
 ## Rebuild the v11 kernel bundle
 

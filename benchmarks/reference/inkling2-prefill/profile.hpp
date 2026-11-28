@@ -16,7 +16,7 @@ enum Part {
     attention_old_prepare, attention_old_upload, attention_old_dispatch_4k, attention_old_dispatch_16k,
     attention_old_merge, attention_near_prepare, attention_near_dispatch, attention_near_merge,
     dense_host_input, dense_host_output, attention_kv_sync, dispatch_configure, dispatch_wait, dispatch_readback,
-    expert_flight, expert_idle,
+    expert_flight, expert_idle, attention_blocks, attention_blocks_wait, conv_taps,
     count
 };
 inline constexpr const char* names[] = {
@@ -30,7 +30,7 @@ inline constexpr const char* names[] = {
     "attention_old_prepare", "attention_old_upload", "attention_old_dispatch_4k", "attention_old_dispatch_16k",
     "attention_old_merge", "attention_near_prepare", "attention_near_dispatch", "attention_near_merge",
     "dense_host_input", "dense_host_output", "attention_kv_sync", "dispatch_configure", "dispatch_wait",
-    "dispatch_readback", "expert_flight", "expert_idle"
+    "dispatch_readback", "expert_flight", "expert_idle", "attention_blocks", "attention_blocks_wait", "conv_taps"
 };
 static_assert(sizeof(names) / sizeof(names[0]) == count);
 inline thread_local std::array<double, count> ms{};

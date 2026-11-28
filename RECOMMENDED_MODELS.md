@@ -118,6 +118,12 @@ Audit: `spec.md` OPEN-FAMILY-GPTOSS, "Production bar: gpt-oss:20b" (2026-11-21).
   (a 4-bit plane of the Q8 head on the NPU, the 1,024 largest logits from the GGUF rows in FP32). KL against
   llama.cpp 0.0015 (BF16 K/V) and partial accept 30 of 30 after the round. Figures and what is left:
   [speed program](specs/open-engine/plans/inkling2-mini-production-bar.md#speed-program-within-20-of-artlite-goal-set-2026-11-27-evening).
+- 2026-11-28 (Linux), later: 96-row expert slots with a cheaper on-core weight conversion; host work packed and
+  finished behind the dense, attention and expert launches; a sampled host profile, which found a one-thread
+  projection and the clearing of chunk arrays; the experts' weight planes packed on the threads. Prefill at 8K
+  with a GPU job running: 232 tok/s against 183 before the step (bit-equal), 40 s against 65 s for the first 8K of
+  a process. The earlier comparisons of the program ran with six host threads, not 16.
+  [Sampling and overlap](specs/open-engine/plans/inkling2-mini-production-bar.md#speed-program-the-hosts-time-measured-by-sampling-and-host-work-behind-the-launches-2026-11-28).
 - IQ4_NL and Q8_0 experts run on the NPU during block prefill and decode, alongside the Q8 logits head.
   The version-4 five-token block followed by NPU decode matched 64 llama.cpp greedy IDs on the Ryzen AI 9 HX PRO 370.
   Sharing the expert layout cut measured bridge NPU memory from 32.70 to 15.54 GiB at short context.

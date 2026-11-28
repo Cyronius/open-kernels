@@ -92,6 +92,13 @@ public:
     virtual bool project_attention_inputs(const GgufFile&, size_t, size_t, const std::array<const float*, 3>&,
                                           const Inkling2AttentionProjections&) { return false; }
     virtual bool project_attention_output(const GgufFile&, size_t, size_t, const float*, float*) { return false; }
+    // Row work for the next project_attention_inputs(): `work(first, rows)` runs once for each run of rows whose
+    // projections are in the host's arrays, in order and covering every row, while the projector's following
+    // launch is on the device. False (and the work dropped) when the projector does not do this.
+    virtual bool after_dense_rows(std::function<void(size_t, size_t)> work) {
+        (void)work;
+        return false;
+    }
     // Runs `work` once on the calling thread while the projector's next launch is on the device (after its start,
     // before its wait): the host uses it to read the weights of its next stages into the cache. It must not
     // depend on that launch or call the projector. A projector without launches drops it.
@@ -121,6 +128,12 @@ public:
     // Returns token-major attention rows, or an empty vector for the host route.
     virtual void reset_attention_cache(uint64_t) noexcept {}
     virtual std::vector<float> project_attention(const Inkling2AttentionView&) { return {}; }
+    // The attention blocks of a prefill chunk in one call, so that a projector can pack block b + 1 while block b
+    // is on the device. `view_of(b)` gives block b's view (the host publishes block b - 1's keys in it) and is
+    // called once for each block in order; `done(b, rows)` takes block b's token-major attention rows. False
+    // before any callback selects project_attention() for each block.
+    virtual bool project_attention_blocks(size_t, const std::function<Inkling2AttentionView(size_t)>&,
+                                          const std::function<void(size_t, std::vector<float>&&)>&) { return false; }
     // Project the final normalized row. An empty return selects the host head.
     virtual std::vector<float> project_logits(const GgufFile&, const float*) { return {}; }
     // Two consecutive normalized rows. An empty return selects the single-row path.
