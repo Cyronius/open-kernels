@@ -7013,19 +7013,29 @@ So a set change inside one context is 0.85-1.25 ms where a context entry is abou
 in one ELF, its entries would cost about 4 ms where they cost about 16 under this load: about 0.5 s of a chunk,
 which at 1,024 tokens is the size of the gap to the target.
 
-What that needs, none of it built:
+Two more probes on the same day settle the two open points of the mechanism:
 
-1. **The expert streams without per-launch patches.** The engine re-points each slot's weight fill by rewriting
-   one word of the instruction buffer, and an ELF kernel's control code cannot be rewritten. Candidates: a slot's
-   weights as its own sub-buffer argument (eight weight arguments and one for activations and sums; the argument
-   limit of this stack is not known), or the launch's eight experts copied to a staging buffer (24 MB a gate/up
-   launch on the host).
+- **Real data is right after every set change.** A second ELF with the dense set and the two-frame IQ4_NL
+  gate/up stream, the expert fixture's weights and activations (`elf-probe2/probe.log`): four rounds of configure
+  dense, launch, configure experts (1.09-1.23 ms for 545 KB), two expert launches; all eight sum buffers are the
+  reference's bytes.
+- **The expert streams need no per-launch patch.** The engine re-points each slot's weight fill by rewriting
+  one word of the instruction buffer, which an ELF kernel's control code does not allow. With
+  `INKLING2_COMPACT_SLOT_WEIGHTS=1` the stream's sequence takes a slot's weights as an argument of its own (ten
+  buffer arguments), and the host passes sub-buffers of the pool: byte-equal sums in every launch, and eight
+  sub-buffers cost 8 us to make (`elf-probe3/probe.log`). Ten arguments are accepted on this stack.
+
+What is left is the build-out:
+
+1. **The bundle carries the ELF**: the recipe composes the prefill sets (dense with its four streams, near
+   attention, older-key attention, the IQ4_NL and Q8_0 expert legs in their slot-argument form) and the manifest
+   names it (writer and reader in one commit).
 2. **The engine on ELF kernels**: one context for the prefill sets, kernels by name, a configure kernel when
    the set changes (the two variants alternated, as `compose_elf.py` explains), the classic contexts kept for
    decode and as the fallback; the bundle carries the ELF and the manifest says so (writer and reader in one
    commit).
-3. **Results after a configure checked on real data**, not only completion, and what happens when another
-   process's context runs in between.
+3. **What happens when another process's context runs in between** two launches of a set (the array is then
+   back at the context's empty image), and a full-model check that the ELF route gives the classic route's bits.
 
 ## Rebuild the v11 kernel bundle
 

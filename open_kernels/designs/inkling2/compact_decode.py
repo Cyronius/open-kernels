@@ -28,7 +28,7 @@ def compact_decode(w: In, x: In, y: Out, *,
                    token_rows: CompileTime[int] = 4, split_scale: CompileTime[bool] = False,
                    moe: CompileTime[bool] = False, int_sums: CompileTime[bool] = False,
                    bfp: CompileTime[bool] = False, pass_frames: CompileTime[int] = 1,
-                   source_hash: CompileTime[int] = 0):
+                   slot_weights: CompileTime[bool] = False, source_hash: CompileTime[int] = 0):
     if moe:
         # Gate/up, SiTU and down of 16 rows per slot in one launch; the down leg sets the band geometry.
         if rows != 4 or token_rows != 16:
@@ -294,7 +294,31 @@ def compact_decode(w: In, x: In, y: Out, *,
                 [0, tile_b, b_bytes // rows, 1]), group=group)
         group.finish()
 
-    if moe:
+    def slot_sequence(w0, w1, w2, w3, w4, w5, w6, w7, activations, output, ap, bp, cp):
+        # A slot's weights as an argument of its own: the host passes the expert's plane (a sub-buffer of the
+        # pool), and the control code needs no rewriting from launch to launch, as an ELF kernel requires.
+        for chunks in rtps:
+            chunks[0] = tiles_k // pass_frames
+            chunks[1] = 0
+        group = TaskGroup()
+        for slot, plane in enumerate((w0, w1, w2, w3, w4, w5, w6, w7)):
+            cp[slot].drain(output, tap=TensorAccessPattern(
+                (SLOTS, c_elems), slot * c_elems, [1, 1, c_elems // 256, 256], [0, 0, 256, 1]),
+                wait=True, group=group)
+            ap[slot].fill(activations, tap=TensorAccessPattern(
+                (SLOTS, a_bytes), slot * a_bytes, [bands, 1, tiles_k, tile_a], [0, 0, tile_a, 1]),
+                group=group)
+            bp[slot].fill(plane, tap=TensorAccessPattern(
+                (1, b_bytes), 0, [1, bands * tiles_k, rows, tile_b],
+                [0, tile_b, b_bytes // rows, 1]), group=group)
+        group.finish()
+
+    if slot_weights:
+        if moe or SLOTS != 8:
+            raise ValueError("slot weight arguments are for the plain legs of eight slots")
+        runtime = Runtime(slot_sequence, [byte_type(b_bytes)] * SLOTS + [
+            byte_type(SLOTS * a_bytes), float_type(SLOTS * c_elems), a_prods, b_prods, c_conss])
+    elif moe:
         runtime = Runtime(fused_sequence, [byte_type(SLOTS * up_bytes), byte_type(SLOTS * x_bytes),
                                            byte_type(SLOTS * b_bytes), float_type(out_elems), a_prods, b_prods, c_conss])
     else:
@@ -314,6 +338,7 @@ SPECIALIZE = {
     "int_sums": os.environ.get("INKLING2_COMPACT_INT_SUMS", "0") == "1",
     "bfp": os.environ.get("INKLING2_COMPACT_BFP", "0") == "1",
     "pass_frames": int(os.environ.get("INKLING2_COMPACT_BFP_PASS", 1)),
+    "slot_weights": os.environ.get("INKLING2_COMPACT_SLOT_WEIGHTS", "0") == "1",
     "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + IQ4_NL_PAIRS.tobytes()
                                       + os.environ.get("INKLING2_IQ4_PAIR_LUT", "1").encode()
                                       + b"".join((HERE / name).read_bytes() for name in (
