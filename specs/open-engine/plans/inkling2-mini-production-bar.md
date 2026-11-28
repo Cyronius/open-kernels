@@ -6887,6 +6887,12 @@ Tried in the report and not built, or built and dropped:
 - The decode projection's column loop unrolled by two: two bodies one after the other, 114 + 111 bundles.
 - The near kernel's QK loop unrolled by two or four dims: 72 and 140 bundles a step against 15 for one dim.
 
+- The near kernel's softmax a key a step (the even keys' loop, then the odd keys'): 182 and 177 bundles a key
+  against 135 for the two together. The exponential is one long chain, and two of them share a step's cycles;
+  with two in a step, 94 of its 270 bundles hold a reload from the stack and 34 a spill (the constants of the
+  polynomial are accumulator-sized). The single-limb polynomial (`INKLING2_NEAR_EXP_PRECISE=0`) leaves the step
+  at 270 bundles, so its extra multiply-adds are not what the step waits for.
+
 The near kernel in the same report, bundles a 16-key chunk step of a core: the softmax about 2,350 (131 a key
 for the exponential, which is fp32 arithmetic in BF16 limbs), QK about 1,350, the relative bias about 890 (8
 bundles for each two dims of a key pair, at its floor), PV about 830. What is left there changes the
