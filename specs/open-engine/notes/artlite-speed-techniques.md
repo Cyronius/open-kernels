@@ -101,3 +101,7 @@ Do these in order. Each one is short. None needs a long NPU run.
 4. Count the bytes that decode streams for each token against the bytes of the same tensors in the GGUF, for each model. This sets the value of native format kernels.
 
 Do not carry ArtLite's speeds to our machines. Record each result in the model plan and add the lesson here.
+
+## Results
+
+- Check 3, 2026-11-28, Strix Halo, Linux, XRT 2.27 (Inkling 2 decode image, empty buffers, a GPU job running): the same stream as an ELF kernel and with an instruction buffer took 0.070 against 0.077 ms at best (0.088 against 0.106 median) for the smallest attention stream, and the same time for the 24 MB fused input stream. About 7 us a launch, 1.4 ms of a 124 ms Inkling token. The flow works on this stack. An ELF's control code cannot be patched per launch, which the expert streams rely on. [Evidence](../plans/inkling2-mini-production-bar.md#speed-program-what-is-left-by-size-2026-11-28)

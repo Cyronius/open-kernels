@@ -6785,10 +6785,29 @@ Prefill, 275 tok/s at 1K and 302 steady at 8K on the quiet machine (221 and 232 
 | Experts: 5.3 s of launches in a 17.6 s chunk, 2.5 us a frame of which 1.0 is the IQ4_NL conversion | up to 2 s a chunk | NVFP4 experts (the Unsloth file; a conversion that is almost free), then more rows for each pass of the weights |
 | Near attention: about 1.4 ms of a 3.3-3.5 ms launch is the relative bias, 16 dims with 32-lane multiply-adds | 1 s a chunk | the bias as a product on the bfp16 matrix unit (all 48 distances of a chunk, then the rows' diagonals) |
 | Full-attention blocks: a fifth of the chunk at 8K, growing with the context (one older-key launch of 14 ms for each 4,096 keys, then near launches) | 0.5-1 s a chunk at 8K | the older-key launches of a chunk together, then the near ones (two context entries a block fewer); larger older-key tiers |
-| Host stages still outside any launch: controllers 1.1 s, depth mix 0.7 s, router and gate 0.45 s a chunk | 0.5 s a chunk | behind the output projection's launches (built, bit-equal, not yet measured under a steady load: bridge `prof-z2`) |
+| Host stages still outside any launch: controllers 1.1 s, depth mix 0.7 s, router and gate 0.45 s a chunk | small | see the first item below: moving them behind a launch that is shorter than they are gains nothing |
 
 With all of these the 8K chunk would be near 11-12 s (340-370 tok/s under this load, more on an idle machine).
 The targets need the first three; none of them is host work.
+
+Tried after this list was written, each measured and dropped (the diffs are kept outside the tree,
+`.plans/inkling2-tools/output-rows-and-bias-keys.diff`):
+
+- **The rows' work up to the expert stage's input behind the output projection's launches** (the output
+  convolution, the residual, the depth mix, the last controller and the norm, through `after_dense_rows`):
+  bit-equal, and 235.8 / 234.1 / 235.1 against 233.3 / 234.2 / 234.7 tok/s (`gates/ab-y2-z2`). The stage's time
+  only moved (output projection 37 to 75 ms per 256 tokens, depth mix 46 to 29, controllers 67 to 50): the
+  projection's launches are shorter than the work put behind them, so there was little device time to hide it in.
+- **The near kernel's bias with four keys sharing a dim's strip and query loads** (two today; a key keeps its own
+  accumulators, so the sums are the same): bit-equal and slower, 3.66 / 3.80 ms a near launch against 3.46 / 3.65
+  (`gates/bias-keys`). Eight accumulators and four shifted strips do not stay in registers.
+- **ELF submission against the transaction flow** on this stack (Linux, XRT 2.27, the decode image's streams with
+  empty buffers, `launch-cost/elf`, 28 launches each with a GPU job running; best / median ms): the smallest
+  attention stream 0.070 / 0.088 as an ELF kernel against 0.077 / 0.106 with an instruction buffer; the output
+  projection 0.227 / 0.369 against 0.231 / 0.400; the fused input 0.656 / 0.919 against 0.656 / 0.923. So 7 us a
+  launch at best, 1.4 ms over a token's 193 launches, and an ELF's control code cannot take the per-launch
+  patches the expert streams use. Not pursued; this is check 3 of
+  [the ArtLite techniques note](../notes/artlite-speed-techniques.md#checks-before-any-work).
 
 ## Rebuild the v11 kernel bundle
 
