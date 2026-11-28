@@ -9,6 +9,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -185,6 +188,17 @@ int main(int argc, char** argv) {
         std::optional<npue::npu::BertAttentionFiles> files;
         if (argc == 4) files = npue::npu::load_bert_attention(argv[3]);
         std::unique_ptr<npue::npu::BertAttention> attention;
+        if (argc == 4 && std::filesystem::exists(std::filesystem::path(argv[3]) / "full.elf")) {
+            // compose_bert_elf.py output: the ELF must come from exactly this projection design.
+            const auto directory = std::filesystem::path(argv[3]);
+            std::ifstream file(directory / "full.json");
+            if (!file) throw std::runtime_error("full.elf has no full.json beside it");
+            const auto meta = Json::parse(file);
+            if (!std::filesystem::equivalent(meta.at("design").get<std::string>(),
+                                             std::filesystem::path(argv[2]) / "gemm_rtp"))
+                throw std::runtime_error("full.elf was composed from another projection design");
+            npue::npu::full_elf() = std::make_shared<npue::npu::ElfContext>((directory / "full.elf").string());
+        }
         npue::enc::Embedder model({argv[1], argv[2], 12, 1});
         std::optional<npue::enc::GteSparseHead> sparse;
         const auto& packed = model.packed_model();

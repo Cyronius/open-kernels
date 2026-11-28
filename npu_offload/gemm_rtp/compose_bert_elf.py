@@ -8,17 +8,23 @@ issues a configure only when the set changes. Built from the kept per-stream pro
 `open_kernels/compose_elf.py`'s pieces.
 
     source .plans/bert/iron_env.sh   # aiecc and aiebu-asm on PATH
-    python npu_offload/gemm_rtp/compose_bert_elf.py --design <dir>/gemm_rtp --attention <dir> --out bert.elf
+    python npu_offload/gemm_rtp/compose_bert_elf.py --design <dir>/gemm_rtp --attention <dir> --out <dir>
+
+The output directory is also a valid attention directory (its attention.json, final.xclbin and
+insts.bin are copied), plus full.elf and full.json. The NPUE worker uses the ELF when it finds it.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "open_kernels"))
@@ -41,11 +47,32 @@ def streams(design: Path, attention: Path) -> dict[tuple[str, str], Path]:
     return out
 
 
-def build(design: Path, attention: Path, out: Path, jobs: int = 6) -> dict:
+def length_kernels(code: bytes, marker: int, capacity: int, directory: Path) -> list[dict]:
+    # Control code inside an ELF cannot be patched per request, so each valid length gets its own head.
+    words = [int(i) for i in np.nonzero(np.frombuffer(code, np.uint32) == marker)[0]]
+    head, tail = ce.split_valid_len(code, words)
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "attn.bin").write_bytes(tail)
+    out = [{"TXN_ctrl_code_file": str((directory / "attn.bin").resolve()), "id": "attn"}]
+    hw = np.frombuffer(head, np.uint32).copy()
+    at = [(op[1] + ce.WRITE32_VALUE) // 4 for op in ce.txn_ops(head)]
+    for n in range(1, capacity + 1):
+        hw[at] = n
+        f = directory / f"attn_vl{n}.bin"
+        f.write_bytes(hw.tobytes())
+        out.append({"TXN_ctrl_code_file": str(f.resolve()), "id": f"attn_vl{n}"})
+    return out
+
+
+def build(design: Path, attention: Path, out_dir: Path, jobs: int = 6) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("attention.json", "final.xclbin", "insts.bin"):
+        shutil.copy2(attention / name, out_dir / name)
+    out = out_dir / "full.elf"
     prjs = streams(design, attention)
     sets = ["gemm", "fa"]
     first = {s: next(n for (k, n) in prjs if k == s) for s in sets}
-    work = out.parent / (out.stem + "_build")
+    work = out_dir / "build"
     cfg_text = ce.module_text([ce.device_text(prjs[(s, first[s])], s, first[s]) for s in sets], sets)
     cfg_objs = list({o.name: o for s in sets for o in ce._objs(prjs[(s, first[s])])}.values())
 
@@ -75,10 +102,15 @@ def build(design: Path, attention: Path, out: Path, jobs: int = 6) -> dict:
             f.write_bytes(code)
             cfg_inst.append({"TXN_ctrl_code_file": str(f.resolve()), "id": name})
     out_kernels = [{"name": "main", "PDIs": pdis, "arguments": kernels["main"]["arguments"], "instance": cfg_inst}]
+    attn = json.loads((attention / "attention.json").read_text(encoding="utf-8"))
+    capacity, marker = int(attn["sequence"]), int(attn["length_marker"])
     for s in sets:
         names = [n for (k, n) in prjs if k == s]
         inst = [{"TXN_ctrl_code_file": str((built[(s, n)] / f"npu_insts_full_elf_{s}_{n}.bin").resolve()), "id": n}
-                for n in names]
+                for n in names if s != "fa"]
+        if s == "fa":
+            inst += length_kernels((built[("fa", "attn")] / "npu_insts_full_elf_fa_attn.bin").read_bytes(),
+                                   marker, capacity, work / "vl")
         n_args = max(ce.arg_count(prjs[(s, n)]) for n in names)
         out_kernels.append({"name": s, "PDIs": pdis, "instance": inst,
                             "arguments": [{"name": f"arg_{i}", "offset": hex(8 * i), "type": "char *"}
@@ -91,7 +123,8 @@ def build(design: Path, attention: Path, out: Path, jobs: int = 6) -> dict:
         raise SystemExit(f"aiebu-asm failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
     meta = {"elf": out.name, "sha256": hashlib.sha256(out.read_bytes()).hexdigest(),
             "design": str(design), "attention": str(attention),
-            "kernels": {s: [n for (k, n) in prjs if k == s] for s in sets},
+            "kernels": {s: [n for (k, n) in prjs if k == s] for s in sets}, "attention_capacity": capacity,
+            "valid_length_head": "fa:attn_vl{n}",
             "cfg": {s: [f"main:cfg_{s}_a", f"main:cfg_{s}_b"] for s in sets}}
     out.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return meta

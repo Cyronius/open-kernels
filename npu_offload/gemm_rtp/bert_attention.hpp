@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "bert_attention_geometry.hpp"
+#include "bert_elf.hpp"
 #include "../../open_kernels/harness/stream_patch.hpp"
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
@@ -38,6 +39,7 @@ private:
     xrt::kernel kernel;
     xrt::bo instructions;
     std::array<xrt::bo, 4> tensor;
+    std::shared_ptr<ElfContext> elf;
     std::vector<size_t> patches;
     const int64_t capacity, head_dim, width;
     const float undo_q_scale;
@@ -68,17 +70,20 @@ public:
         std::memcpy(words.data(), bytes.data(), bytes.size());
         patches = stream_patch::bert_length_table(words, marker);
         instruction_count = static_cast<uint32_t>(words.size());
-        auto image = xrt::xclbin(image_bytes);
-        context = xrt::hw_context(device, device.register_xclbin(image));
-        kernel = xrt::kernel(context, "MLIR_AIE");
-        instructions = xrt::bo(device, bytes.size(), xrt::bo::flags::cacheable, kernel.group_id(1));
-        std::memcpy(instructions.map<void*>(), bytes.data(), bytes.size());
-        instructions.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        if (!(elf = full_elf())) {
+            auto image = xrt::xclbin(image_bytes);
+            context = xrt::hw_context(device, device.register_xclbin(image));
+            kernel = xrt::kernel(context, "MLIR_AIE");
+            instructions = xrt::bo(device, bytes.size(), xrt::bo::flags::cacheable, kernel.group_id(1));
+            std::memcpy(instructions.map<void*>(), bytes.data(), bytes.size());
+            instructions.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        }
         const auto data_bytes = static_cast<size_t>(capacity * width * sizeof(uint16_t));
         constexpr size_t alignment = 1u << 20;
         const auto rounded_bytes = (data_bytes + alignment - 1) & ~(alignment - 1);
         for (unsigned i = 0; i < tensor.size(); ++i) {
-            tensor[i] = xrt::bo(device, rounded_bytes, xrt::bo::flags::host_only, kernel.group_id(i + 3));
+            tensor[i] = elf ? elf->buffer(rounded_bytes)
+                            : xrt::bo(device, rounded_bytes, xrt::bo::flags::host_only, kernel.group_id(i + 3));
             std::memset(tensor[i].map<void*>(), 0, rounded_bytes);
         }
     }
@@ -99,7 +104,7 @@ public:
             if (!length) continue;
             if (std::find_if(begin, begin + length, [](float value) { return value != 0; }) != begin + length)
                 throw std::runtime_error("BERT attention expects right padding");
-            if (length != current_length) {
+            if (!elf && length != current_length) {
                 auto* words = instructions.map<uint32_t*>();
                 for (const auto patch : patches) words[patch] = length;
                 instructions.sync(XCL_BO_SYNC_BO_TO_DEVICE);
@@ -122,14 +127,25 @@ public:
             for (unsigned i = 0; i < mapped.size(); ++i)
                 tensor[i].sync(XCL_BO_SYNC_BO_TO_DEVICE);
             const auto launch = now_s();
-            xrt::run run(kernel);
-            run.set_arg(0, 3);
-            run.set_arg(1, instructions);
-            run.set_arg(2, static_cast<int>(instruction_count));
-            for (unsigned i = 0; i < tensor.size(); ++i) run.set_arg(i + 3, tensor[i]);
-            run.start();
-            if (run.wait(std::chrono::milliseconds(180000)) != ERT_CMD_STATE_COMPLETED)
-                throw std::runtime_error("BERT attention dispatch failed");
+            if (elf) {
+                elf->configure("fa");
+                for (const auto& name : {"fa:attn_vl" + std::to_string(length), std::string("fa:attn")}) {
+                    xrt::run run(elf->kernel(name));
+                    for (unsigned i = 0; i < tensor.size(); ++i) run.set_arg(i, tensor[i]);
+                    run.start();
+                    if (run.wait(std::chrono::milliseconds(180000)) != ERT_CMD_STATE_COMPLETED)
+                        throw std::runtime_error("BERT attention dispatch failed: " + name);
+                }
+            } else {
+                xrt::run run(kernel);
+                run.set_arg(0, 3);
+                run.set_arg(1, instructions);
+                run.set_arg(2, static_cast<int>(instruction_count));
+                for (unsigned i = 0; i < tensor.size(); ++i) run.set_arg(i + 3, tensor[i]);
+                run.start();
+                if (run.wait(std::chrono::milliseconds(180000)) != ERT_CMD_STATE_COMPLETED)
+                    throw std::runtime_error("BERT attention dispatch failed");
+            }
             const auto finished = now_s();
             tensor.back().sync(XCL_BO_SYNC_BO_FROM_DEVICE);
             const auto* result = tensor.back().map<uint16_t*>();

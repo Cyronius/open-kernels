@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "bert_elf.hpp"
 #include "xrt/experimental/xrt_ext.h"
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
@@ -186,6 +187,14 @@ struct Design::Impl {
   // so several lanes charge these concurrently. One small lock, held for a
   // couple of additions -- measured cost is below the noise of a 5 ms
   // dispatch, and the alternative (atomic<double>) is C++20.
+  std::shared_ptr<ElfContext> elf;        // set: streams are kernels of one full ELF
+  std::vector<xrt::ext::kernel *> elf_kernels;  // per instruction slot
+
+  xrt::bo new_bo(const xrt::device &dev, size_t bytes, size_t arg) {
+    if (elf) return elf->buffer(bytes);
+    return make_data_bo(dev, kernel, bytes, kernel.group_id(static_cast<int>(3 + arg)));
+  }
+
   std::mutex stat_mu;
   int inflight = 0;         // dispatches submitted and not yet reaped
   double occupied_since = 0.0;
@@ -292,6 +301,19 @@ Design::Design(Device &dev, const std::string &dir)
   output_index_ = info_.buffer_bytes.size() - 1;   // output is always last
 
   auto &d = *dev.impl();
+  if ((impl_->elf = full_elf())) {
+    const auto tiers = json_size_array(js, "tiers");
+    if (tiers.empty()) throw std::runtime_error(dir + ": design.json has no tiers for the full ELF");
+    size_t top = 0;
+    for (auto t : tiers) top = t > top ? t : top;
+    impl_->elf_kernels.push_back(&impl_->elf->kernel("gemm:qkv_b" + std::to_string(top)));
+    for (size_t i = 0; i < info_.buffer_bytes.size(); ++i)
+      impl_->bos.push_back(impl_->elf->buffer(info_.buffer_bytes[i]));
+    impl_->alt.resize(info_.buffer_bytes.size());
+    impl_->active.assign(info_.buffer_bytes.size(), 0);
+    dev_ = &dev;
+    return;
+  }
   auto xclbin = xrt::xclbin(dir + "/final.xclbin");
   auto uuid = d.device.register_xclbin(xclbin);
   impl_->ctx = xrt::hw_context(d.device, uuid);
@@ -368,6 +390,13 @@ Design::Design(Device &dev, const std::string &xclbin_path,
 Design::~Design() = default;
 
 size_t Design::load_instr(const std::string &path) {
+  if (impl_->elf) {
+    auto name = path.substr(path.find_last_of("/\\") + 1);
+    if (name.rfind("insts_", 0) != 0 || name.size() < 11 || name.substr(name.size() - 4) != ".bin")
+      throw std::runtime_error(path + ": not an insts_<stream>.bin file");
+    impl_->elf_kernels.push_back(&impl_->elf->kernel("gemm:" + name.substr(6, name.size() - 10)));
+    return impl_->elf_kernels.size() - 1;
+  }
   auto &d = *dev_->impl();
   auto instr = read_file(path);
   xrt::bo bo(d.device, instr.size(), XCL_BO_FLAGS_CACHEABLE,
@@ -380,7 +409,7 @@ size_t Design::load_instr(const std::string &path) {
 }
 
 void Design::bind_instr(size_t slot) {
-  if (slot > impl_->alt_instr.size())
+  if (slot > (impl_->elf ? impl_->elf_kernels.size() - 1 : impl_->alt_instr.size()))
     throw std::runtime_error(info_.name + ": no instr slot " +
                              std::to_string(slot));
   impl_->active_instr = slot;
@@ -398,9 +427,7 @@ size_t Design::stage(size_t arg_index, const void *data, size_t bytes) {
                              std::to_string(info_.buffer_bytes[arg_index]));
   auto &d = *dev_->impl();
   auto &slots = impl_->alt.at(arg_index);
-  slots.push_back(make_data_bo(
-      d.device, impl_->kernel, bytes,
-      impl_->kernel.group_id(static_cast<int>(3 + arg_index))));
+  slots.push_back(impl_->new_bo(d.device, bytes, arg_index));
   std::memcpy(slots.back().map<void *>(), data, bytes);
   slots.back().sync(XCL_BO_SYNC_BO_TO_DEVICE);
   return slots.size();     // slot 0 is the design's own buffer
@@ -444,9 +471,7 @@ size_t Design::stage_alloc(size_t arg_index, size_t bytes) {
                              std::to_string(info_.buffer_bytes[arg_index]));
   auto &d = *dev_->impl();
   auto &slots = impl_->alt.at(arg_index);
-  slots.push_back(make_data_bo(
-      d.device, impl_->kernel, bytes,
-      impl_->kernel.group_id(static_cast<int>(3 + arg_index))));
+  slots.push_back(impl_->new_bo(d.device, bytes, arg_index));
   return slots.size();
 }
 
@@ -510,6 +535,20 @@ Dispatch &Dispatch::operator=(Dispatch &&) noexcept = default;
 Dispatch Design::submit() {
   const double t_enter = now_s();
   const size_t ai = impl_->active_instr;
+  if (impl_->elf) {
+    impl_->elf->configure("gemm");
+    xrt::run r(*impl_->elf_kernels.at(ai));
+    for (size_t i = 0; i < impl_->bos.size(); ++i) r.set_arg(static_cast<int>(i), impl_->live(i));
+    r.start();
+    Dispatch h;
+    h.impl_ = std::make_unique<Dispatch::Impl>();
+    h.impl_->run = std::move(r);
+    const double t_done = now_s();
+    std::lock_guard<std::mutex> g(impl_->stat_mu);
+    t_submit += t_done - t_enter;
+    if (impl_->inflight++ == 0) impl_->occupied_since = t_done;
+    return h;
+  }
   xrt::bo &instr = ai == 0 ? impl_->bo_instr : impl_->alt_instr[ai - 1];
   const uint32_t n_words = static_cast<uint32_t>(
       ai == 0 ? impl_->n_instr_words : impl_->alt_instr_words[ai - 1]);

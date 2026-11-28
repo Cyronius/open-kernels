@@ -85,6 +85,8 @@ def build(path, sequence, heads=HEADS, head_width=HEAD_WIDTH, *, native_bf16=Fal
         staged.mkdir()
         for name in PAYLOAD:
             shutil.copyfile(compiled / name, staged / name)
+        # compose_bert_elf.py builds the one-context ELF from this project.
+        shutil.copytree(compiled / "final.prj", staged / "final.prj")
         manifest = artifact_manifest(staged, sequence, heads, head_width)
         (staged / "attention.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         staged.rename(path)
