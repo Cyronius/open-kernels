@@ -6907,7 +6907,15 @@ are its authors'. What its documents describe, against this port:
 | The whole decode token as one captured CUDA graph (about 1,000 nodes) | The same lesson as Artlite's one dispatch a token: our 193 launches a token cost about 16 ms. First row of the decode table above. |
 | The argmax on the device, four bytes back instead of the logits | Not the cost here: the head's 6 ms is its weight stream, already cut by the screening head. |
 | K8/V4 and an int8 K/V cache for long contexts | A data point for the open K4/V4 decision: it did not go to four-bit keys. |
-| The CPU computes a share of the expert cache misses while the device computes the hits (`--moe-cache-cpu-share`) | Not built. In decode the host waits on a launch for 73% of a token with 15 cores idle; a share of a visit's eight experts (or of the input projection's outputs) computed on the host beside the launch would shorten it, if the host's reads do not slow the stream. The premise is being measured (`gates/premise-hog.log`); it is an exception to "everything on the NPU" and the bits change, so it is a decision before it is work. |
+| The CPU computes a share of the expert cache misses while the device computes the hits (`--moe-cache-cpu-share`) | Not built. In decode the host waits on a launch for 73% of a token with 15 cores idle; a share of a visit's eight experts (or of the input projection's outputs) computed on the host beside the launch would shorten it, if the host's reads do not slow the stream. They do not, as far as tested (below). It is an exception to "everything on the NPU" and the bits change, so it is a decision before it is work. |
+
+The premise of the last row, measured (`gates/premise-hog.log`, `.plans/inkling2-tools/hog/`; the decode image's
+fused input stream, 23.9 MB a launch, 140 launches a case, GPU at 100%): alone 0.564 / 0.889 and 0.581 / 0.874 ms
+(best / median); beside two, four and eight threads each reading memory flat out (12.9, 14.2 and 18.4 GB/s in
+all) 0.510 / 0.819, 0.610 / 0.903 and 0.552 / 0.740 ms. Up to 18 GB/s of host reads did not slow the stream. The
+readers reached 18.4 GB/s at most in this run (a GPU job was running), so what the host could take of a token's
+3.29 GB is not yet known. The lower median beside eight busy threads is a hint that a launch's completion is met late by a sleeping
+host; the poll test on a quiet machine is queued for that.
 
 Its profile puts its kernels at 93-101% of the card's 360 GB/s for 5.5 GB of weights a token. The same
 statement here is 3.29 GB a token at about 44 GB/s into the array: 74 ms before any launch or host stage, which
