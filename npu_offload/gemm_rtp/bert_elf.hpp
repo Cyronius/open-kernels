@@ -53,6 +53,12 @@ public:
         current = set;
     }
 
+    // Another process's context may have run since our last dispatch; its configuration is not ours.
+    void invalidate() {
+        std::lock_guard<std::mutex> lock(mu);
+        current.clear();
+    }
+
     xrt::bo buffer(size_t bytes) { return xrt::ext::bo(device, bytes); }
 };
 

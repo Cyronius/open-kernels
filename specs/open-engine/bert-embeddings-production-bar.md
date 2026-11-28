@@ -1012,6 +1012,39 @@ preparation), LayerNorm, GELU or SwiGLU (fused in conversion and bias), rotary
 transforms, attention for the three models that keep host attention, attention
 packing and unpacking, and pooling.
 
+### One hardware context per tier (full ELF)
+
+`npu_offload/gemm_rtp/compose_bert_elf.py` composes a tier's GEMM design set and its attention image
+into one full ELF with configure kernels per set and one attention head per valid length. Its output
+directory is also an attention directory; the worker (`src/open_npue`, `npue_worker.cpp`) runs both
+sets through one hardware context when it finds `full.elf`, and drops its cached set at each request
+because another worker's context may have run in between (F-0159). Seven ELFs: MiniLM 256, BGE small,
+base and large 512, and the gated family at 512, 2,048 and 8,192 (3.9-12 MB, 35-66 s each).
+
+In the pyxrt layer-walk probe (BGE-base 512, 12 layers) the switch cost fell from 4.70 to 1.41 ms per
+layer at batch one and from 6.52 to 1.40 ms at batch four. Through Phlegm HTTP all six encoders kept
+their worst cosines (MiniLM 0.999466, BGE small 0.999798, base 0.999483, large 0.999625, Nomic 0.996600,
+GTE 0.999054) with HTTP 400 at the limit plus one. Raw log `e2e-full-elf.log`, SHA-256
+`efd349ae274a85b20e60648f06ecc57f1e8e3a8f432c30885381c4b70616d52d`.
+
+Bracketed against the production route (host attention for MiniLM and BGE small/base, two xclbins for
+BGE large, Nomic and GTE), every length above 64 tokens, speedups of the ELF route:
+
+| Model | Shortest in tier, batch 1 / 16 | At the tier limit, batch 1 / 16 |
+|---|---|---|
+| MiniLM (256) | 0.47 / 0.48 (128) | 0.61 / 0.74 |
+| BGE small (512) | 0.50 / 0.56 (128) | 0.90 / 1.26 |
+| BGE base (512) | 0.67 / 0.81 (128) | 1.24 / 1.59 |
+| BGE large (512) | 1.35 / 1.04 (128) | 1.33 / 1.01 |
+| Nomic | 1.54 / 1.04 (128) | 1.50 / 1.05 (512); 1.17 (2,048 x 1); 1.03 (4,096 x 1) |
+| GTE | 1.28 / 0.97 (128) | 1.22 / 1.03 (512); 1.11 (2,048 x 1); 1.02 (4,096 x 1) |
+
+NPU attention costs the full tier capacity: the kernel computes every key chunk and masks the padded
+keys. Host attention skips padded rows, so it still wins for short inputs inside a tier and for MiniLM,
+where six layers of configures (about 8 ms) alone exceed its host attention. Summaries
+`elf-bench-summary.txt` (SHA-256 `30d07b4c2bb7b8405c58a4d90c23b6e2a0042e339d51612604249f3532822496`) and
+`elf-bench-long-summary.txt` (SHA-256 `badf1805ad4b4b02c73aef224367a3459c218bd2e51b451da901078f30118330`).
+
 ### What is left
 
 - Host attention for MiniLM, BGE-small and BGE-base is 39–60% of their encode

@@ -222,6 +222,7 @@ int main(int argc, char** argv) {
                          {"length_probe", true}});
         for (std::string line; std::getline(std::cin, line);) {
             try {
+                if (auto& elf = npue::npu::full_elf()) elf->invalidate();
                 reply(protocol, embed(model, Json::parse(line), sparse, attention.get()));
             } catch (const npue::InputTooLong& error) {
                 const auto message = "input " + std::to_string(error.index) + " is " +
