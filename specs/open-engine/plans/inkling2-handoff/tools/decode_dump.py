@@ -29,14 +29,14 @@ ap.add_argument('--bundle', type=Path, required=True)
 ap.add_argument('--ids', type=Path, required=True)
 ap.add_argument('--prefix', type=int, default=896)
 ap.add_argument('--positions', type=int, default=256)
-ap.add_argument('--threads', type=int, default=6)
+ap.add_argument('--threads', type=int, default=int(os.environ.get('DUMP_THREADS', 6)))
 ap.add_argument('--max-ctx', type=int, default=0, help='context to open; default: the prefix and positions')
 args = ap.parse_args()
 bridge, out = args.bridge.resolve(), args.output.resolve()
 ids = list(map(int, args.ids.read_text(encoding='utf-8-sig').split()))
 P, N = args.prefix, args.positions
 assert P + N <= len(ids), 'not enough token IDs'
-env = dict(os.environ, OMP_NUM_THREADS=str(args.threads), OMP_WAIT_POLICY='PASSIVE', INKLING2_OLD_QUERY_GROUPS='0')
+env = dict(os.environ, OMP_NUM_THREADS=str(args.threads), OMP_WAIT_POLICY=os.environ.get('DUMP_OMP_WAIT', 'PASSIVE'), INKLING2_OLD_QUERY_GROUPS='0')
 env['PATH'] = r'C:\Windows\System32\AMD' + os.pathsep + env['PATH']
 out.mkdir(parents=True)
 
