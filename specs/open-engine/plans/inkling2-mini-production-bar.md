@@ -6892,6 +6892,28 @@ for the exponential, which is fp32 arithmetic in BF16 limbs), QK about 1,350, th
 bundles for each two dims of a key pair, at its floor), PV about 830. What is left there changes the
 arithmetic (a cheaper exponential) or the dataflow (the bias on the matrix unit).
 
+### External reference: Betelgeuse, a GPU engine for this model (2026-11-28)
+
+[Betelgeuse](https://github.com/Betelgeuse-AI/Betelgeuse) (MIT, a llama.cpp fork; `README.md` and
+`OPTIMISATION-MASTER.md` at its `main` of 2026-11-27, read and not run) runs the original NVFP4 / MXFP8 / BF16
+checkpoint on an RTX 3060 with 12 GB: it reports 45 tok/s decode and 819-1,233 tok/s prefill at 16K. Its numbers
+are its authors'. What its documents describe, against this port:
+
+| Its technique | Here |
+| --- | --- |
+| Experts kept in a bounded VRAM pool (decayed-LFU eviction, recurrent-core layers pinned), misses fetched over PCIe behind the kernels that hit; prefill workspace reclaimed for decode | No counterpart: the array holds no weights between launches and reads every launch's weights from the machine's own DDR. There is nothing to cache or evict. |
+| Low-bit weights unpacked to FP16 for tensor-core GEMMs in prefill, low-bit GEMVs in decode | The same split: the bfp16 multiply for prefill blocks, the streamed Q8 and IQ4_NL kernels for decode. |
+| Fused grouped-query attention: a KV head's keys and values read once for its three query heads (+20% decode at 262K, +3% at 16K) | Decode already does this (a KV head a column, its three query heads on that column's cores). The prefill near kernel streams a KV head once for each query head, but its launch is bound by the cores' arithmetic, not by those frames. |
+| The whole decode token as one captured CUDA graph (about 1,000 nodes) | The same lesson as Artlite's one dispatch a token: our 193 launches a token cost about 16 ms. First row of the decode table above. |
+| The argmax on the device, four bytes back instead of the logits | Not the cost here: the head's 6 ms is its weight stream, already cut by the screening head. |
+| K8/V4 and an int8 K/V cache for long contexts | A data point for the open K4/V4 decision: it did not go to four-bit keys. |
+| The CPU computes a share of the expert cache misses while the device computes the hits (`--moe-cache-cpu-share`) | Not built. In decode the host waits on a launch for 73% of a token with 15 cores idle; a share of a visit's eight experts (or of the input projection's outputs) computed on the host beside the launch would shorten it, if the host's reads do not slow the stream. The premise is being measured (`gates/premise-hog.log`); it is an exception to "everything on the NPU" and the bits change, so it is a decision before it is work. |
+
+Its profile puts its kernels at 93-101% of the card's 360 GB/s for 5.5 GB of weights a token. The same
+statement here is 3.29 GB a token at about 44 GB/s into the array: 74 ms before any launch or host stage, which
+is why a GPU of that class decodes four to five times faster and why bytes and launches, not arithmetic, are what
+is left in decode.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools
