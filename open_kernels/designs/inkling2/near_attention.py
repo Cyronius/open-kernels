@@ -23,17 +23,21 @@ ROWS, CHUNK, DIM, REL, STRIP, FRESH = 32, 16, 128, 16, 48, 16
 GROUPS, COLUMNS, COLUMN_CORES = 4, 2, 4
 CORES = COLUMNS * COLUMN_CORES
 HEADS, KV_HEADS = 24, 8
-KEY_BYTES = CHUNK * DIM * 2
+# A 16-key chunk of K or V: bfp16 sub-tiles of 8 x 8 (72 bytes), two panels (hi and lo).
+SUB_BYTES = 72
+KEY_BYTES = (CHUNK // 8) * (DIM // 8) * 2 * SUB_BYTES
 # A chunk's frame brings each core the 16 strip columns that are new for it; the core keeps the other 32.
 FRESH_BYTES = REL * FRESH * 2
 PART_BYTES = COLUMN_CORES * FRESH_BYTES
 FRAME_BYTES = KEY_BYTES + PART_BYTES
-Q_BYTES = (DIM + REL) * ROWS * 2
-# A query object is two frames: the plane, 64 bytes of meta, then the strip columns that prime chunk 0.
+# Query objects are two frames. The first: Q as bfp16 sub-tiles (hi and lo), 64 bytes of meta, then the strip
+# columns that prime chunk 0. The second: the relative query's hi and lo BF16 planes.
+Q_BYTES = (ROWS // 8) * (DIM // 8) * 2 * SUB_BYTES
+REL_BYTES = 2 * REL * ROWS * 2
 Q_FRAMES = 2
 PRIME_BYTES = REL * (STRIP - FRESH) * 2
 OUT_WORDS = ROWS * DIM + 2 * ROWS
-assert Q_BYTES + 64 + PRIME_BYTES <= Q_FRAMES * FRAME_BYTES
+assert Q_BYTES + 64 + PRIME_BYTES <= Q_FRAMES * FRAME_BYTES and REL_BYTES <= FRAME_BYTES
 
 
 def u8(n):
@@ -52,6 +56,7 @@ def near_attention(Q: In, KV: In, S: In, O: Out, *, chunks: CompileTime[int]):
     assert 0 < chunks <= 1023
     frame_ty, key_ty, part_ty = u8(FRAME_BYTES), u8(KEY_BYTES), u8(PART_BYTES)
     q_ty = np.ndarray[((Q_BYTES + 64 + PRIME_BYTES) // 2,), np.dtype[np.uint16]]
+    rel_ty = np.ndarray[(REL_BYTES // 2,), np.dtype[np.uint16]]
     strip_ty = np.ndarray[(REL * STRIP,), np.dtype[np.uint16]]
     score_ty = np.ndarray[(ROWS * CHUNK,), np.dtype[np.float32]]
     state_ty = np.ndarray[(2 * ROWS + 16,), np.dtype[np.float32]]
@@ -64,9 +69,10 @@ def near_attention(Q: In, KV: In, S: In, O: Out, *, chunks: CompileTime[int]):
                                           f"-DNA_PV_DIMS={os.environ.get('INKLING2_NEAR_PV_DIMS', 4)}",
                                           f"-DNA_EXP_PRECISE={os.environ.get('INKLING2_NEAR_EXP_PRECISE', 1)}"]).object_file_name
     kernels = [Kernel(name, obj, types) for name, types in (
-        ('na_capture', [frame_ty, q_ty, state_ty, strip_ty, np.int32, np.int32]),
+        ('na_capture', [frame_ty, q_ty, state_ty, strip_ty, np.int32]),
+        ('na_capture_rel', [frame_ty, rel_ty, np.int32]),
         ('na_init', [out_ty, state_ty]),
-        ('na_qk', [q_ty, q_ty, frame_ty, frame_ty, score_ty, state_ty, strip_ty, np.int32, np.int32]),
+        ('na_qk', [q_ty, rel_ty, frame_ty, frame_ty, score_ty, state_ty, strip_ty, np.int32, np.int32]),
         ('na_sm', [score_ty, state_ty, out_ty, np.int32, np.int32]),
         ('na_pv', [score_ty, frame_ty, out_ty, state_ty]),
         ('na_store', [out_ty, state_ty]),
@@ -74,19 +80,19 @@ def near_attention(Q: In, KV: In, S: In, O: Out, *, chunks: CompileTime[int]):
 
     def worker(index):
         def process(a, b, out, barrier, rtp, q_hi, q_lo, scores, state, strip, ks):
-            capture, initialize, qk, softmax, pv, store = ks
+            capture, capture_rel, initialize, qk, softmax, pv, store = ks
             barrier.wait_for_value(1)
             for _ in range_(HEADS // GROUPS):
                 result = out.acquire(1)
                 for i in range(Q_FRAMES * CORES):
                     frame = a.acquire(1)
                     if i // Q_FRAMES == index:
-                        capture(frame, q_hi, state, strip, 1, i % Q_FRAMES)
+                        capture(frame, q_hi, state, strip, i % Q_FRAMES)
                     a.release(1)
                 for i in range(Q_FRAMES * CORES):
                     frame = b.acquire(1)
                     if i // Q_FRAMES == index:
-                        capture(frame, q_lo, state, strip, 0, i % Q_FRAMES)
+                        capture_rel(frame, q_lo, i % Q_FRAMES)
                     b.release(1)
                 initialize(result, state)
                 for c in range_(rtp[0]):
@@ -129,7 +135,7 @@ def near_attention(Q: In, KV: In, S: In, O: Out, *, chunks: CompileTime[int]):
                 args = [paths[0].cons(depth=int(os.environ.get('INKLING2_NEAR_KEY_DEPTH', 1))),
                         paths[1].cons(depth=int(os.environ.get('INKLING2_NEAR_VALUE_DEPTH', 1))), parts[r].prod(),
                         barrier, counter,
-                        Buffer(q_ty, name=f'qh_{suffix}'), Buffer(q_ty, name=f'ql_{suffix}'),
+                        Buffer(q_ty, name=f'qh_{suffix}'), Buffer(rel_ty, name=f'ql_{suffix}'),
                         Buffer(score_ty, name=f'scores_{suffix}'), Buffer(state_ty, name=f'state_{suffix}'),
                         Buffer(strip_ty, name=f'strip_{suffix}'), kernels]
                 workers.append(Worker(worker((c - column) * COLUMN_CORES + r), args, tile=Tile(c, r + 2),

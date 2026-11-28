@@ -1,6 +1,15 @@
 // Inkling 2 near-range block attention: 32 query rows per core, 16-key chunks, relative bias from per-core strips.
 // A core keeps its 48-column strip in local memory: a key chunk brings the 16 columns that are new for it (the
 // strip of chunk c + 1 is the strip of chunk c moved up by 16), and the head's query object primes the other 32.
+//
+// QK and PV run on the bfp16 matrix multiply (mac_8x8_8x8T: C[m][n] += sum_k A[m][k] B[n][k], operands of 8 x 8
+// with one exponent a row). The host sends Q, K and V as bfp16 sub-tiles in two panels, hi and lo = x - hi:
+//   Q  [row octet (4)][dim octet (16)][panel]   rows of a sub-tile are query rows, eight dims each
+//   K  [key octet (2)][dim octet (16)][panel]   rows are keys
+//   V  [dim octet (16)][key octet (2)][panel]   rows are dims, eight keys each (V transposed)
+// Scores come out as [key][row] blocks and are laid out as S^T rows of 32 for the bias and the softmax; the
+// probabilities of a chunk become [row][key] bfp16 sub-tiles, and O is kept as [dim octet][row octet] blocks of
+// [dim][row] until na_store lays it out as O^T.
 // The output tile is O^T [128 dims][32 rows], then the row maxima and masses.
 // Scores are in log2 units (the host folds log2(e) into Q and the relative query), as in attn_fa.
 
@@ -11,10 +20,11 @@
 #include <aie_api/aie.hpp>
 
 constexpr int TQ = 32, LKP = 16, HD = 128, RD = 16, STRIP = 48, FRESH = 16, EXTENT = 1024;
-constexpr int KEY_BYTES = LKP * HD * 2, FRESH_BYTES = RD * FRESH * 2;
-constexpr int QWORDS = (HD + RD) * TQ;
-// A query object is two frames: the Q and relative-query plane, 16 meta words, then (high plane) the strip's
-// columns 16..47 for chunk 0 as [dim][32].
+constexpr int SUB = 72;  // bytes of an 8 x 8 bfp16 sub-tile
+constexpr int KEY_BYTES = (LKP / 8) * (HD / 8) * 2 * SUB, FRESH_BYTES = RD * FRESH * 2;
+// The first query object (two frames): Q as bfp16 sub-tiles, 16 meta words, then the strip's columns 16..47 for
+// chunk 0 as [dim][32]. The second: the relative query's hi and lo BF16 planes, [dim][32 rows] each.
+constexpr int QWORDS = (TQ / 8) * (HD / 8) * 2 * SUB / 2, RWORDS = RD * TQ;
 constexpr int FRAME_WORDS = (KEY_BYTES + 4 * FRESH_BYTES) / 2, META_WORDS = 32, PRIME = STRIP - FRESH;
 constexpr int ST_M = 0, ST_L = 32, ST_I = 64;
 constexpr int TAU = 16;
@@ -30,6 +40,9 @@ using vf = aie::vector<float, 32>;
 using vb = aie::vector<bfloat16, 32>;
 using vi = aie::vector<int32_t, 32>;
 using af32 = aie::accum<accfloat, 32>;
+using af64 = aie::accum<accfloat, 64>;
+using tile = aie::block_vector<bfp16ebs8, 64>;
+using tiles = aie::block_vector_input_buffer_stream<bfp16ebs8, 64>;
 
 namespace {
 
@@ -118,30 +131,35 @@ struct Meta {
 #define NA_PV_DIMS 4
 #endif
 
-// S^T[j] = K[j] . Q^T with Q as hi + lo. Each key value is a scalar broadcast against a row vector.
-void qk_t(const bfloat16 *__restrict qh, const bfloat16 *__restrict ql, const bfloat16 *__restrict k,
-          float *__restrict s) {
-  constexpr int N = NA_QK_KEYS;
-  for (int j = 0; j < LKP; j += N) {
-    af32 a[N], c[N];
-#pragma clang loop unroll(full)
-    for (int u = 0; u < N; u++) {
-      a[u] = aie::zeros<accfloat, 32>();
-      c[u] = aie::zeros<accfloat, 32>();
-    }
-#pragma clang loop unroll_count(2)
-    for (int d = 0; d < HD; d++) {
-      const vb q = aie::load_v<32>(qh + d * TQ), qlo = aie::load_v<32>(ql + d * TQ);
-#pragma clang loop unroll(full)
-      for (int u = 0; u < N; u++) {
-        const vb b = aie::broadcast<bfloat16, 32>(k[(j + u) * HD + d]);
-        a[u] = aie::mac(a[u], b, q);
-        c[u] = aie::mac(c[u], b, qlo);
+// S^T[key][row] = K . Q^T with both operands as hi + lo panels (the lo x lo term is below the sums' rounding).
+void qk_t(const bfp16ebs8 *__restrict q, const bfp16ebs8 *__restrict k, float *__restrict s) {
+  alignas(64) float block[TQ / 8][64];
+  for (int ko = 0; ko < LKP / 8; ko++) {
+    for (int ro = 0; ro < TQ / 8; ro += 2) {
+      tiles ks(k), q0(q), q1(q);
+      ks.seek(ko * (HD / 8) * 2);
+      q0.seek(ro * (HD / 8) * 2);
+      q1.seek((ro + 1) * (HD / 8) * 2);
+      af64 c0 = aie::zeros<accfloat, 64>(), c1 = aie::zeros<accfloat, 64>();
+      for (int d = 0; d < HD / 8; d++) {
+        const tile kh = ks.pop(), kl = ks.pop();
+        const tile ah = q0.pop(), al = q0.pop();
+        const tile bh = q1.pop(), bl = q1.pop();
+        c0 = mac_8x8_8x8T(kh, ah, c0);
+        c0 = mac_8x8_8x8T(kh, al, c0);
+        c0 = mac_8x8_8x8T(kl, ah, c0);
+        c1 = mac_8x8_8x8T(kh, bh, c1);
+        c1 = mac_8x8_8x8T(kh, bl, c1);
+        c1 = mac_8x8_8x8T(kl, bh, c1);
       }
+      aie::store_v(block[ro], c0.template to_vector<float>());
+      aie::store_v(block[ro + 1], c1.template to_vector<float>());
     }
+    // block[ro] is [key][row octet's 8 rows]; a key's 32 rows are its rows of the four blocks.
+    for (int kl = 0; kl < 8; kl++)
 #pragma clang loop unroll(full)
-    for (int u = 0; u < N; u++)
-      aie::store_v(s + (j + u) * TQ, aie::add(a[u], c[u]).template to_vector<float>());
+      for (int ro = 0; ro < TQ / 8; ro++)
+        aie::store_v(s + (ko * 8 + kl) * TQ + ro * 8, aie::load_v<8>(block[ro] + kl * 8));
   }
 }
 
@@ -160,7 +178,7 @@ void bias_t(const bfloat16 *__restrict qh, const bfloat16 *__restrict ql, const 
       const vb hi = aie::concat(tail, tail);
       const vb t0 = vb(::shift_bytes((v32bfloat16)lo, (v32bfloat16)hi, (LKP - 1 - j) * 2));
       const vb t1 = vb(::shift_bytes((v32bfloat16)lo, (v32bfloat16)hi, (LKP - 2 - j) * 2));
-      const vb rh = aie::load_v<32>(qh + (HD + d) * TQ), rl = aie::load_v<32>(ql + (HD + d) * TQ);
+      const vb rh = aie::load_v<32>(qh + d * TQ), rl = aie::load_v<32>(ql + d * TQ);
       a0 = aie::mac(a0, t0, rh);
       c0 = aie::mac(c0, t0, rl);
       a1 = aie::mac(a1, t1, rh);
@@ -171,27 +189,67 @@ void bias_t(const bfloat16 *__restrict qh, const bfloat16 *__restrict ql, const 
   }
 }
 
-// O^T[d] += sum_j V[j][d] (P hi[j] + P lo[j]); each key slot holds P hi then P lo as row vectors.
-void pv_t(const bfloat16 *__restrict p, const bfloat16 *__restrict v, float *__restrict o) {
-  constexpr int N = NA_PV_DIMS;
-  for (int d = 0; d < HD; d += N) {
-    af32 a[N];
+// Eight vectors of 32 lanes into [lane][vector] order by three rounds of zips: out[i] holds lanes 4i..4i+3.
+inline void interleave8(const vf *__restrict in, vf *__restrict out) {
+  vf a[4][2], e[2][4];
 #pragma clang loop unroll(full)
-    for (int u = 0; u < N; u++)
-      a[u].from_vector(aie::load_v<32>(o + (d + u) * TQ));
-#pragma clang loop unroll_count(2)
-    for (int j = 0; j < LKP; j++) {
-      const vb ph = aie::load_v<32>(p + j * 2 * TQ), pl = aie::load_v<32>(p + j * 2 * TQ + TQ);
+  for (int i = 0; i < 4; i++) {
+    const auto z = aie::interleave_zip(in[i], in[i + 4], 1);
+    a[i][0] = z.first;
+    a[i][1] = z.second;
+  }
 #pragma clang loop unroll(full)
-      for (int u = 0; u < N; u++) {
-        const vb b = aie::broadcast<bfloat16, 32>(v[j * HD + d + u]);
-        a[u] = aie::mac(a[u], ph, b);
-        a[u] = aie::mac(a[u], pl, b);
-      }
+  for (int parity = 0; parity < 2; parity++)
+#pragma clang loop unroll(full)
+    for (int half = 0; half < 2; half++) {
+      const auto z = aie::interleave_zip(a[parity][half], a[parity + 2][half], 1);
+      e[parity][2 * half] = z.first;
+      e[parity][2 * half + 1] = z.second;
     }
 #pragma clang loop unroll(full)
-    for (int u = 0; u < N; u++)
-      aie::store_v(o + (d + u) * TQ, a[u].template to_vector<float>());
+  for (int x = 0; x < 4; x++) {
+    const auto z = aie::interleave_zip(e[0][x], e[1][x], 1);
+    out[2 * x] = z.first;
+    out[2 * x + 1] = z.second;
+  }
+}
+
+// O[dim octet][row octet] += V^T . P^T over the chunk's keys: P [16 keys][32 rows] fp32 becomes [row][key] sub-tiles
+// (one panel), V^T arrives as hi and lo panels.
+void pv_t(const float *__restrict p, const bfp16ebs8 *__restrict v, float *__restrict o) {
+  tile pt[LKP / 8][TQ / 8];
+#pragma clang loop unroll(full)
+  for (int ko = 0; ko < LKP / 8; ko++) {
+    vf rows[8], mixed[8];
+#pragma clang loop unroll(full)
+    for (int kl = 0; kl < 8; kl++)
+      rows[kl] = aie::load_v<32>(p + (ko * 8 + kl) * TQ);
+    interleave8(rows, mixed);
+#pragma clang loop unroll(full)
+    for (int ro = 0; ro < TQ / 8; ro++) {
+      af64 a;
+      a.from_vector(aie::concat(mixed[2 * ro], mixed[2 * ro + 1]));
+      pt[ko][ro] = tile(::to_v64bfp16ebs8(a));
+    }
+  }
+  tiles vs(v);
+  for (int d = 0; d < HD / 8; d++) {
+    const tile v0h = vs.pop(), v0l = vs.pop(), v1h = vs.pop(), v1l = vs.pop();
+    float *row = o + d * (TQ / 8) * 64;
+#pragma clang loop unroll(full)
+    for (int ro = 0; ro < TQ / 8; ro += 2) {
+      af64 c0(aie::load_v<64>(row + ro * 64)), c1(aie::load_v<64>(row + (ro + 1) * 64));
+      c0 = mac_8x8_8x8T(v0h, pt[0][ro], c0);
+      c0 = mac_8x8_8x8T(v0l, pt[0][ro], c0);
+      c0 = mac_8x8_8x8T(v1h, pt[1][ro], c0);
+      c0 = mac_8x8_8x8T(v1l, pt[1][ro], c0);
+      c1 = mac_8x8_8x8T(v0h, pt[0][ro + 1], c1);
+      c1 = mac_8x8_8x8T(v0l, pt[0][ro + 1], c1);
+      c1 = mac_8x8_8x8T(v1h, pt[1][ro + 1], c1);
+      c1 = mac_8x8_8x8T(v1l, pt[1][ro + 1], c1);
+      aie::store_v(row + ro * 64, c0.template to_vector<float>());
+      aie::store_v(row + (ro + 1) * 64, c1.template to_vector<float>());
+    }
   }
 }
 
@@ -199,17 +257,16 @@ void pv_t(const bfloat16 *__restrict p, const bfloat16 *__restrict v, float *__r
 
 extern "C" {
 
-// Frame `part` (0 or 1) of a query object into dst. With meta, the second frame also sets the state's meta words
-// and primes the strip: columns 0..31 of the buffer take the object's columns, which the first chunk moves up.
+// Frame `part` (0 or 1) of the first query object into dst: Q, the meta words and the strip's priming columns.
+// Its second frame sets the state's meta words and the strip buffer (columns 0..31, which the first chunk moves up).
 void na_capture(const uint8_t *__restrict obj, bfloat16 *__restrict dst, float *__restrict st,
-                bfloat16 *__restrict strip, int32_t meta, int32_t part) {
+                bfloat16 *__restrict strip, int32_t part) {
   const bfloat16 *src = reinterpret_cast<const bfloat16 *>(obj);
-  // The second frame holds only the object's tail.
   bfloat16 *to = dst + part * FRAME_WORDS;
   const int words = part ? QWORDS + META_WORDS + RD * PRIME - FRAME_WORDS : FRAME_WORDS;
   for (int i = 0; i < words; i += 32)
     aie::store_v(to + i, aie::load_v<32>(src + i));
-  if (meta && part) {
+  if (part) {
     const int32_t *m = reinterpret_cast<const int32_t *>(dst + QWORDS);
     int32_t *si = reinterpret_cast<int32_t *>(st + ST_I);
     aie::store_v(si, aie::load_v<16>(m));
@@ -221,6 +278,15 @@ void na_capture(const uint8_t *__restrict obj, bfloat16 *__restrict dst, float *
   }
 }
 
+// The second query object: the relative query's hi and lo planes, in its first frame.
+void na_capture_rel(const uint8_t *__restrict obj, bfloat16 *__restrict dst, int32_t part) {
+  if (part)
+    return;
+  const bfloat16 *src = reinterpret_cast<const bfloat16 *>(obj);
+  for (int i = 0; i < 2 * RWORDS; i += 32)
+    aie::store_v(dst + i, aie::load_v<32>(src + i));
+}
+
 void na_init(float *__restrict o, float *__restrict st) {
   const vf z = aie::zeros<float, 32>();
   for (int i = 0; i < TQ * HD; i += 32)
@@ -230,7 +296,7 @@ void na_init(float *__restrict o, float *__restrict st) {
 }
 
 // Status in si[8]: 0 skip, 1 every key visible to every row, 2 per-element mask.
-void na_qk(bfloat16 *__restrict qh, bfloat16 *__restrict ql, uint8_t *__restrict a, uint8_t *__restrict b,
+void na_qk(bfloat16 *__restrict q, bfloat16 *__restrict rel, uint8_t *__restrict a, uint8_t *__restrict b,
            float *__restrict s, float *__restrict st, bfloat16 *__restrict strip, int32_t core, int32_t chunk) {
   ::aie::set_rounding(::aie::rounding_mode::conv_even);
   {
@@ -260,9 +326,10 @@ void na_qk(bfloat16 *__restrict qh, bfloat16 *__restrict ql, uint8_t *__restrict
   si[8] = status;
   if (!status)
     return;
-  if (!(NA_ABL & 1)) qk_t(qh, ql, reinterpret_cast<const bfloat16 *>(a), s);
+  if (!(NA_ABL & 1))
+    qk_t(reinterpret_cast<const bfp16ebs8 *>(q), reinterpret_cast<const bfp16ebs8 *>(a), s);
   if (!(NA_ABL & 2) && q0 - kl < EXTENT)
-    bias_t(qh, ql, strip, s);
+    bias_t(rel, rel + RWORDS, strip, s);
 }
 
 void na_sm(float *s, float *__restrict st, float *__restrict o, int32_t core, int32_t chunk) {
@@ -305,8 +372,13 @@ void na_sm(float *s, float *__restrict st, float *__restrict o, int32_t core, in
     const vf mn = aie::select(m, aie::to_float<float>(aie::to_fixed<int32_t>(mx, 0), 0), up);
     const vb fac = to_bf(exp2v(fsub(m, mn)));
     const vb zero = aie::zeros<bfloat16, 32>();
-    for (int d = 0; d < HD; d++)
-      aie::store_v(o + d * TQ, fmul_hl(aie::load_v<32>(o + d * TQ), fac, zero));
+    // O is [dim octet][row octet] blocks of [dim][row]: a row octet's eight factors repeat down its block.
+    vb by_octet[TQ / 8];
+#pragma clang loop unroll(full)
+    for (int ro = 0; ro < TQ / 8; ro++)
+      by_octet[ro] = fac.template extract<8>(ro).template grow_replicate<32>();
+    for (int at = 0; at < TQ * HD; at += 32)
+      aie::store_v(o + at, fmul_hl(aie::load_v<32>(o + at), by_octet[(at / 64) % (TQ / 8)], zero));
     aie::store_v(st + ST_L, fmul_hl(aie::load_v<32>(st + ST_L), fac, zero));
     aie::store_v(st + ST_M, mn);
   }
@@ -316,8 +388,7 @@ void na_sm(float *s, float *__restrict st, float *__restrict o, int32_t core, in
   l.from_vector(aie::load_v<32>(st + ST_L));
   const vb one = aie::broadcast<bfloat16, 32>((bfloat16)1.0f);
   const vf zero = aie::zeros<float, 32>();
-  bfloat16 *p = reinterpret_cast<bfloat16 *>(s);
-  // Two keys per iteration so their exponential chains overlap.
+  // The probabilities replace the scores in place, as fp32. Two keys per iteration so their exponential chains overlap.
   for (int j = 0; j < LKP; j += 2) {
     const vf x0 = aie::load_v<32>(s + j * TQ), x1 = aie::load_v<32>(s + (j + 1) * TQ);
     const vf p0 = aie::select(zero, exp2v(fsub(x0, mm)), aie::gt(x0, live));
@@ -325,10 +396,8 @@ void na_sm(float *s, float *__restrict st, float *__restrict o, int32_t core, in
     vb h0, o0, h1, o1;
     split(p0, h0, o0);
     split(p1, h1, o1);
-    aie::store_v(p + j * 2 * TQ, h0);
-    aie::store_v(p + j * 2 * TQ + TQ, o0);
-    aie::store_v(p + (j + 1) * 2 * TQ, h1);
-    aie::store_v(p + (j + 1) * 2 * TQ + TQ, o1);
+    aie::store_v(s + j * TQ, p0);
+    aie::store_v(s + (j + 1) * TQ, p1);
     l = aie::mac(l, h0, one);
     l2 = aie::mac(l2, o0, one);
     l3 = aie::mac(l3, h1, one);
@@ -342,11 +411,23 @@ void na_pv(float *__restrict s, uint8_t *__restrict b, float *__restrict o, floa
   const int32_t *si = reinterpret_cast<const int32_t *>(st + ST_I);
   if (!si[8] || (NA_ABL & 8))
     return;
-  pv_t(reinterpret_cast<const bfloat16 *>(s), reinterpret_cast<const bfloat16 *>(b), o);
+  pv_t(s, reinterpret_cast<const bfp16ebs8 *>(b), o);
 }
 
+// O goes out as O^T [128 dims][32 rows]: within a dim octet's four blocks, dim d's 32 rows are the blocks' rows d.
 // The tile ends with the row maxima (log2 units) and the masses.
 void na_store(float *__restrict o, float *__restrict st) {
+  alignas(64) float blocks[(TQ / 8) * 64];
+  for (int d8 = 0; d8 < HD / 8; d8++) {
+    float *group = o + d8 * (TQ / 8) * 64;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < (TQ / 8) * 64; i += 32)
+      aie::store_v(blocks + i, aie::load_v<32>(group + i));
+    for (int dl = 0; dl < 8; dl++)
+#pragma clang loop unroll(full)
+      for (int ro = 0; ro < TQ / 8; ro++)
+        aie::store_v(group + dl * TQ + ro * 8, aie::load_v<8>(blocks + ro * 64 + dl * 8));
+  }
   aie::store_v(o + TQ * HD, aie::load_v<32>(st + ST_M));
   aie::store_v(o + TQ * HD + TQ, aie::load_v<32>(st + ST_L));
 }

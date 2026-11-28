@@ -1082,20 +1082,26 @@ struct WideOldAttention {
 
 // One dispatch covers 256 query rows, all heads and 1,280 keys (inkling2/near_attention.py).
 struct NearAttention {
+    // inkling2-near-v3. QK and PV run on the bfp16 multiply: Q, K and V go out as 8 x 8 bfp16 sub-tiles (72
+    // bytes) in two panels, hi and lo = x - hi. Q [row octet][dim octet][panel], rows of a sub-tile are query rows;
+    // K [key octet][dim octet][panel], rows are keys; V [dim octet][key octet][panel], rows are dims (V transposed).
     // A core keeps its 48-column relative strip: a key chunk's frame brings the 16 columns that are new for the
-    // chunk, and a query object (two frames) carries the plane, the meta words and the 32 columns that prime
-    // chunk 0 (inkling2-near-v2).
+    // chunk. Query objects are two frames: the first holds Q, the meta words and the 32 strip columns that prime
+    // chunk 0, the second the relative query's hi and lo BF16 planes.
     static constexpr size_t rows = 256, core_rows = 32, cores = rows / core_rows, chunk = 16, strip = 48, fresh = 16;
-    static constexpr size_t key_bytes = chunk * dim * sizeof(uint16_t);
+    static constexpr size_t sub_bytes = 8 * BFP16_BLOCK_BYTES;
+    static constexpr size_t key_bytes = (chunk / 8) * (dim / 8) * 2 * sub_bytes;
     static constexpr size_t fresh_words = relative_dim * fresh, part_words = 4 * fresh_words;
     static constexpr size_t frame_bytes = key_bytes + part_words * sizeof(uint16_t);
-    static constexpr size_t q_words = (dim + relative_dim) * core_rows, q_frames = 2, meta_words = 32;
+    static constexpr size_t q_bytes = (core_rows / 8) * (dim / 8) * 2 * sub_bytes, q_frames = 2, meta_bytes = 64;
+    static constexpr size_t rel_words = relative_dim * core_rows;
     static constexpr size_t prime_columns = strip - fresh, prime_words = relative_dim * prime_columns;
     static constexpr size_t q_object = q_frames * frame_bytes;
     static constexpr size_t out_words = core_rows * dim + 2 * core_rows;
     static constexpr size_t query_bytes = heads * 2 * cores * q_object;
     static constexpr size_t output_values = heads * cores * out_words;
-    static_assert((q_words + meta_words + prime_words) * sizeof(uint16_t) <= q_object);
+    static_assert(q_bytes + meta_bytes + prime_words * sizeof(uint16_t) <= q_object);
+    static_assert(2 * rel_words * sizeof(uint16_t) <= frame_bytes);
 
     size_t chunks, span;
     xrt::hw_context context;
@@ -1103,6 +1109,19 @@ struct NearAttention {
     xrt::bo insts, query, kv, output;
     size_t count = 0;
     std::array<xrt::bo, layers> strips;
+    // Encoded chunks of committed keys, per visit: a chunk is the same bytes for every block that reads it (up to
+    // five near launches), and a sequence's committed keys do not change, so it is encoded once. A slot holds the
+    // chunk with that index modulo the slot count; reset_attention_cache() empties them.
+    static constexpr size_t encoded_slots = 96, encoded_visits = 2 * layers;
+    struct Encoded {
+        std::vector<long> index;
+        std::vector<uint8_t> bytes;
+    };
+    std::array<Encoded, encoded_visits> encoded;
+
+    void clear_encoded() noexcept {
+        for (auto& e : encoded) e.index.clear();
+    }
 
     NearAttention(xrt::device& device, const std::filesystem::path& root, size_t chunk_count)
         : chunks(chunk_count), span(chunk_count * chunk) {
@@ -1115,7 +1134,7 @@ struct NearAttention {
         std::memcpy(insts.map<void*>(), words.data(), count * sizeof(uint32_t));
         insts.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         query = xrt::ext::bo(device, padded_bo(query_bytes));
-        kv = xrt::ext::bo(device, padded_bo(2 * kv_heads * span * dim * sizeof(uint16_t)));
+        kv = xrt::ext::bo(device, padded_bo(2 * kv_heads * chunks * key_bytes));
         output = xrt::ext::bo(device, padded_bo(output_values * sizeof(float)));
     }
 
@@ -1153,12 +1172,12 @@ struct NearAttention {
 #pragma omp parallel for schedule(static)
         for (int h = 0; h < static_cast<int>(heads); ++h) {
             for (size_t w = 0; w < cores; ++w) {
-                auto* hi = reinterpret_cast<uint16_t*>(base + ((h * 2 + 0) * cores + w) * q_object);
-                auto* lo = reinterpret_cast<uint16_t*>(base + ((h * 2 + 1) * cores + w) * q_object);
-                std::fill_n(hi, q_words, uint16_t{0});
-                std::fill_n(lo, q_words, uint16_t{0});
+                auto* q = base + ((h * 2 + 0) * cores + w) * q_object;
+                auto* rel = reinterpret_cast<uint16_t*>(base + ((h * 2 + 1) * cores + w) * q_object);
+                std::memset(q, 0, q_bytes);
+                std::fill_n(rel, 2 * rel_words, uint16_t{0});
                 // Columns 16..46 of chunk 0's strip, which the core moves up as the chunk's own 16 arrive.
-                auto* prime = hi + q_words + meta_words;
+                auto* prime = reinterpret_cast<uint16_t*>(q + q_bytes + meta_bytes);
                 std::fill_n(prime, prime_words, uint16_t{0});
                 for (size_t y = 0; y + fresh + 1 < strip; ++y) {
                     const long distance = strip_distance(0, w, y + fresh);
@@ -1168,12 +1187,17 @@ struct NearAttention {
                 }
                 for (size_t r = 0; r < core_rows && w * core_rows + r < view.rows; ++r) {
                     const size_t at = (w * core_rows + r) * heads + h;
-                    for (size_t d = 0; d < dim + relative_dim; ++d) {
-                        const float x = d < dim ? view.query[at * dim + d] * scale
-                                                : view.relative[at * relative_dim + d - dim] * log2e;
+                    alignas(32) float scaled[dim];
+                    for (size_t d = 0; d < dim; ++d) scaled[d] = view.query[at * dim + d] * scale;
+                    for (size_t block = 0; block < dim / 8; ++block) {
+                        auto* hi = q + ((((r / 8) * (dim / 8) + block) * 2) * 8 + r % 8) * BFP16_BLOCK_BYTES;
+                        bfp16_encode_hilo(scaled + 8 * block, hi, hi + sub_bytes);
+                    }
+                    for (size_t d = 0; d < relative_dim; ++d) {
+                        const float x = view.relative[at * relative_dim + d] * log2e;
                         const uint16_t high = f32_to_bf16(x);
-                        hi[d * core_rows + r] = high;
-                        lo[d * core_rows + r] = f32_to_bf16(x - bf16_to_f32(high));
+                        rel[d * core_rows + r] = high;
+                        rel[rel_words + d * core_rows + r] = f32_to_bf16(x - bf16_to_f32(high));
                     }
                 }
             }
@@ -1188,37 +1212,90 @@ struct NearAttention {
         auto* base = query.map<uint8_t*>();
         for (size_t h = 0; h < heads; ++h)
             for (size_t w = 0; w < cores; ++w)
-                std::memcpy(base + ((h * 2) * cores + w) * q_object + q_words * sizeof(uint16_t), meta.data(),
-                            sizeof(meta));
+                std::memcpy(base + ((h * 2) * cores + w) * q_object + q_bytes, meta.data(), sizeof(meta));
         query.sync(XCL_BO_SYNC_BO_TO_DEVICE, query_bytes, 0);
     }
 
-    // K then V planes of [kv head][span keys][128]. Keys outside [low, position + rows) are zero.
-    void pack_kv(const Inkling2AttentionView& view, long kbase, long low) {
-        auto* dst = kv.map<uint16_t*>();
+    // K then V planes of [kv head][chunk] bfp16 chunks (hi and lo panels). Keys outside [low, position + rows)
+    // are zero. K sub-tiles are [key octet][dim octet] with keys as rows; V sub-tiles are [dim octet][key octet]
+    // with dims as rows, eight keys each.
+    void pack_kv(const Inkling2AttentionView& view, long kbase, long low, bool reuse) {
+        auto* dst = kv.map<uint8_t*>();
         const long end = static_cast<long>(view.position + view.rows);
+        const long long jobs = static_cast<long long>(2 * kv_heads * chunks);
+        // 1: the chunk is in the visit's store; 2: it goes there after this encode.
+        std::vector<uint8_t> stored(chunks, 0);
+        Encoded* store = reuse && view.visit < encoded_visits && chunks <= encoded_slots ? &encoded[view.visit] : nullptr;
+        if (store) {
+            if (store->index.empty()) {
+                store->index.assign(encoded_slots, -1);
+                store->bytes.resize(encoded_slots * 2 * kv_heads * key_bytes);
+            }
+            for (size_t c = 0; c < chunks; ++c) {
+                const long first = kbase + static_cast<long>(c * chunk);
+                if (first < 0 || first < low || first + static_cast<long>(chunk) > static_cast<long>(view.position) ||
+                    first % static_cast<long>(chunk))
+                    continue;
+                const long index = first / static_cast<long>(chunk);
+                auto& slot = store->index[static_cast<size_t>(index) % encoded_slots];
+                stored[c] = slot == index ? 1 : 2;
+                slot = index;
+            }
+        }
 #pragma omp parallel for schedule(static)
-        for (int plane_head = 0; plane_head < static_cast<int>(2 * kv_heads); ++plane_head) {
-            const bool values = plane_head >= static_cast<int>(kv_heads);
+        for (long long job = 0; job < jobs; ++job) {
+            const size_t plane_head = static_cast<size_t>(job) / chunks, c = static_cast<size_t>(job) % chunks;
+            const bool values = plane_head >= kv_heads;
             const size_t head = plane_head % kv_heads;
-            auto* out = dst + plane_head * span * dim;
+            auto* out = dst + (plane_head * chunks + c) * key_bytes;
+            uint8_t* kept = nullptr;
+            if (stored[c]) {
+                const size_t slot = static_cast<size_t>((kbase + static_cast<long>(c * chunk)) / static_cast<long>(chunk)) %
+                                    encoded_slots;
+                kept = store->bytes.data() + (slot * 2 * kv_heads + plane_head) * key_bytes;
+                if (stored[c] == 1) {
+                    std::memcpy(out, kept, key_bytes);
+                    continue;
+                }
+            }
             const uint16_t* cached = values ? view.cached_value : view.cached_key;
             const uint16_t* pending = values ? view.pending_value : view.pending_key;
-            for (size_t j = 0; j < span; ++j) {
-                const long key = kbase + static_cast<long>(j);
-                auto* row = out + j * dim;
+            alignas(32) float rows_f[chunk][dim];
+            bool any = false;
+            for (size_t j = 0; j < chunk; ++j) {
+                const long key = kbase + static_cast<long>(c * chunk + j);
                 if (key < low || key >= end) {
-                    std::fill_n(row, dim, uint16_t{0});
+                    std::fill_n(rows_f[j], dim, 0.0f);
                     continue;
                 }
                 const size_t p = static_cast<size_t>(key);
-                const uint16_t* src = p < view.position
-                    ? cached + (view.ring ? p % view.ring : p) * kv_width
-                    : pending + (p - view.position) * kv_width;
-                std::memcpy(row, src + head * dim, dim * sizeof(uint16_t));
+                const uint16_t* src = (p < view.position ? cached + (view.ring ? p % view.ring : p) * kv_width
+                                                         : pending + (p - view.position) * kv_width) + head * dim;
+                for (size_t d = 0; d < dim; ++d) rows_f[j][d] = bf16_to_f32(src[d]);
+                any = true;
             }
+            if (!any) {
+                std::memset(out, 0, key_bytes);
+                continue;
+            }
+            if (!values) {
+                for (size_t j = 0; j < chunk; ++j)
+                    for (size_t block = 0; block < dim / 8; ++block) {
+                        auto* hi = out + ((((j / 8) * (dim / 8) + block) * 2) * 8 + j % 8) * BFP16_BLOCK_BYTES;
+                        bfp16_encode_hilo(rows_f[j] + 8 * block, hi, hi + sub_bytes);
+                    }
+            } else {
+                for (size_t d = 0; d < dim; ++d)
+                    for (size_t octet = 0; octet < chunk / 8; ++octet) {
+                        float across[8];
+                        for (size_t j = 0; j < 8; ++j) across[j] = rows_f[octet * 8 + j][d];
+                        auto* hi = out + ((((d / 8) * (chunk / 8) + octet) * 2) * 8 + d % 8) * BFP16_BLOCK_BYTES;
+                        bfp16_encode_hilo(across, hi, hi + sub_bytes);
+                    }
+            }
+            if (kept) std::memcpy(kept, out, key_bytes);
         }
-        kv.sync(XCL_BO_SYNC_BO_TO_DEVICE, 2 * kv_heads * span * dim * sizeof(uint16_t), 0);
+        kv.sync(XCL_BO_SYNC_BO_TO_DEVICE, 2 * kv_heads * chunks * key_bytes, 0);
     }
 
     static void merge(const float* result, float* out, float* peaks, float* masses, size_t active_rows) {
@@ -1539,7 +1616,7 @@ public:
                     decode_attention_ = true;
                 }
                 if (const auto block = info.find("near_attention"); block != info.end()) {
-                    if (abi != "inkling2-routed-v11" || block->at("format") != "inkling2-near-v2" ||
+                    if (abi != "inkling2-routed-v11" || block->at("format") != "inkling2-near-v3" ||
                         contexts.at("near-attention") != "near-attention.xclbin" ||
                         kernels.at("near-attention").at("insts") != "near-attention.bin" ||
                         block->at("chunks").get<size_t>() != 80)
@@ -2024,6 +2101,7 @@ public:
     void reset_attention_cache(uint64_t sequence) noexcept override {
         if (wide_old_) wide_old_->packed_keys.clear(sequence);
         wide_old_cache_exhausted_ = false;
+        if (near_) near_->clear_encoded();
     }
 
     bool project_attention_inputs(const GgufFile& file, size_t layer, size_t rows,
@@ -2855,7 +2933,7 @@ private:
         for (; first <= kbase; first += span) {
             const long low = std::max(first, std::max(covered, 0L));
             attention.set_meta(view, first, low);
-            attention.pack_kv(view, first, low);
+            attention.pack_kv(view, first, low, first == kbase);
             const auto* state = dispatch(attention.kernel, attention.insts, attention.count, attention.query,
                                          attention.kv, &strips, attention.output, Near::output_values,
                                          "near attention");

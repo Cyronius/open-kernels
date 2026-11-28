@@ -6246,6 +6246,47 @@ bfp16 rewrite of QK and PV would free (the query planes are 18 KB of a core's 64
 
 Kept: v2 (8 KB of core memory freed, fewer bytes), the key queue one deep.
 
+### Speed program, step 3: near attention's QK and PV on the bfp16 multiply (2026-11-27)
+
+`inkling2-near-v3`. The host sends Q, K and V as 8 x 8 bfp16 sub-tiles in two panels (hi and lo = x - hi; K with
+keys as rows, V transposed so that dims are rows), and the core computes scores as `mac_8x8_8x8T(K, Q)` over the
+128 dims in three terms (hi.hi, hi.lo, lo.hi), lays them out as S^T rows for the unchanged bias and softmax, turns
+a chunk's probabilities into [row][key] sub-tiles by an eight-way interleave (twelve zips) and one native
+conversion, and accumulates `mac_8x8_8x8T(V^T, P)` into O as [dim octet][row octet] blocks, which `na_store` lays
+out as O^T. The query buffers are 12 KB of a core's memory against 21 KB.
+
+| | v2 (BF16 multiply-adds) | v3 (bfp16 multiply) |
+| --- | ---: | ---: |
+| ms a near launch, in the engine (load average 25) | 7.20 | 4.58 (4.15-4.63 over five more runs) |
+| Attention per 2,048-token chunk | 4,939 ms | 3,653 ms |
+| Mean KL against llama.cpp, 2,048 + 256 rows, BF16 K/V | 0.00164 | 0.00134 |
+| Same top token as llama.cpp | 255 of 257 | 255 of 257 |
+| Mean KL, K4/V4 bundle | 0.01002 | 0.01031 |
+| Same top token, K4/V4 bundle | 241 of 257 | 242 of 257 |
+
+The operator is less exact than v2 and the logits do not show it. Against the host reference on real data
+(`INKLING2_TEST_NEAR_CHECK`, 96 visits at 512 tokens): row relative L2 median 2.5e-3, worst median 5.8e-3, worst
+row 2.7e-2, where v2 and the 16-row route are at 4e-6 and 1.7e-4. That is the one-panel probabilities (an 8-bit
+mantissa a value, one exponent for a row's eight keys); a second panel needs the bfp16 value back as a float,
+which the core has no conversion for. Partial accept is 30 of 30 on both bundles (verify and decode do not use
+this kernel). `gates/near-v3`, `gates/phaseN3.log`, `gates/phaseN3b.log`, `gates/phaseP5b.log`.
+
+What a launch costs before any arithmetic, standalone with zero buffers (every chunk skipped): 0.49 ms with 1
+chunk, 0.59 with 16, 0.95 with 40, 1.2 with 80: about 0.48 ms fixed and 9 us a chunk index (six head passes). The
+2.9 ms of the engine's "transfer only" ablation was mostly not the device: the dispatch timer also holds the
+output sync and the finite scan of 3.2 MB, on a host at a load average near 30. Frame queues two deep (both fit
+a core now) do not change a launch (4.15 / 4.63 ms against 4.32 / 4.55).
+
+So a v3 launch is about 1.2 ms of frames and launch, 1.8 ms of bias and softmax, a few tenths for QK and PV, and
+the host's share of the dispatch. Left for attention: the host side (the merge, the sync and scan), then bias and
+softmax.
+
+The host no longer encodes K and V for every launch: an encoded 16-key chunk of committed keys is kept per visit
+(96 slots, about 7 MB a visit) and copied into the later launches that read it, up to five; only the block's own
+16 chunks are encoded each time. Same bits (`gates/near-store`: prefill logits and 64 of 64 decode rows). Its
+timing could not be read: the two 8K runs of the comparison differed by 1.5x in every stage, the load of the
+other session's job moving under them.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools

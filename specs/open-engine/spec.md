@@ -6427,12 +6427,19 @@ with no visible keys leaves that row's peak, mass and numerator unchanged. The q
 the mode in reserved word 7. It defaults to zero on older readers, and a bundle without the field
 keeps the original reader behavior.
 
-The optional `near_attention` field (`format: inkling2-near-v2`, `chunks: 80`; v2 since 2026-11-27: a key or value frame is 6,144 bytes, the 16-key chunk and the 16 strip columns that are new for each of the column's four cores, a core keeps its 48-column strip and moves it up by 16 a chunk, and a query object is two frames holding the plane, the meta words and the 32 columns that prime chunk 0) names a stream that computes
+The optional `near_attention` field (`format: inkling2-near-v3`, `chunks: 80`) names a stream that computes
 one prefill block of up to 256 rows for all heads over 1,280 keys in one dispatch: the 1,024-key relative range
 before the block plus the block. The reader uses it for blocks of 17 to 256 rows that start on a 16-key position.
 Older full-attention keys go through the same stream in 1,280-key segments, or through the wide older-key route
 when the bundle has one. The host applies the sink and merges each segment's FP32 numerator, row maxima (log2
-units) and masses. The optional `attention_decode: keys-as-lanes-v1` field marks shared attention streams whose
+units) and masses. In v3 (2026-11-27) QK and PV run on the bfp16 matrix multiply and the operands are 8 x 8
+bfp16 sub-tiles (72 bytes) in two panels, hi and lo = x - hi: Q as [row octet][dim octet][panel] with query rows as
+a sub-tile's rows, a 16-key chunk of K as [key octet][dim octet][panel] with keys as rows, and of V as
+[dim octet][key octet][panel] with dims as rows (V transposed), 4,608 bytes a chunk. A key or value frame is the
+chunk and, for each of the column's four cores, the 16 relative-strip columns that are new for the chunk
+(6,656 bytes); a core keeps its 48-column strip and moves it up by 16 a chunk. Query objects are two frames: the
+first holds Q (9,216 bytes), 16 meta words and the 32 strip columns that prime chunk 0, the second the relative
+query's hi and lo BF16 planes. The probabilities enter PV as one bfp16 panel. The optional `attention_decode: keys-as-lanes-v1` field marks shared attention streams whose
 workers accept up to eight decode or verify rows with K transposed and host FP32 relative bias plus masks in the
 strip area (query header words 5 and 6). Chunk partitions and empty-chunk handling stay as above, so verify and
 decode rows follow the same arithmetic. Bundles without either field keep the earlier routes.
