@@ -139,7 +139,7 @@ def instrument_npu(src):
                      '            wide.upload_cache(view, first, count);\n'
                      '            perf::add(perf::attention_old_upload, old_stage);\n'
                      '            old_stage = perf::Clock::now();')
-        npu = insert(npu, '                                         wide.output, Wide::output_values, "wide older-key attention");',
+        npu = insert(npu, '                                         wide.output, Wide::output_values, "wide older-key attention", route);',
                      '            perf::add(large ? perf::attention_old_dispatch_16k : perf::attention_old_dispatch_4k, old_stage);\n'
                      '            perf::Measure merge{perf::attention_old_merge};')
     npu = insert(npu, 'project_attention(const Inkling2AttentionView& view) override {', '        perf::Measure measure{perf::attention};')
@@ -157,7 +157,7 @@ def instrument_npu(src):
         anchor = '            const auto* state = dispatch(attention.kernel, attention.insts,'
         npu = change(npu, anchor, '            perf::add(perf::attention_near_prepare, near_stage);\n'
                                   '            near_stage = perf::Clock::now();\n' + anchor)
-        npu = insert(npu, '                                         "near attention");',
+        npu = insert(npu, '                                         "near attention", true, near_route());',
                      '            perf::add(perf::attention_near_dispatch, near_stage);\n'
                      '            near_stage = perf::Clock::now();')
         npu = insert(npu, '            Near::merge(state, out.data(), peaks.data(), masses.data(), view.rows);',
@@ -212,7 +212,9 @@ def instrument_npu(src):
                  '        perf::Measure unpack{perf::group_unpack};\n        if (sums)\n'
                  '            block_layout::unpack_grouped_sums(')
     npu = insert(npu, '        const float* result = fetch(lane);', '        perf::Measure unpack{perf::group_unpack};')
-    npu = change(npu, '        xrt::run run(kernel);', '        auto stage = perf::Clock::now();\n        xrt::run run(kernel);')
+    npu = change(npu, '        xrt::run run = route ? ElfSets::take(*route) : xrt::run(kernel);',
+                 '        auto stage = perf::Clock::now();\n'
+                 '        xrt::run run = route ? ElfSets::take(*route) : xrt::run(kernel);')
     npu = insert(npu, '        failed_ = true;\n        run.start();',
                  '        perf::add(perf::dispatch_configure, stage);\n'
                  '        if (perf::grouped) perf::add(perf::configure, stage);\n        stage = perf::Clock::now();')
@@ -252,8 +254,9 @@ def instrument_npu_overlap(npu):
         prefix = '' if condition == 'true' else f'if ({condition}) '
         npu = change_all(npu, line, f'{indent}const auto profile_start = perf::Clock::now();\n{line}\n'
                      f'{indent}{prefix}perf::add(perf::{stage}, profile_start);')
-    npu = change(npu, '        xrt::run next(*lane.kernel);',
-                 '        const auto configure_start = perf::Clock::now();\n        xrt::run next(*lane.kernel);')
+    npu = change(npu, '        xrt::run next;\n        if (lane.route && lane.patch && !lane.fused) {',
+                 '        const auto configure_start = perf::Clock::now();\n'
+                 '        xrt::run next;\n        if (lane.route && lane.patch && !lane.fused) {')
     # NPU time of the expert launches: in flight (start to the end of the wait) and idle between two launches
     # of one expert stage.
     npu = change(npu, '        overlap_run_.start();',
@@ -262,7 +265,7 @@ def instrument_npu_overlap(npu):
                  '        overlap_run_.start();\n'
                  '        perf::flight_start = perf::Clock::now();\n'
                  '        if (lane.expert) perf::add(perf::configure, configure_start);')
-    npu = insert(npu, '        overlap_flight_ = nullptr;\n        failed_ = false;\n        lane.done = lane.fresh = true;',
+    npu = insert(npu, '        overlap_route_ = nullptr;\n        failed_ = false;\n        lane.done = lane.fresh = true;',
                  '        if (lane.expert) {\n'
                  '            perf::add(perf::expert_flight, perf::flight_start);\n'
                  '            perf::idle_start = perf::Clock::now();\n'

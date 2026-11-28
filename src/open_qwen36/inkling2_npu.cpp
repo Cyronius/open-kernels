@@ -10,6 +10,7 @@
 #include "stream_patch.hpp"
 #include "open_qwen36/inkling2_singleton_io.hpp"
 
+#include "xrt/experimental/xrt_elf.h"
 #include "xrt/experimental/xrt_ext.h"
 #include "xrt/experimental/xrt_xclbin.h"
 #include "xrt/xrt_bo.h"
@@ -29,6 +30,7 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <map>
 #include <new>
 #include <stdexcept>
 #include <thread>
@@ -115,6 +117,85 @@ struct Stream {
         count = words.size();
         instruction = xrt::bo(device, count * sizeof(uint32_t), xrt::bo::flags::cacheable, group);
         std::memcpy(instruction.map<void*>(), words.data(), count * sizeof(uint32_t));
+    }
+};
+
+// The prefill streams as kernel sets of one hardware context (manifest prefill_elf, format
+// inkling2-prefill-elf-v1; recipes/inkling2_prefill_elf.py). A prefill visit launches on four images in turn (a
+// full-attention visit on five), and entering an xclbin context costs about 4 ms whatever its size; as sets of one
+// full ELF a set change is a configure-only kernel of 0.6-0.9 ms. A stream the manifest names is run as its ELF kernel, with its buffers as
+// arguments 0.., after the set's configure kernel when another set (or another context of this process) ran last.
+// The two variants of a configure kernel are issued in turn: each starts by loading an empty image, and the
+// firmware skips a load of the image it loaded last (open_kernels/compose_elf.py).
+//
+// A run of an ELF kernel is never destroyed while the context lives: take() hands out a kernel's idle run (or makes
+// one), give() returns it after its wait, and its arguments are bound again for the next launch. Destroying a
+// completed run after a later run had been made (`run = next`) hung a later launch of the context (state 8; measured
+// on XRT 2.27 under Linux with any of the kernels); runs that stay alive, and runs reused, did not. A reused
+// configure run is also about 0.3 ms faster than a new one, which copies the set's control code.
+struct ElfSets {
+    struct Route {
+        xrt::kernel kernel;
+        std::string set;
+        std::vector<xrt::run> idle;
+    };
+    struct Configure {
+        xrt::kernel kernel;
+        xrt::run run;
+    };
+    xrt::hw_context context;
+    std::map<std::string, Route> routes;  // by the bundle's instruction file
+    std::map<std::string, std::array<Configure, 2>> configure;
+    std::string current;
+    unsigned turn = 0;
+
+    ElfSets(xrt::device& device, const std::filesystem::path& root, const nlohmann::json& info) {
+        if (info.at("format").get<std::string>() != "inkling2-prefill-elf-v1")
+            throw std::runtime_error("Inkling 2 NPU: unknown prefill ELF format");
+        const xrt::elf elf((root / info.at("file").get<std::string>()).string());
+        context = xrt::hw_context(device, elf);
+        for (const auto& [set, names] : info.at("configure").items())
+            for (size_t variant = 0; variant < 2; ++variant)
+                configure[set][variant].kernel = xrt::ext::kernel(context, names.at(variant).get<std::string>());
+        // Test-only: INKLING2_TEST_PREFILL_ELF_SETS=<set>,<set> keeps the other sets' streams in their xclbin contexts.
+        const char* only = std::getenv("INKLING2_TEST_PREFILL_ELF_SETS");
+        for (const auto& [file, name] : info.at("streams").items()) {
+            const auto kernel = name.get<std::string>();
+            const auto set = kernel.substr(0, kernel.find(':'));
+            if (!configure.count(set)) throw std::runtime_error("Inkling 2 NPU: prefill ELF stream without its set");
+            if (only && ("," + std::string(only) + ",").find("," + set + ",") == std::string::npos) continue;
+            routes[file] = Route{xrt::ext::kernel(context, kernel), set, {}};
+        }
+    }
+
+    Route* find(const std::string& file) {
+        const auto found = routes.find(file);
+        return found == routes.end() ? nullptr : &found->second;
+    }
+
+    static xrt::run take(Route& route) {
+        if (route.idle.empty()) return xrt::run(route.kernel);
+        xrt::run run = std::move(route.idle.back());
+        route.idle.pop_back();
+        return run;
+    }
+
+    // After the run's wait has returned.
+    static void give(Route& route, xrt::run& run) {
+        route.idle.push_back(std::move(run));
+        run = xrt::run{};
+    }
+
+    void enter(const std::string& set, std::chrono::milliseconds timeout) {
+        if (set == current) return;
+        current.clear();
+        auto& [kernel, run] = configure.at(set)[turn & 1];
+        if (!run) run = xrt::run(kernel);
+        run.start();
+        if (run.wait(timeout) != ERT_CMD_STATE_COMPLETED)
+            throw std::runtime_error("Inkling 2 NPU: could not configure the prefill set " + set);
+        ++turn;
+        current = set;
     }
 };
 
@@ -1846,6 +1927,16 @@ public:
         if (head) head_ = std::make_unique<Head>(device_, root, "head", 1);
         if (dense) dense_ = std::make_unique<dense_layout::Dense>(device_, root);
         if (dense_bfp16_) bfp_dense_ = std::make_unique<bfp_dense_layout::BfpDense>(device_, root);
+        // Test-only: INKLING2_TEST_NO_PREFILL_ELF keeps every prefill stream in its own xclbin context.
+        if (const auto elf = info.find("prefill_elf");
+            elf != info.end() && !std::getenv("INKLING2_TEST_NO_PREFILL_ELF")) {
+            try {
+                elf_ = std::make_unique<ElfSets>(device_, root, *elf);
+            } catch (const std::exception& error) {
+                // A stack without full-ELF contexts still has the bundle's xclbin images.
+                std::fprintf(stderr, "inkling2: prefill ELF not used (%s)\n", error.what());
+            }
+        }
         if (const auto loop = info.find("loop_controller"); loop != info.end())
             controller_ = std::make_unique<controller_layout::Controller>(device_, root, *loop);
         const size_t max_rows = std::max({block_rows_, grouped_rows_ * slots, compact ? compact_m : size_t{0}});
@@ -2008,6 +2099,9 @@ public:
         lane.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, slots * a_bytes, 0);
         // The stream takes these expert addresses in launch(), between launches.
         lane.patch = &stream;
+        lane.route = elf_ && prefill_bfp_
+                         ? elf_->find(std::string("prefill-") + (iq4 ? "iq4" : "q8") + (down ? "-down.bin" : "-up.bin"))
+                         : nullptr;
         lane.fused = nullptr;
         lane.down_weights = nullptr;
         lane.ids = ids;
@@ -2231,6 +2325,7 @@ public:
         }
         lane.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, slots * a_bytes, 0);
         lane.patch = nullptr;
+        lane.route = nullptr;
         lane.fused = &stream;
         lane.down_weights = &down_pool.bo;
         lane.ids = ids;
@@ -2898,8 +2993,19 @@ private:
                 }
             into.sync(XCL_BO_SYNC_BO_TO_DEVICE, rows * blocks * BFP16_BLOCK_BYTES, 0);
         };
+        ElfSets::Route* route = elf_ ? elf_->find(std::string(shape.name) + ".bin") : nullptr;
         const auto begin = [&](xrt::bo& from, xrt::bo& into) {
             failed_ = true;
+            if (route) {
+                elf_->enter(route->set, timeout_);
+                xrt::run launch = ElfSets::take(*route);
+                launch.set_arg(0, weights);
+                launch.set_arg(1, from);
+                launch.set_arg(2, into);
+                launch.start();
+                return launch;
+            }
+            leave_elf();
             xrt::run launch(bfp_dense_->kernel);
             launch.set_arg(0, 3);
             launch.set_arg(1, stream.instruction);
@@ -2945,6 +3051,7 @@ private:
                 fail("dispatch failed for " + prefix + shape.name + " (state " + std::to_string(status) + ")");
             }
             failed_ = false;
+            if (route) ElfSets::give(*route, flight);
             if (more) flight = begin(*inputs[pair ^ 1], *outputs[pair ^ 1]);
             collect(base, *outputs[pair]);
             pair ^= 1;
@@ -3009,6 +3116,7 @@ private:
                 pack(at, std::min(rows, count - at), lane.input.map<uint8_t*>(), lane.row_shifts.data());
                 lane.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, input_bytes, 0);
                 lane.patch = nullptr;
+                lane.route = nullptr;
                 lane.fused = nullptr;
                 lane.down_weights = nullptr;
                 lane.instruction = stream.instruction;
@@ -3284,7 +3392,7 @@ private:
             attention.pack_kv(view, first, low, first == kbase);
             const auto* state = dispatch(attention.kernel, attention.insts, attention.count, attention.query,
                                          attention.kv, &strips, attention.output, Near::output_values,
-                                         "near attention");
+                                         "near attention", true, near_route());
             Near::merge(state, out.data(), peaks.data(), masses.data(), view.rows);
         }
         for (size_t lane = 0; lane < masses.size(); ++lane) {
@@ -3319,6 +3427,7 @@ private:
         std::unique_ptr<Block> flying;
         xrt::run run;
         xrt::bo flying_output;
+        ElfSets::Route* const route = near_route();
         // Waits for the launch in flight and returns its tile; the caller merges it after starting the next one.
         const auto land = [&]() -> const float* {
             const auto landed_state = run.wait(timeout_);
@@ -3326,6 +3435,7 @@ private:
                 if (landed_state == ERT_CMD_STATE_TIMEOUT) run.abort();
                 fail("dispatch failed for near attention (state " + std::to_string(landed_state) + ")");
             }
+            if (route) ElfSets::give(*route, run);
             flying_output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, Near::output_values * sizeof(float), 0);
             NpuExperts::read_fence();
             const auto* tile = flying_output.map<const float*>();
@@ -3368,14 +3478,19 @@ private:
             attention.set_meta(view, kbase, std::max(kbase, 0L));
             attention.pack_kv(view, kbase, std::max(kbase, 0L), true);
             const float* landed = flying ? land() : nullptr;
-            xrt::run next(attention.kernel);
-            next.set_arg(0, 3);
-            next.set_arg(1, attention.insts);
-            next.set_arg(2, static_cast<int>(attention.count));
-            next.set_arg(3, attention.query);
-            next.set_arg(4, attention.kv);
-            next.set_arg(5, table);
-            next.set_arg(6, attention.output);
+            if (route) elf_->enter(route->set, timeout_);
+            else leave_elf();
+            xrt::run next = route ? ElfSets::take(*route) : xrt::run(attention.kernel);
+            const int base = route ? 0 : 3;
+            if (!route) {
+                next.set_arg(0, 3);
+                next.set_arg(1, attention.insts);
+                next.set_arg(2, static_cast<int>(attention.count));
+            }
+            next.set_arg(base, attention.query);
+            next.set_arg(base + 1, attention.kv);
+            next.set_arg(base + 2, table);
+            next.set_arg(base + 3, attention.output);
             failed_ = true;
             next.start();
             // The launch that landed is merged while this one runs.
@@ -3506,8 +3621,10 @@ private:
             const size_t count = large ? Wide::long_keys : Wide::short_keys;
             const auto& stream = wide.streams[large];
             wide.upload_cache(view, first, count);
+            ElfSets::Route* route =
+                elf_ ? elf_->find(large ? "wide-old-attention-16384.bin" : "wide-old-attention-4096.bin") : nullptr;
             const auto* state = dispatch(wide.kernel, stream.insts, stream.count, wide.query, wide.key_value,
-                                         wide.output, Wide::output_values, "wide older-key attention");
+                                         wide.output, Wide::output_values, "wide older-key attention", route);
             Wide::merge(state, out, peaks, masses, view.rows);
             first += count;
         }
@@ -3521,21 +3638,28 @@ private:
 
     const float* dispatch(const xrt::kernel& kernel, const xrt::bo& instruction, size_t count,
                           const xrt::bo& first, const xrt::bo& second, xrt::bo& output,
-                          size_t rows, const std::string& tensor) {
-        return dispatch(kernel, instruction, count, first, second, nullptr, output, rows, tensor);
+                          size_t rows, const std::string& tensor, ElfSets::Route* route = nullptr) {
+        return dispatch(kernel, instruction, count, first, second, nullptr, output, rows, tensor, true, route);
     }
 
+    // `route`: the stream's kernel in the prefill ELF, when it has one; its buffers are then arguments 0...
     const float* dispatch(const xrt::kernel& kernel, const xrt::bo& instruction, size_t count,
                           const xrt::bo& first, const xrt::bo& second, const xrt::bo* third, xrt::bo& output,
-                          size_t rows, const std::string& tensor, bool floats = true) {
-        xrt::run run(kernel);
-        run.set_arg(0, 3);
-        run.set_arg(1, instruction);
-        run.set_arg(2, static_cast<int>(count));
-        run.set_arg(3, first);
-        run.set_arg(4, second);
-        if (third) run.set_arg(5, *third);
-        run.set_arg(third ? 6 : 5, output);
+                          size_t rows, const std::string& tensor, bool floats = true,
+                          ElfSets::Route* route = nullptr) {
+        if (route) elf_->enter(route->set, timeout_);
+        else leave_elf();
+        xrt::run run = route ? ElfSets::take(*route) : xrt::run(kernel);
+        const int base = route ? 0 : 3;
+        if (!route) {
+            run.set_arg(0, 3);
+            run.set_arg(1, instruction);
+            run.set_arg(2, static_cast<int>(count));
+        }
+        run.set_arg(base, first);
+        run.set_arg(base + 1, second);
+        if (third) run.set_arg(base + 2, *third);
+        run.set_arg(base + (third ? 3 : 2), output);
         failed_ = true;
         run.start();
         const auto started = std::chrono::steady_clock::now();
@@ -3550,6 +3674,7 @@ private:
             if (state == ERT_CMD_STATE_TIMEOUT) run.abort();
             fail("dispatch failed for " + tensor + " (state " + std::to_string(state) + ")");
         }
+        if (route) ElfSets::give(*route, run);
         output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, rows * sizeof(float), 0);
         NpuExperts::read_fence();
         const auto* result = output.map<const float*>();
@@ -3679,6 +3804,11 @@ private:
     std::unique_ptr<SingletonDecode> singleton_;
     std::array<Pool, 2 * layers> compact_pools_, singleton_pools_;
     std::chrono::milliseconds timeout_;
+    // The prefill streams in one hardware context, when the bundle has the ELF (manifest prefill_elf).
+    std::unique_ptr<ElfSets> elf_;
+    // The ELF kernel of the overlapped launch in flight, whose run goes back to it in settle().
+    ElfSets::Route* overlap_route_ = nullptr;
+    std::map<std::pair<const void*, size_t>, xrt::bo> planes_;
     bool failed_ = false;
     bool aligned_chunks_ = false;
     bool wide_old_enabled_ = false;
@@ -3701,6 +3831,8 @@ private:
         const xrt::bo* weights = nullptr;
         // An expert stream whose weight fills take `ids` at launch. Dense streams need no patch.
         const CompactStream* patch = nullptr;
+        // The stream's kernel in the prefill ELF: a slot's weights are then an argument, a sub-buffer of the pool.
+        ElfSets::Route* route = nullptr;
         // A fused group also takes the down pool and patches both pools at launch.
         FusedExpertStream* fused = nullptr;
         const xrt::bo* down_weights = nullptr;
@@ -3757,25 +3889,55 @@ private:
         return lane;
     }
 
+    // A classic launch of this process takes the device from the prefill ELF's context: its next launch
+    // configures its set again.
+    void leave_elf() {
+        if (elf_) elf_->current.clear();
+    }
+
+    ElfSets::Route* near_route() { return elf_ ? elf_->find("near-attention.bin") : nullptr; }
+
+    // Expert `id`'s plane of a pool as a buffer of its own, for the ELF kernels of the expert legs.
+    const xrt::bo& plane(const xrt::bo& pool, size_t id, size_t stride) {
+        const auto key = std::make_pair(pool.map<const void*>(), id);
+        auto found = planes_.find(key);
+        if (found == planes_.end()) found = planes_.emplace(key, xrt::bo(pool, stride, id * stride)).first;
+        return found->second;
+    }
+
     void launch(OverlapLane& lane) {
         if (overlap_flight_) fail("an overlapped launch is already in flight");
         if (!lane.staged || lane.done) fail("an overlapped lane is not ready to launch");
-        if (lane.patch) {
-            // A stream is patched only while no launch uses it (OPEN-DECODE-PIPELINE).
-            auto* words = lane.instruction.map<uint32_t*>();
-            for (const auto& [word, within] : lane.patch->fills)
-                words[word] = static_cast<uint32_t>(lane.ids[within / lane.patch->bytes] * lane.patch->stride);
-            lane.instruction.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        xrt::run next;
+        if (lane.route && lane.patch && !lane.fused) {
+            // The ELF kernel of an expert leg: each slot's plane of the pool as an argument, then the operand
+            // and the sums.
+            elf_->enter(lane.route->set, timeout_);
+            next = ElfSets::take(*lane.route);
+            overlap_route_ = lane.route;
+            for (size_t slot = 0; slot < slots; ++slot)
+                next.set_arg(static_cast<int>(slot), plane(*lane.weights, lane.ids[slot], lane.patch->stride));
+            next.set_arg(static_cast<int>(slots), lane.input);
+            next.set_arg(static_cast<int>(slots) + 1, lane.output);
+        } else {
+            leave_elf();
+            if (lane.patch) {
+                // A stream is patched only while no launch uses it (OPEN-DECODE-PIPELINE).
+                auto* words = lane.instruction.map<uint32_t*>();
+                for (const auto& [word, within] : lane.patch->fills)
+                    words[word] = static_cast<uint32_t>(lane.ids[within / lane.patch->bytes] * lane.patch->stride);
+                lane.instruction.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            }
+            if (lane.fused) lane.fused->patch(lane.ids);
+            next = xrt::run(*lane.kernel);
+            next.set_arg(0, 3);
+            next.set_arg(1, lane.instruction);
+            next.set_arg(2, static_cast<int>(lane.count));
+            next.set_arg(3, *lane.weights);
+            next.set_arg(4, lane.input);
+            if (lane.down_weights) next.set_arg(5, *lane.down_weights);
+            next.set_arg(lane.down_weights ? 6 : 5, lane.output);
         }
-        if (lane.fused) lane.fused->patch(lane.ids);
-        xrt::run next(*lane.kernel);
-        next.set_arg(0, 3);
-        next.set_arg(1, lane.instruction);
-        next.set_arg(2, static_cast<int>(lane.count));
-        next.set_arg(3, *lane.weights);
-        next.set_arg(4, lane.input);
-        if (lane.down_weights) next.set_arg(5, *lane.down_weights);
-        next.set_arg(lane.down_weights ? 6 : 5, lane.output);
         lane.staged = false;
         overlap_run_ = std::move(next);
         overlap_flight_ = &lane;
@@ -3794,9 +3956,12 @@ private:
         if (state != ERT_CMD_STATE_COMPLETED) {
             if (state == ERT_CMD_STATE_TIMEOUT) overlap_run_.abort();
             overlap_flight_ = nullptr;
+            overlap_route_ = nullptr;
             fail("dispatch failed for " + lane.tensor + " (state " + std::to_string(state) + ")");
         }
         overlap_flight_ = nullptr;
+        if (overlap_route_) ElfSets::give(*overlap_route_, overlap_run_);
+        overlap_route_ = nullptr;
         failed_ = false;
         lane.done = lane.fresh = true;
     }

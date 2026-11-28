@@ -197,6 +197,10 @@ def main():
     parser.add_argument("--wide-old-attention", type=Path,
                         help="parent of the optional wide-old-attention-{4096,16384} builds")
     parser.add_argument("--near-attention", type=Path, help="build of the 256-row near-range attention stream")
+    parser.add_argument("--prefill-elf", action="store_true",
+                        help="also compose the prefill streams (bfp16 dense, near attention, bfp16 expert legs) into "
+                             "one full ELF, so a visit changes kernel sets inside one hardware context "
+                             "(recipes/inkling2_prefill_elf.py; needs the prefill-<quant>-<leg>-slots builds)")
     parser.add_argument("--reclaim-packed-keys", action="store_true", help="retain exact copies of retired raw keys")
     parser.add_argument("--singleton-decode", type=Path, help="parent of the shared singleton builds")
     parser.add_argument("--loop-controller", type=Path,
@@ -504,6 +508,13 @@ def main():
             "streams": {name: f"controller-{name}.bin" for name in LOOP_CONTROLLER_STREAMS},
             "eps_bits": eps.pop(),
         }
+    if args.prefill_elf:
+        if not (args.dense_bfp16 and args.near_attention and args.grouped_blocks and bfp_experts):
+            parser.error("--prefill-elf needs the bfp16 dense, near attention and bfp16 expert builds")
+        if not (args.dense_bfp16 == args.grouped_blocks == args.near_attention.parent):
+            parser.error("--prefill-elf expects those builds under one parent directory")
+        from inkling2_prefill_elf import compose
+        manifest["prefill_elf"] = compose(args.grouped_blocks.resolve(), args.output.resolve())
     manifest["abi"] = f"inkling2-routed-v{version}"
     (args.output / "manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"

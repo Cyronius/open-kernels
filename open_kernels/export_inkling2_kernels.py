@@ -30,10 +30,14 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
             # With singleton decode, grouped Q8 prefill reads the same packed experts.
             if expert_bfp16:
                 # The bfp16 multiply over 64 rows a slot (grouped_expert_bfp.cc); no fused stream.
-                yield f"prefill-{quant}-{leg}", "inkling2/compact_decode.py", dict(
+                settings = dict(
                     INKLING2_COMPACT_FORMAT=quant, INKLING2_COMPACT_K=width, INKLING2_COMPACT_TOKENS=BFP_EXPERT_ROWS,
                     INKLING2_COMPACT_ROWS=4, INKLING2_COMPACT_BFP=1, INKLING2_COMPACT_BFP_PASS=2,
                     INKLING2_COMPACT_SPLIT_SCALE=int(singleton_decode and quant == "q8"))
+                yield f"prefill-{quant}-{leg}", "inkling2/compact_decode.py", settings
+                # The same leg with a weight argument a slot, for the prefill ELF (recipes/inkling2_prefill_elf.py).
+                yield (f"prefill-{quant}-{leg}-slots", "inkling2/compact_decode.py",
+                       dict(settings, INKLING2_COMPACT_SLOT_WEIGHTS=1))
                 continue
             yield f"prefill-{quant}-{leg}", "inkling2/compact_decode.py", dict(
                 INKLING2_COMPACT_FORMAT=quant, INKLING2_COMPACT_K=width,
@@ -125,7 +129,8 @@ def build_kernels(build_dir: Path, wide_old_attention=False, head_pair=False, si
 
 
 def package(build_dir: Path, out: Path, wide_old_attention=False, head_pair=False, singleton_decode=False,
-            reclaim_packed_keys=False, near_attention=False, kv_format="bf16", dense_bfp16=False, head_screen=False):
+            reclaim_packed_keys=False, near_attention=False, kv_format="bf16", dense_bfp16=False, head_screen=False,
+            prefill_elf=False):
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{out.name}-", dir=out.parent) as temp:
         staged = Path(temp) / "bundle"
@@ -146,6 +151,8 @@ def package(build_dir: Path, out: Path, wide_old_attention=False, head_pair=Fals
             command.extend(["--head-screen", build_dir / "head-screen"])
         if dense_bfp16:
             command.extend(["--dense-bfp16", build_dir])
+        if prefill_elf:
+            command.append("--prefill-elf")
         if singleton_decode:
             command.extend(["--singleton-decode", build_dir, "--split-prefill-q8", "--fused-experts",
                             "--kv-format", kv_format])
@@ -180,6 +187,10 @@ def main():
     parser.add_argument("--prefill-dense-bfp16", action=argparse.BooleanOptionalAction, default=True,
                         help="the dense projections of prefill blocks of 16 rows or more as whole-block bfp16 GEMMs "
                              "(designs/gemm_bfp16, about 0.8 GiB more memory); decode and verify keep the Q8 kernels")
+    parser.add_argument("--prefill-elf", action=argparse.BooleanOptionalAction, default=True,
+                        help="with the bfp16 dense and expert streams and near attention: their kernel sets in one "
+                             "full ELF as well, so that a prefill visit stays in one hardware context "
+                             "(about 1 ms a set change against about 4 ms a context entry)")
     parser.add_argument("--prefill-expert-bfp16", action=argparse.BooleanOptionalAction, default=True,
                         help="the grouped prefill expert legs on the bfp16 multiply, 64 rows a slot "
                              "(designs/inkling2/grouped_expert_bfp.cc); decode and verify keep their kernels")
@@ -206,7 +217,9 @@ def main():
                       args.kv_format, args.prefill_int_sums, args.prefill_dense_bfp16, args.prefill_expert_bfp16,
                       args.head_screen)
     package(build_dir, out, args.wide_old_attention, args.head_pair, args.singleton_decode, args.reclaim_packed_keys,
-            args.near_attention, args.kv_format, args.prefill_dense_bfp16, args.head_screen)
+            args.near_attention, args.kv_format, args.prefill_dense_bfp16, args.head_screen,
+            args.prefill_elf and args.near_attention and args.prefill_dense_bfp16 and args.prefill_expert_bfp16
+            and args.singleton_decode)
     print(f"Wrote Inkling 2 Mini v11 kernels to {out}")
 
 

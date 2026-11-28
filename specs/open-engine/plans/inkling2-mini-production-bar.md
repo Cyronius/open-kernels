@@ -7025,17 +7025,73 @@ Two more probes on the same day settle the two open points of the mechanism:
   buffer arguments), and the host passes sub-buffers of the pool: byte-equal sums in every launch, and eight
   sub-buffers cost 8 us to make (`elf-probe3/probe.log`). Ten arguments are accepted on this stack.
 
-What is left is the build-out:
+### Speed program: prefill in one hardware context (2026-11-28)
 
-1. **The bundle carries the ELF**: the recipe composes the prefill sets (dense with its four streams, near
-   attention, older-key attention, the IQ4_NL and Q8_0 expert legs in their slot-argument form) and the manifest
-   names it (writer and reader in one commit).
-2. **The engine on ELF kernels**: one context for the prefill sets, kernels by name, a configure kernel when
-   the set changes (the two variants alternated, as `compose_elf.py` explains), the classic contexts kept for
-   decode and as the fallback; the bundle carries the ELF and the manifest says so (writer and reader in one
-   commit).
-3. **What happens when another process's context runs in between** two launches of a set (the array is then
-   back at the context's empty image), and a full-model check that the ELF route gives the classic route's bits.
+Built on the probes above. The bundle now carries `prefill.elf` beside its xclbin images, and the engine runs
+the prefill streams as kernels of that one context.
+
+- **The bundle** (`open_kernels/recipes/inkling2_prefill_elf.py`, called by the recipe's `--prefill-elf`, which the
+  exporter passes by default with the bfp16 dense and expert streams and near attention): five sets, `dense` (the
+  four bfp16 projection streams), `near`, `wide` (the two older-key attention streams, when the bundle has
+  them), `xiq4` and `xq8` (the expert legs in their slot-argument form, `prefill-<quant>-<leg>-slots`, which the
+  exporter now builds beside the patched ones). The loop controller streams stay out: prefill runs the
+  controllers on the host, and their device route is a test switch. One configuration build
+  holds every set's device and the `main` device's `cfg_<set>` sequences, each stream is built alone for its
+  control code, and `aiebu-asm` assembles them (the steps of `open_kernels/compose_elf.py`). Two sets may link
+  an object of one name and different contents (the IQ4_NL and Q8_0 builds of the expert kernel), so each set's
+  objects are staged under names of its own. The file is 15.3 MiB (10.9 without `wide`); packaging the same
+  builds twice gave the same bytes. Opening one of 20 MiB cost 19 ms to read and under 2 ms for its 25 kernels
+  (`elfprobe/probe6.cpp`).
+- **The manifest** names it: `"prefill_elf": {"format": "inkling2-prefill-elf-v1", "file": "prefill.elf",
+  "streams": {"<instruction file>": "<set>:<kernel>"}, "configure": {"<set>": ["main:cfg_<set>_a",
+  "main:cfg_<set>_b"]}}`. A stream it names runs as that ELF kernel; any other stream, and every stream of a
+  bundle without the entry, runs as before. The xclbin images and instruction files stay in the bundle.
+- **The engine** (`ElfSets` in `inkling2_npu.cpp`): one `xrt::hw_context(device, elf)`, the kernels by name, the
+  buffers as arguments from 0. Before a launch whose set is not the one configured it runs that set's configure
+  kernel, the two variants in turn. A launch in any xclbin context of the process (decode, the head, a stream the
+  ELF does not hold) marks the set as lost, so the next ELF launch configures again: without that the launch
+  hangs, as the probe showed (`near_probe2.sh`, the third case). An expert launch passes each slot's plane of the
+  pool as a sub-buffer of its own (made once an expert and kept) and patches nothing.
+  `INKLING2_TEST_NO_PREFILL_ELF=1` keeps every stream in its xclbin context, and
+  `INKLING2_TEST_PREFILL_ELF_SETS=<set>,<set>` keeps the other sets there (both test-only).
+
+**A run of an ELF kernel must not be destroyed while the context is in use.** The first build of the route hung
+on the second visit's near attention launch (state 8, a firmware timeout in the driver's log), always at the
+same launch, with every stream correct when run alone in the same order. Narrowed with the per-set switch (dense
+with near, or near with the experts, ran a whole prefill; dense with the experts hung) and then standalone
+(`elfprobe/probe5.cpp`, `seq_probe4.sh`, `seq_probe5.sh`):
+
+| Run objects | Result |
+| --- | --- |
+| Each destroyed before the next is made | every launch completes, the same bytes every round |
+| Every completed run kept for the life of the process | the same |
+| One run a kernel, started again with its arguments bound again | the same, and rebinding takes effect |
+| The last run of one kernel kept and replaced by its next (so destroyed after later runs were made) | a later launch hangs, of the same or another set |
+| Every run destroyed just after the next one has started (`run = next`) | the sixth launch hangs |
+
+So what hangs is the destruction of a completed run after a later run was made, which is what the engine's
+overlapped loops did (`flight = begin(...)`, `run = next`, `overlap_run_ = std::move(next)`); the cause inside
+XRT or the driver is not known. Runs of the xclbin contexts have always been destroyed that way without harm.
+The engine keeps every ELF run: a kernel's idle run is taken, bound, started, waited on and given back. That is
+also faster for the configure kernels, whose run copies 229-545 KB of control code when made: 0.59 / 0.89 / 0.90
+ms to configure dense / near / IQ4_NL experts with a kept run against 0.80-1.07 / 1.17 / 1.36 with a new one
+(`seq_probe6.sh`). A double configure and a pause after the configure did not help; gigabytes of other buffers
+held, and the slot planes as sub-buffers, did not hurt.
+
+Measured with GPU jobs running the whole time (`gates/elf-c5-y6`, the profiled bridge `prof-c5`, bundle
+`bundle-y6`, which also held the unused controller set, 8,192 tokens of WikiText-2, 16 host threads, two rounds alternating; the ELF against
+`INKLING2_TEST_NO_PREFILL_ELF=1` on the same build; steady chunks):
+
+| Chunk | Contexts | Prefill s | tok/s steady | ms per 256 | experts | attention | dense in | dense out |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | xclbin | 39.7 / 38.3 | 237.0 / 237.5 | 1,080 / 1,078 | 352 / 360 | 399 / 403 | 99 / 94 | 38 / 36 |
+| 4,096 | one ELF | 37.1 / 36.6 | 247.2 / 257.2 | 1,036 / 995 | 371 / 335 | 347 / 351 | 89 / 91 | 28 / 28 |
+| 1,024 | xclbin | 47.1 / 47.0 | 198.5 / 199.8 | 1,290 / 1,281 | 544 / 548 | 374 / 368 | 136 / 135 | 73 / 71 |
+| 1,024 | one ELF | 42.4 / 42.9 | 225.1 / 221.3 | 1,137 / 1,157 | 521 / 519 | 329 / 332 | 99 / 98 | 35 / 35 |
+
+The prefill logits and the decode rows after it are the xclbin route's bits at both chunk lengths. A
+1,024-token chunk loses 0.55 s (12%), a 4,096-token chunk 0.2 s a 1,024 tokens (6%), as the entry cost
+predicted. The loop controllers' time did not move (their launches are a small part of it).
 
 ## Rebuild the v11 kernel bundle
 

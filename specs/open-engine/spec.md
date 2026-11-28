@@ -6491,6 +6491,19 @@ workers accept up to eight decode or verify rows with K transposed and host FP32
 strip area (query header words 5 and 6). Chunk partitions and empty-chunk handling stay as above, so verify and
 decode rows follow the same arithmetic. Bundles without either field keep the earlier routes.
 
+The optional `prefill_elf` object (`format: inkling2-prefill-elf-v1`, written by `--prefill-elf`, which the
+exporter passes by default) names a full ELF in the bundle that holds the prefill streams as kernel sets of one
+hardware context: `file` (`prefill.elf`), `streams` (an instruction file of the bundle to its `<set>:<kernel>`)
+and `configure` (a set to its two configure-only kernels, `main:cfg_<set>_a` and `_b`). A reader with the entry
+runs each named stream as that kernel with the stream's buffers as arguments from 0, and before a launch whose
+set is not the one configured it runs the set's configure kernel, the two variants in turn; after a launch in
+any xclbin context it configures again. The expert legs' kernels take ten buffers: the eight slots' weight planes
+(sub-buffers of the pool, in slot order), the operand and the sums; their instruction files in the bundle keep
+the patched form. The reader keeps every run of these kernels for the life of the context and binds its
+arguments again (a run destroyed after a later one was made hung a later launch on XRT 2.27 under Linux). The
+arithmetic and the buffers' layouts are those of the named streams, so the results are the same bits; a reader
+without the entry, or with `INKLING2_TEST_NO_PREFILL_ELF` set, uses the xclbin images, which every bundle keeps.
+
 ### OPEN-SPEC-DSPARK: draft and verify an Inkling block
 **Applies to:** open-kernels (`src/open_qwen36/inkling2_dspark.cpp`, `src/open_qwen36/inkling2_host.cpp`), Phlegm reference bridge
 **Test category:** model-backed, manual hardware
