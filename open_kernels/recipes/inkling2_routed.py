@@ -128,9 +128,10 @@ def int_sums_image(root):
 
 
 def bfp_expert_image(root):
-    # Cores of the bfp16 grouped expert stream carry this entry point (grouped_expert_bfp.cc).
+    # Cores of the bfp16 grouped expert stream carry one of these entry points (grouped_expert_bfp.cc): the
+    # frame-a-pass kernel, or the multiply of the two-frames-a-pass one. The host's buffers are the same for both.
     cores = image_parts(root, "elfs_main_core_*/*.elf")
-    marked = sum(b"inkling_block_expert_bfp\0" in elf for elf in cores.values())
+    marked = sum(b"inkling_block_expert_bfp\0" in elf or b"inkling_expert_bfp_mm\0" in elf for elf in cores.values())
     if marked not in (0, len(cores)):
         raise ValueError(f"inconsistent bfp16 expert entry points in {root}")
     return marked != 0

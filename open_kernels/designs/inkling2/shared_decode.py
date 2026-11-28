@@ -16,7 +16,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1]))
-from gguf_pool import IQ4_NL_VALUES  # noqa: E402
+from gguf_pool import IQ4_NL_PAIRS, IQ4_NL_VALUES  # noqa: E402
 from ironutil import include_dirs  # noqa: E402
 from recipes.inkling2_attention import (  # noqa: E402
     GROUP, KV_BYTES, KV_FORMAT, KV_KEY_BITS, KV_STATIC_BYTES, KV_STATIC_CHUNKS, KV_VALUE_BITS, OUT_FLOATS, QUERY_BYTES,
@@ -78,15 +78,19 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
     q_ty, kv_ty, o_ty = byte_type(QUERY_BYTES), byte_type(KV_BYTES), float_type(OUT_FLOATS)
     scores_ty = float_type(TQ * TK)
     probs_ty = np.ndarray[(TK * 64,), np.dtype[bfloat16]]
-    table_ty = np.ndarray[(32,), np.dtype[np.int16]]
+    # The singleton image reads two IQ4_NL codes a lookup (iq4_lut.h: the same values in half the table reads; a
+    # column step of the projection 172 to 109 bundles). INKLING2_SHARED_PAIR_LUT=0 keeps the nibble table.
+    pair_lut = singleton and os.environ.get("INKLING2_SHARED_PAIR_LUT", "1") == "1"
+    table_ty = np.ndarray[(len(IQ4_NL_PAIRS) if pair_lut else 32,), np.dtype[np.int16]]
     control_size = 5 if singleton else 2
     control_ty = np.ndarray[(control_size,), np.dtype[np.int32]]
-    lookup = np.tile(IQ4_NL_VALUES, 2).astype(np.int16)
+    lookup = IQ4_NL_PAIRS if pair_lut else np.tile(IQ4_NL_VALUES, 2).astype(np.int16)
     ex_args = [aty, bty, table_ty, table_ty, cty] + ([cty] if singleton else []) + [np.int32, np.int32]
     symbol = "inkling_shared_project" if singleton else "inkling_shared_expert"
     null = bool(os.environ.get("INKLING2_SHARED_NULL"))  # timing builds only: all DMA, no arithmetic
     flags = [os.environ.get("INKLING2_SHARED_OPT", "-O2"), "-DBLOCK_ROWS=4"]
     flags += ["-DINKLING2_SINGLETON", "-DVECMATH_COMPACT"] if singleton else [f"-DIQ4_WEIGHTS={int(iq4)}"]
+    flags += ["-DIQ4_PAIR_LUT=1"] if pair_lut else []
     if KV_FORMAT != "bf16" and not singleton:
         raise ValueError("a quantized K/V cache needs the singleton image")
     flags += [f"-DINKLING2_QUERY_BYTES={QUERY_BYTES}"]
@@ -240,8 +244,8 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                                                  initial_value=np.array([4] + [0] * 15, np.int32))]
             workers.append(Worker(make_worker(has_head), tile=Tile(col, 2 + row), stack_size=0x2000, fn_args=[
                 a_core.cons(), b_core[row].cons(), c_core[row].prod(), mode,
-                Buffer(table_ty, initial_value=lookup, address=0xBFC0),
-                Buffer(table_ty, initial_value=lookup, address=0xFFC0), *scratch,
+                Buffer(table_ty, initial_value=lookup, address=0xBC00 if pair_lut else 0xBFC0),
+                Buffer(table_ty, initial_value=lookup, address=0xFC00 if pair_lut else 0xFFC0), *scratch,
                 (expert, situ, copy_query, copy_kv, init, step, emit, emit_zero),
             ]))
         ap.append(a.prod(tile=shim))
@@ -334,7 +338,9 @@ SPECIALIZE = {
     "moe": bool(int(os.environ.get("INKLING2_SHARED_MOE", "0"))),
     "static": bool(int(os.environ.get("INKLING2_SHARED_STATIC", "0"))),
     "slots": int(os.environ.get("INKLING2_SHARED_SLOTS", str(SLOTS))),
-    "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + os.environ.get("INKLING2_SHARED_NULL", "").encode()
+    "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + IQ4_NL_PAIRS.tobytes()
+                                      + os.environ.get("INKLING2_SHARED_PAIR_LUT", "1").encode()
+                                      + os.environ.get("INKLING2_SHARED_NULL", "").encode()
                                       + KV_FORMAT.encode()
                                       + b"".join(p.read_bytes() for p in (
         HERE / "shared_decode.cc", HERE / "block_expert.cc", HERE / "iq4_lut.h", HERE / "relative_attention.cc",

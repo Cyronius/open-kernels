@@ -27,7 +27,8 @@ def compact_decode(w: In, x: In, y: Out, *,
                    k: CompileTime[int], iq4: CompileTime[bool], rows: CompileTime[int],
                    token_rows: CompileTime[int] = 4, split_scale: CompileTime[bool] = False,
                    moe: CompileTime[bool] = False, int_sums: CompileTime[bool] = False,
-                   bfp: CompileTime[bool] = False, source_hash: CompileTime[int] = 0):
+                   bfp: CompileTime[bool] = False, pass_frames: CompileTime[int] = 1,
+                   source_hash: CompileTime[int] = 0):
     if moe:
         # Gate/up, SiTU and down of 16 rows per slot in one launch; the down leg sets the band geometry.
         if rows != 4 or token_rows != 16:
@@ -39,6 +40,12 @@ def compact_decode(w: In, x: In, y: Out, *,
         # The bfp16 multiply (grouped_expert_bfp.cc): 32, 64 or 96 rows a slot as a bfp16 A tile, fp32 sums.
         if moe or int_sums or rows != 4 or token_rows not in (32, 64, 96):
             raise ValueError("the bfp16 grouped stream needs 4 core rows, 32, 64 or 96 token rows and plain legs")
+        # Weight frames a pass over a core's sums (grouped_expert_bfp.cc): with two, a core holds one A object of
+        # two tiles where it held two of one, and the buffers the host fills are the same bytes.
+        if pass_frames not in (1, 2):
+            raise ValueError("expected one or two weight frames a pass")
+    elif pass_frames != 1:
+        raise ValueError("only the bfp16 grouped stream takes several frames a pass")
     elif token_rows not in (4, 16):
         raise ValueError("expected 4 or 16 token rows per expert")
     if split_scale and iq4:
@@ -58,11 +65,16 @@ def compact_decode(w: In, x: In, y: Out, *,
     def float_type(count):
         return np.ndarray[(count,), np.dtype[np.float32]]
 
-    a_ty, b_ty, c_ty = byte_type(tile_a), byte_type(tile_b), float_type(tile_c)
+    a_ty, b_ty, c_ty = byte_type(tile_a * pass_frames), byte_type(tile_b), float_type(tile_c)
     # Two IQ4_NL codes a lookup (267 to 206 bundles a column step, the same values). INKLING2_IQ4_PAIR_LUT=0
     # keeps the nibble table.
     pair_lut = os.environ.get("INKLING2_IQ4_PAIR_LUT", "1") == "1"
     lookup = IQ4_NL_PAIRS if pair_lut else np.tile(IQ4_NL_VALUES, 2).astype(np.int16)
+    # A Q8_0 frame is twice an IQ4_NL one, and with two frames a pass a core has no room for tables it does not
+    # read: the bfp16 Q8_0 stream gets two words in their place.
+    spare_tables = bfp and not iq4 and pass_frames > 1
+    if spare_tables:
+        lookup = np.zeros(32, np.int16)
     table_ty = np.ndarray[(len(lookup),), np.dtype[np.int16]]
     rtp_ty = np.ndarray[(2,), np.dtype[np.int32]]
     project = ExternalFunction("inkling_block_expert", source_file=str(HERE / "grouped_expert.cc"),
@@ -78,14 +90,19 @@ def compact_decode(w: In, x: In, y: Out, *,
                                              (["-DEXPERT_INT_SUMS=1"] if int_sums else []) +
                                              (["-DSPLIT_SCALE=1", "-DSPLIT_SCALE_HIGH_ONLY=1"] if split_scale else []))
     if bfp:
-        project = ExternalFunction("inkling_block_expert_bfp", source_file=str(HERE / "grouped_expert_bfp.cc"),
-                                   arg_types=[a_ty, b_ty, table_ty, table_ty, c_ty, np.int32],
+        project = ExternalFunction("inkling_block_expert_bfp" if pass_frames == 1 else "inkling_expert_bfp_convert",
+                                   source_file=str(HERE / "grouped_expert_bfp.cc"),
+                                   arg_types=([a_ty, b_ty, table_ty, table_ty, c_ty, np.int32] if pass_frames == 1
+                                              else [b_ty, table_ty, table_ty, np.int32]),
                                    include_dirs=include_dirs(),
                                    compile_flags=[os.environ.get("INKLING2_EXPERT_OPT", "-O2"),
                                                   f"-DIQ4_WEIGHTS={int(iq4)}", f"-DBLOCK_ROWS={token_rows}",
-                                                  "-DIQ4_PAIR_LUT=1", f"-DSPLIT_SCALE={int(split_scale)}"] +
+                                                  "-DIQ4_PAIR_LUT=1", f"-DSPLIT_SCALE={int(split_scale)}",
+                                                  f"-DEXPERT_PASS_FRAMES={pass_frames}"] +
                                                  ([f"-DEXPERT_BFP_SKIP={os.environ['INKLING2_EXPERT_BFP_SKIP']}"]
                                                   if os.environ.get("INKLING2_EXPERT_BFP_SKIP") else []))
+    multiply = (Kernel("inkling_expert_bfp_mm", project.object_file_name, [a_ty, c_ty, np.int32])
+                if bfp and pass_frames > 1 else None)
     situ = Kernel("inkling_grouped_situ", project.object_file_name, [c_ty, c_ty, c_ty])
     # The separate legs keep int32 sums (the host applies the exponents); the fused stream's SiTU reads FP32.
     plain = (Kernel("inkling_block_expert_int", project.object_file_name,
@@ -163,6 +180,30 @@ def compact_decode(w: In, x: In, y: Out, *,
             b.release(1)
         c.release(1)
 
+    def compute_bfp_pass(a, b, c, lut0, lut1, ctrl, convert, mm):
+        # A pass: its frames are converted as they arrive, while the pass's A object comes in, then multiplied.
+        w = b.acquire(1)
+        remaining = ctrl[0] - 1
+        convert(w, lut0, lut1, 0)
+        b.release(1)
+        for index in range(1, pass_frames):
+            w = b.acquire(1)
+            convert(w, lut0, lut1, index)
+            b.release(1)
+        out = c.acquire(1)
+        x = a.acquire(1)
+        mm(x, out, 1)
+        a.release(1)
+        for _ in range_(remaining):
+            for index in range(pass_frames):
+                w = b.acquire(1)
+                convert(w, lut0, lut1, index)
+                b.release(1)
+            x = a.acquire(1)
+            mm(x, out, 0)
+            a.release(1)
+        c.release(1)
+
     a_prods, b_prods, c_conss, workers, rtps = [], [], [], [], []
     for col in range(SLOTS):
         mem = Tile(col, 1)
@@ -178,8 +219,15 @@ def compact_decode(w: In, x: In, y: Out, *,
         for row in range(rows):
             chunks = Buffer(rtp_ty, initial_value=np.zeros(2, np.int32), use_write_rtp=True)
             rtps.append(chunks)
-            tables = [Buffer(table_ty, initial_value=lookup, address=0xA000),
-                      Buffer(table_ty, initial_value=lookup, address=0xC000)]
+            tables = ([Buffer(table_ty, initial_value=lookup), Buffer(table_ty, initial_value=lookup)] if spare_tables
+                      else [Buffer(table_ty, initial_value=lookup, address=0xA000),
+                            Buffer(table_ty, initial_value=lookup, address=0xC000)])
+            if bfp and pass_frames > 1:
+                # One A object in a core: the next comes in while the pass's frames are converted.
+                workers.append(Worker(compute_bfp_pass, tile=Tile(col, 2 + row), stack_size=0x1000, fn_args=[
+                    a_core.cons(depth=1), b_core[row].cons(), c_core[row].prod(), *tables, chunks, project,
+                    multiply]))
+                continue
             if bfp:
                 workers.append(Worker(compute_bfp, tile=Tile(col, 2 + row), stack_size=0x1000, fn_args=[
                     a_core.cons(), b_core[row].cons(), c_core[row].prod(), *tables, chunks, project]))
@@ -229,7 +277,7 @@ def compact_decode(w: In, x: In, y: Out, *,
 
     def sequence(weights, activations, output, ap, bp, cp):
         for chunks in rtps:
-            chunks[0] = tiles_k
+            chunks[0] = tiles_k // pass_frames
             chunks[1] = 0
         group = TaskGroup()
         for slot in range(SLOTS):
@@ -265,6 +313,7 @@ SPECIALIZE = {
     "moe": os.environ.get("INKLING2_COMPACT_MOE", "0") == "1",
     "int_sums": os.environ.get("INKLING2_COMPACT_INT_SUMS", "0") == "1",
     "bfp": os.environ.get("INKLING2_COMPACT_BFP", "0") == "1",
+    "pass_frames": int(os.environ.get("INKLING2_COMPACT_BFP_PASS", 1)),
     "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + IQ4_NL_PAIRS.tobytes()
                                       + os.environ.get("INKLING2_IQ4_PAIR_LUT", "1").encode()
                                       + b"".join((HERE / name).read_bytes() for name in (

@@ -6782,7 +6782,7 @@ Prefill, 275 tok/s at 1K and 302 steady at 8K on the quiet machine (221 and 232 
 | Step | Estimate | Kind of work |
 | --- | ---: | --- |
 | One image for a visit's stages: a visit enters about five contexts at about 2.5 ms each, 0.6 s a chunk whatever its length | 13% at 1K, 4% at 4K | the dense, attention and expert kernels in one image, or register-written configurations in one ELF (R-0008) |
-| Experts: 5.3 s of launches in a 17.6 s chunk, 2.5 us a frame of which 1.0 is the IQ4_NL conversion | up to 2 s a chunk | NVFP4 experts (the Unsloth file; a conversion that is almost free), then more rows for each pass of the weights |
+| Experts: 5.3 s of launches in a 17.6 s chunk (done in part: the next section takes a launch pair from about 2.0 to about 1.3 ms; the host's packing and adds now hold the stage) | up to 2 s a chunk | the host side of the stage (a row's gate/up operand encoded once, not once for each of its eight experts); NVFP4 experts (the Unsloth file; a conversion that is almost free) |
 | Near attention: about 1.4 ms of a 3.3-3.5 ms launch is the relative bias, 16 dims with 32-lane multiply-adds | 1 s a chunk | the bias as a product on the bfp16 matrix unit (all 48 distances of a chunk, then the rows' diagonals) |
 | Full-attention blocks: a fifth of the chunk at 8K, growing with the context (one older-key launch of 14 ms for each 4,096 keys, then near launches) | 0.5-1 s a chunk at 8K | the older-key launches of a chunk together, then the near ones (two context entries a block fewer); larger older-key tiers |
 | Host stages still outside any launch: controllers 1.1 s, depth mix 0.7 s, router and gate 0.45 s a chunk | small | see the first item below: moving them behind a launch that is shorter than they are gains nothing |
@@ -6808,6 +6808,75 @@ Tried after this list was written, each measured and dropped (the diffs are kept
   launch at best, 1.4 ms over a token's 193 launches, and an ELF's control code cannot take the per-launch
   patches the expert streams use. Not pursued; this is check 3 of
   [the ArtLite techniques note](../notes/artlite-speed-techniques.md#checks-before-any-work).
+
+### Speed program: the compiler's report on the expert and decode kernels (2026-11-28)
+
+`open_kernels/kernel_remarks.py` compiles one kernel file as the build does and prints what Peano scheduled: the
+bundles (cycles) of every block and the scheduler's lower bounds. It needs no device. Read against the kernels
+that carry the weight streams, it showed three things the launch timings had not:
+
+- **The prefill expert launch is bound by the core's work, not by the stream.** A frame (96 outputs by 32
+  inputs) cost about 5,150 bundles: the IQ4_NL conversion 92 for each two of its 48 sub-tiles, the per-frame
+  scale factors 3 x 145, and the multiply 68 for each 16 x 16 block of sums, of which 32 are the loads and
+  stores of the block and only 16 its multiply-adds. 432 such frames a core are the whole of a 1.3 ms gate/up
+  launch. The earlier reading (the weight stream is the bound) came from launch times that happened to agree
+  with it.
+- **The conversion changed rounding and unpack modes for every sub-tile.** With the lookup, the scale multiply
+  and the transpose each done for four sub-tiles before the next stage, a step of four takes 95 bundles where two
+  took 92. The factors as 32-bit broadcasts and an interleave take 165 bundles a frame where the replicated
+  8-lane extracts took 435.
+- **The decode image still read IQ4_NL codes one nibble a lookup.** The pair table of the prefill stream (two
+  codes a table read, the same values) takes a projection's column step from 172 to 109 bundles.
+
+Built on those:
+
+- `grouped_expert_bfp.cc`: the conversion in stages over four sub-tiles, the factors by broadcast, and two
+  frames a pass (`INKLING2_COMPACT_BFP_PASS=2`, the exporter's default): both frames are converted as they
+  arrive, while the pass's A object (two tiles, one buffer in the core where there were two of one tile) comes
+  in, and one multiply loads and stores each block of sums once for both. The accumulators take the frames in
+  order, so the sums are the same bits; the host's buffers and the instruction streams' addresses are unchanged.
+  A frame is about 3,160 bundles. The Q8_0 stream has no room for the unused IQ4_NL tables beside two frames
+  and gets two words in their place.
+- `shared_decode.py`: the singleton image holds the pair table (`INKLING2_SHARED_PAIR_LUT=0` keeps the nibble
+  table).
+
+Standalone, 96 rows a slot, 40 launches a round, a GPU job running (`bfp-expert/test-iq4-*`, best / median ms a
+launch over three rounds; the sums are byte for byte those of the shipped stream and match the operand model to
+7.3e-8):
+
+| | Shipped | Conversion regrouped | And two frames a pass |
+| --- | ---: | ---: | ---: |
+| Gate and up, 768 rows | 1.27-1.35 / 1.47-1.61 | 1.02-1.04 / 1.10-1.42 | 0.80-0.92 / 0.93-1.38 |
+| Down | 0.69-0.77 / 0.70-0.83 | 0.55-0.59 / 0.63-0.80 | 0.45-0.57 / 0.51-0.84 |
+
+In the engine, alternating, 16 host threads, GPU at 89-98% (`gates/bb-r6-u6-8192`, `gates/dd-u6-v6`,
+`gates/accept-y2`):
+
+| | Before (`bundle-r6`) | After |
+| --- | ---: | ---: |
+| Prefill at 8K, steady tok/s | 232.1 / 233.1 / 235.1 | 244.9 / 252.3 / 249.2 |
+| Experts, ms per 256 tokens | 413 / 420 / 409 | 335 / 334 / 332 |
+| Of which blocked on a launch | 165 / 168 / 164 | 91 / 88 / 93 |
+| Decode after a 2K prefix, ms a token | 169.2 / 174.0 / 170.8 | 161.0 / 162.2 / 162.3 |
+| Decode experts, ms a token | 67.1 / 67.5 / 66.7 | 57.3 / 59.3 / 59.6 |
+
+Prefill logits and the decode rows after them are bit-equal (8 of 8 at 8K, 72 of 72 at 2K); partial accept 30
+of 30 on the new bundle. The expert stage is now held by the host: 293 ms with a launch in flight and 90 of
+them blocked, against 96 ms of operand packing, 76 of weighted adds and 37 of output sync per 256 tokens. The
+streams' rate inside a launch is about 44 GB/s here (35.8 MB in 0.81 ms), so the decode experts, at 109 bundles
+a column step, are back on the stream.
+
+A 32K recall through `phlegm serve` on the engine of the section above (31,817 prompt tokens, the key at half
+depth, a GPU job running; `serve/needle32k-y.json`): exact, 186.5 s for the request, against 343 s before the
+host round.
+
+Tried in the report and not built, or built and dropped:
+
+- The near kernel's softmax with four or eight keys a step: 144 and 162 bundles a key against 131 with two (the
+  exponential is bound by its operations, not by its chain).
+- The conversion as one flat loop with a requested initiation interval: the scheduler computes a recurrence of 52
+  to 67 bundles and pipelines nothing.
+- The decode projection's column loop unrolled by two: two bodies one after the other, 114 + 111 bundles.
 
 ## Rebuild the v11 kernel bundle
 

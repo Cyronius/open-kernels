@@ -7,6 +7,12 @@
 // the scale's 8-bit mantissa, rounded to 8 bits, transposed, with the scale's exponent as the block exponent.
 // A scale s = (128 + f) / 128 * 2^(e - 127) and a value v give q = round(v * (128 + f) / 256) and the bfp16
 // exponent byte e + 7 (a block decodes q * 2^(x - 133)). The product is A x B^T of mm_bfp_acc.cc.
+//
+// EXPERT_PASS_FRAMES frames a pass (compact_decode.py, INKLING2_COMPACT_BFP_PASS): a pass loads and stores the
+// core's sums once, and those 32 vector moves a 16 x 16 block of sums are as many as the multiply-adds of one
+// frame. With two frames a pass each frame is converted on arrival (inkling_expert_bfp_convert) while the pass's
+// A object, two tiles, comes in; inkling_expert_bfp_mm then multiplies both. The accumulators keep the order
+// frame by frame, so the sums are the same bits.
 #include "aie_kernel_utils.h"
 #include <aie_api/aie.hpp>
 #include <stdint.h>
@@ -22,6 +28,9 @@
 #endif
 #ifndef EXPERT_BFP_SKIP
 #define EXPERT_BFP_SKIP 0
+#endif
+#ifndef EXPERT_PASS_FRAMES
+#define EXPERT_PASS_FRAMES 1
 #endif
 #define DIM_M BLOCK_ROWS
 #define DIM_K 32
@@ -43,7 +52,7 @@ __attribute__((always_inline)) inline aie::vector<int8_t, 64> transpose8(aie::ve
     return v;
 }
 
-alignas(64) uint8_t converted[tile_bytes + 64];
+alignas(64) uint8_t converted[EXPERT_PASS_FRAMES][tile_bytes + 64];
 // Per output octet: the scale mantissa's low seven bits and 64 (the implicit one, in two halves), both with the
 // scale's sign and zero for a zero scale, replicated over the octet's eight inputs as the factors of its 8 x 8
 // code blocks; and the bfp16 exponent bytes.
@@ -56,7 +65,8 @@ alignas(64) int8_t exponent[outputs];
 #define EXPERT_CONV_ABL 0
 #endif
 
-__attribute__((noinline)) void convert(const uint8_t* __restrict weights, const int16_t* lut0, const int16_t* lut1) {
+__attribute__((noinline)) void convert(const uint8_t* __restrict weights, const int16_t* lut0, const int16_t* lut1,
+                                       uint8_t* __restrict into) {
     const auto* bits = reinterpret_cast<const int16_t*>(weights);
     const auto* codes = weights + outputs * (1 + SPLIT_SCALE) * sizeof(int16_t);
 #pragma clang loop unroll(full)
@@ -76,10 +86,18 @@ __attribute__((noinline)) void convert(const uint8_t* __restrict weights, const 
         h = aie::select(h, aie::zeros<int16_t, 32>(), zero);
         aie::store_v(exponent + at, plus.pack());
         // A block is [input][output]: an octet's eight factors, eight times. Once a frame, not once a block.
+        // An octet's eight factors are two 32-bit lanes: broadcast each and interleave them, which lays the
+        // octet over the eight inputs of a code block (165 bundles a frame; extracting and replicating the
+        // eight lanes took 435).
+        const auto f32 = f.pack().template cast_to<int32_t>(), h32 = h.pack().template cast_to<int32_t>();
 #pragma clang loop unroll(full)
         for (unsigned octet = 0; octet < 4; ++octet) {
-            aie::store_v(mantissa[at / 8 + octet], f.extract<8>(octet).grow_replicate<64>().pack());
-            aie::store_v(half[at / 8 + octet], h.extract<8>(octet).grow_replicate<64>().pack());
+            const auto fz = aie::interleave_zip(aie::broadcast<int32_t, 16>(f32.get(2 * octet)),
+                                                aie::broadcast<int32_t, 16>(f32.get(2 * octet + 1)), 1);
+            const auto hz = aie::interleave_zip(aie::broadcast<int32_t, 16>(h32.get(2 * octet)),
+                                                aie::broadcast<int32_t, 16>(h32.get(2 * octet + 1)), 1);
+            aie::store_v(mantissa[at / 8 + octet], fz.first.template cast_to<int8_t>());
+            aie::store_v(half[at / 8 + octet], hz.first.template cast_to<int8_t>());
         }
     }
 #if IQ4_WEIGHTS
@@ -88,43 +106,132 @@ __attribute__((noinline)) void convert(const uint8_t* __restrict weights, const 
     (void)lut0;
     (void)lut1;
 #endif
-    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> out(reinterpret_cast<bfp16ebs8*>(converted));
+    aie::block_vector_output_buffer_stream<bfp16ebs8, 64> out(reinterpret_cast<bfp16ebs8*>(into));
+#ifndef EXPERT_CONV_GROUP
+#define EXPERT_CONV_GROUP 4
+#endif
+    // EXPERT_CONV_GROUP sub-tiles a step, in the order of the stream (output pair, input octet, side), and each
+    // stage for all of them before the next: the lookup, the scale multiply and the transpose use different
+    // rounding and unpack modes, and a step changes mode once a stage instead of once a sub-tile.
+    static_assert(EXPERT_CONV_GROUP == 2 || EXPERT_CONV_GROUP == 4 || EXPERT_CONV_GROUP == 8);
+    constexpr unsigned steps = outputs / 8 * (inputs / 8) / EXPERT_CONV_GROUP;
     AIE_LOOP_MIN_ITERATION_COUNT(6)
-    for (unsigned pair = 0; pair < outputs / 16; ++pair)
-        for (unsigned block = 0; block < inputs / 8; ++block)
+    for (unsigned step = 0; step < steps; ++step) {
+        aie::vector<int8_t, 64> v[EXPERT_CONV_GROUP];
+        unsigned cols[EXPERT_CONV_GROUP];
 #pragma clang loop unroll(full)
-            for (unsigned side = 0; side < 2; ++side) {
-                const unsigned col = 2 * pair + side;
-                const unsigned index = col * (inputs / 8) + block;
+        for (unsigned g = 0; g < EXPERT_CONV_GROUP; ++g) {
+            // Sub-tile n of the frame: pair n / 8, input octet (n / 2) % 4, side n % 2.
+            const unsigned n = step * EXPERT_CONV_GROUP + g;
+            const unsigned col = 2 * (n / 8) + n % 2, index = col * (inputs / 8) + (n / 2) % 4;
+            cols[g] = col;
 #if IQ4_WEIGHTS && !(EXPERT_CONV_ABL & 2)
-                const aie::vector<int8_t, 64> v = lookup(codes + index * 32);
+            v[g] = lookup(codes + index * 32);
 #elif IQ4_WEIGHTS
-                const aie::vector<int8_t, 64> v = aie::load_v<64>(reinterpret_cast<const int8_t*>(codes) + index * 32);
+            v[g] = aie::load_v<64>(reinterpret_cast<const int8_t*>(codes) + index * 32);
 #else
-                const aie::vector<int8_t, 64> v = aie::load_v<64>(reinterpret_cast<const int8_t*>(codes) + index * 64);
+            v[g] = aie::load_v<64>(reinterpret_cast<const int8_t*>(codes) + index * 64);
 #endif
-#if EXPERT_CONV_ABL & 4
-                const aie::vector<int8_t, 64> scaled = v;
-#else
-                const aie::vector<int8_t, 64> f = aie::load_v<64>(mantissa[col]);
-                const aie::vector<int8_t, 64> h = aie::load_v<64>(half[col]);
-                auto product = aie::mul(v, f);
-                product = aie::mac(product, v, h);
-                product = aie::mac(product, v, h);
-                const aie::vector<int8_t, 64> scaled = product.to_vector<int8_t>(8);
+        }
+#if !(EXPERT_CONV_ABL & 4)
+#pragma clang loop unroll(full)
+        for (unsigned g = 0; g < EXPERT_CONV_GROUP; ++g) {
+            const aie::vector<int8_t, 64> f = aie::load_v<64>(mantissa[cols[g]]);
+            const aie::vector<int8_t, 64> h = aie::load_v<64>(half[cols[g]]);
+            auto product = aie::mul(v[g], f);
+            product = aie::mac(product, v[g], h);
+            product = aie::mac(product, v[g], h);
+            v[g] = product.to_vector<int8_t>(8);
+        }
 #endif
-                v64bfp16ebs8 tile;
+#pragma clang loop unroll(full)
+        for (unsigned g = 0; g < EXPERT_CONV_GROUP; ++g) {
+            v64bfp16ebs8 tile;
 #if EXPERT_CONV_ABL & 1
-                tile.mantissa = scaled;
+            tile.mantissa = v[g];
 #else
-                tile.mantissa = transpose8(scaled);
+            tile.mantissa = transpose8(v[g]);
 #endif
-                tile.exponent = *reinterpret_cast<const v8int8*>(exponent + col * 8);
-                out << aie::block_vector<bfp16ebs8, 64>(tile);
-            }
+            tile.exponent = *reinterpret_cast<const v8int8*>(exponent + cols[g] * 8);
+            out << aie::block_vector<bfp16ebs8, 64>(tile);
+        }
+    }
 }
+
+#if EXPERT_PASS_FRAMES > 1
+// mm_paired of mm_bfp_acc.cc over the pass's frames: a 16 x 16 block of sums is loaded once, takes each frame's
+// K blocks in turn (frame t's A tile follows frame t - 1's in the A object) and is stored once.
+template <bool FIRST>
+__attribute__((always_inline)) inline void mm_pass(const bfp16ebs8* __restrict pA, float* pC) {
+    AIE_LOOP_MIN_ITERATION_COUNT(2)
+    for (unsigned z = 0; z < rowA; z += 2) {
+        float* c1 = pC + (z * colB) * 64;
+        float* c2 = pC + ((z + 1) * colB) * 64;
+        for (unsigned j = 0; j < colB; j += 2) {
+            acc_t c00, c01, c10, c11;
+            if constexpr (FIRST) {
+                c00 = aie::zeros<accfloat, 64>();
+                c01 = aie::zeros<accfloat, 64>();
+                c10 = aie::zeros<accfloat, 64>();
+                c11 = aie::zeros<accfloat, 64>();
+            } else {
+                c00 = acc_t(aie::load_v<64>(c1));
+                c01 = acc_t(aie::load_v<64>(c1 + 64));
+                c10 = acc_t(aie::load_v<64>(c2));
+                c11 = acc_t(aie::load_v<64>(c2 + 64));
+            }
+#pragma clang loop unroll(full)
+            for (unsigned t = 0; t < EXPERT_PASS_FRAMES; ++t) {
+                aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sA(pA);
+                sA.seek(t * rowA * colA + z * colA);
+                aie::block_vector_input_buffer_stream<bfp16ebs8, 64> sB(reinterpret_cast<const bfp16ebs8*>(converted[t]));
+                sB.seek(j * colA);
+                aie::block_vector<bfp16ebs8, 64> A0, A1, B0, B1;
+                AIE_LOOP_MIN_ITERATION_COUNT(2)
+                AIE_LOOP_UNROLL(2)
+                for (unsigned i = 0; i < colA; ++i) {
+                    A0 = sA.pop();
+                    A1 = sA.pop();
+                    B0 = sB.pop();
+                    B1 = sB.pop();
+                    c00 = mac_8x8_8x8T(A0, B0, c00);
+                    c01 = mac_8x8_8x8T(A0, B1, c01);
+                    c10 = mac_8x8_8x8T(A1, B0, c10);
+                    c11 = mac_8x8_8x8T(A1, B1, c11);
+                }
+            }
+            aie::store_v(c1, c00.template to_vector<float>());
+            aie::store_v(c1 + 64, c01.template to_vector<float>());
+            aie::store_v(c2, c10.template to_vector<float>());
+            aie::store_v(c2 + 64, c11.template to_vector<float>());
+            c1 += 128;
+            c2 += 128;
+        }
+    }
+}
+#endif
 }  // namespace
 
+#if EXPERT_PASS_FRAMES > 1
+// Frame `index` of a pass: converted and kept.
+extern "C" void inkling_expert_bfp_convert(const uint8_t* __restrict weights, const int16_t* lut0, const int16_t* lut1,
+                                           int32_t index) {
+    aie::set_rounding(aie::rounding_mode::conv_even);
+#if !(EXPERT_BFP_SKIP & 1)
+    convert(weights, lut0, lut1, converted[index]);
+#endif
+}
+
+// The product of the pass's converted frames with the A object's tiles.
+extern "C" void inkling_expert_bfp_mm(const uint8_t* __restrict activations, float* __restrict y, int32_t first) {
+    aie::set_rounding(aie::rounding_mode::conv_even);
+#if !(EXPERT_BFP_SKIP & 2)
+    const auto* a = reinterpret_cast<const bfp16ebs8*>(activations);
+    if (first) mm_pass<true>(a, y);
+    else mm_pass<false>(a, y);
+#endif
+}
+#else
 extern "C" void inkling_block_expert_bfp(const uint8_t* __restrict activations, const uint8_t* __restrict weights,
                                          const int16_t* lut0, const int16_t* lut1, float* __restrict y,
                                          int32_t first) {
@@ -132,12 +239,13 @@ extern "C" void inkling_block_expert_bfp(const uint8_t* __restrict activations, 
     // Timing builds only: EXPERT_BFP_SKIP bit 0 leaves the conversion out, bit 1 the multiply (the sums are then
     // wrong).
 #if !(EXPERT_BFP_SKIP & 1)
-    convert(weights, lut0, lut1);
+    convert(weights, lut0, lut1, converted[0]);
 #endif
 #if !(EXPERT_BFP_SKIP & 2)
     const auto* a = reinterpret_cast<const bfp16ebs8*>(activations);
-    const auto* b = reinterpret_cast<const bfp16ebs8*>(converted);
+    const auto* b = reinterpret_cast<const bfp16ebs8*>(converted[0]);
     if (first) mm_paired<true>(a, b, y);
     else mm_paired<false>(a, b, y);
 #endif
 }
+#endif

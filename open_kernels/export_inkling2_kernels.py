@@ -32,7 +32,7 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
                 # The bfp16 multiply over 64 rows a slot (grouped_expert_bfp.cc); no fused stream.
                 yield f"prefill-{quant}-{leg}", "inkling2/compact_decode.py", dict(
                     INKLING2_COMPACT_FORMAT=quant, INKLING2_COMPACT_K=width, INKLING2_COMPACT_TOKENS=BFP_EXPERT_ROWS,
-                    INKLING2_COMPACT_ROWS=4, INKLING2_COMPACT_BFP=1,
+                    INKLING2_COMPACT_ROWS=4, INKLING2_COMPACT_BFP=1, INKLING2_COMPACT_BFP_PASS=2,
                     INKLING2_COMPACT_SPLIT_SCALE=int(singleton_decode and quant == "q8"))
                 continue
             yield f"prefill-{quant}-{leg}", "inkling2/compact_decode.py", dict(

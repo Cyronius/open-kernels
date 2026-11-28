@@ -127,6 +127,10 @@ Audit: `spec.md` OPEN-FAMILY-GPTOSS, "Production bar: gpt-oss:20b" (2026-11-21).
   running); the goal is 378 at 1K and 9.2. The earlier comparisons of the program ran with six host threads, not
   16.
   [Sampling and overlap](specs/open-engine/plans/inkling2-mini-production-bar.md#speed-program-the-hosts-time-measured-by-sampling-and-host-work-behind-the-launches-2026-11-28).
+- 2026-11-28 (Linux), kernels: the prefill expert stream converts in stages and takes two weight frames a pass
+  (a launch pair about 2.0 to about 1.3 ms, the same bits), and the decode image reads IQ4_NL codes two a lookup.
+  With a GPU job running: prefill at 8K 233 to 249 tok/s, decode 171 to 162 ms a token.
+  [Compiler report](specs/open-engine/plans/inkling2-mini-production-bar.md#speed-program-the-compilers-report-on-the-expert-and-decode-kernels-2026-11-28).
 - IQ4_NL and Q8_0 experts run on the NPU during block prefill and decode, alongside the Q8 logits head.
   The version-4 five-token block followed by NPU decode matched 64 llama.cpp greedy IDs on the Ryzen AI 9 HX PRO 370.
   Sharing the expert layout cut measured bridge NPU memory from 32.70 to 15.54 GiB at short context.

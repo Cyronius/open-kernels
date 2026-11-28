@@ -6368,6 +6368,14 @@ row arrays of a megabyte or more are recycled (`inkling2_cpu::row_pool`), and `R
 every value is written before it is read, which is then not cleared; the pool is emptied when the pass ends.
 An expert's weight plane is packed for the device by band on the host threads.
 
+The bfp16 grouped expert stream takes two weight frames a pass (`INKLING2_COMPACT_BFP_PASS=2`, the exporter's
+default; 1 keeps a frame a pass). A core converts a pass's frames as they arrive and multiplies them against one A
+object of two activation tiles, loading and storing its sums once for both; the conversion works in stages over
+four 8 x 8 sub-tiles. The host's weight, activation and sum buffers are the same bytes as with a frame a pass, the
+sums are the same bits, and the manifest does not change: a bundle's expert image may be either
+(`recipes/inkling2_routed.py` recognizes both entry points). The singleton decode image reads IQ4_NL codes two a
+lookup from the pair table (`INKLING2_SHARED_PAIR_LUT=0` keeps the nibble table); the values are the same.
+
 A singleton dense stream may read fewer than the array's eight columns: the reader takes the stream's count of
 weight transfers as its columns and then places the projection's output tiles a column at a time, so the tiles it
 does not compute are whole columns. The output projection (24 tiles) is built on six columns
