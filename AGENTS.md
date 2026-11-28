@@ -12,7 +12,12 @@
 
 - This repository is the canonical home of `open_kernels/`, `src/open_qwen36/`, `npu_offload/`, `viz/` and
   `specs/open-engine/`. Consult `open_kernels/UPSTREAM.md` before kernel or engine work.
-- openflowlm-next has the same paths. Open one upstream PR per finished feature.
+- Every kernel development item belongs here: kernels, designs, and the engine or worker code that runs them,
+  including code that currently lives in OFLM (for example the BERT encoder in `src/open_npue`). Move such code
+  into this repo to change it; do not carry it as a growing patch. OFLM gets the work by a port from a periodic
+  release of this repo, not by per-change PRs.
+- openflowlm-next has the same paths. Its maintainer also develops kernels in OFLM, and we do not control that.
+  Before a release port, compare OFLM trunk for overlapping changes; do not assume ours supersede them.
 - Do not do engine or app work in openflowlm-next. Make open-kernel work, including its engine side, here and
   in phlegm when needed. OFLM's engine, server, registry and `oflm` tools are a separate effort: list what they
   need in the plan, and do not change them.

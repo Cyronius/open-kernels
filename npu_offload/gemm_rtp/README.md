@@ -45,9 +45,9 @@ flags per geometry are the same, and both repositories check their own list
 against their own artifacts. If they ever disagree on a flag, upstream is the
 source of truth.
 
-They are a **synced copy**; upstream is
-[NpuEmbeddings](https://github.com/vegardberget/NpuEmbeddings), MIT here and
-Apache-2.0 there. Edit them upstream.
+They came from [NpuEmbeddings](https://github.com/vegardberget/NpuEmbeddings)
+(MIT here, Apache-2.0 there). Since 2026-11-28 they are developed here, not
+synced; see `open_kernels/UPSTREAM.md`.
 
 ## Environment
 
