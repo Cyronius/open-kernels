@@ -46,11 +46,9 @@ def instrument_host(src):
         spaces = line[:len(line) - len(line.lstrip())]
         host = change(host, line, f'{spaces}const auto norm_start = perf::Clock::now();\n{line}\n'
                       f'{spaces}perf::add(perf::layer_norm, norm_start);')
-    host = change(host, '        for (size_t t = 0; t < x.count(); ++t) {\n'
-                  '            const float tau = l.sliding ? 1.0f :',
+    host = change(host, '        const long long post_rows = static_cast<long long>(x.count());\n',
                   '        const auto qkv_start = perf::Clock::now();\n'
-                  '        for (size_t t = 0; t < x.count(); ++t) {\n'
-                  '            const float tau = l.sliding ? 1.0f :')
+                  '        const long long post_rows = static_cast<long long>(x.count());\n')
     host = insert(host, '        encode_kv(v, next.value, next.value_scale, kv.value_bits, kv.block, true);', '        perf::add(perf::qkv_post, qkv_start);')
     host = change(host, '            a = attend(l, q, r, sinks, pos, state, next);',
                   '            perf::Measure measure{perf::attention_host};\n'

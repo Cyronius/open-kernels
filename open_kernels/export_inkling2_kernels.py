@@ -22,7 +22,7 @@ SPECIALIZATION_PREFIXES = ("INKLING2_", "LMHEAD_", "AF_", "GB_")
 
 
 def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=False, near_attention=False,
-                  int_sums=False, kv_format="bf16", dense_bfp16=False, expert_bfp16=False):
+                  int_sums=False, kv_format="bf16", dense_bfp16=False, expert_bfp16=False, head_screen=False):
     for quant in FORMATS:
         for leg, width in (("up", 2304), ("down", 1152)):
             yield f"shared-{quant}-{leg}", "inkling2/shared_decode.py", dict(
@@ -67,10 +67,11 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
             yield "singleton-static-attention", "inkling2/shared_decode.py", dict(
                 INKLING2_SHARED_SINGLETON=1, INKLING2_SHARED_FORMAT="q8", INKLING2_SHARED_K=0,
                 INKLING2_SHARED_CHUNKS=static_kv_chunks(*KV_FORMATS[kv_format]), INKLING2_SHARED_STATIC=1)
-        for name, width, bands in (("fused", 2304, 3), ("output", 3072, 1)):
+        # The output projection has 24 output tiles (2,304 rows): six columns of four, and two columns not read.
+        for name, width, bands, columns in (("fused", 2304, 3, 8), ("output", 3072, 1, 6)):
             yield f"singleton-{name}", "inkling2/shared_decode.py", dict(
                 INKLING2_SHARED_SINGLETON=1, INKLING2_SHARED_FORMAT="q8", INKLING2_SHARED_K=width,
-                INKLING2_SHARED_CHUNKS=0, INKLING2_SHARED_BANDS=bands)
+                INKLING2_SHARED_CHUNKS=0, INKLING2_SHARED_BANDS=bands, INKLING2_SHARED_SLOTS=columns)
 
     for name, width, outputs in (("fused", 2304, 9216), ("query", 2304, 6912),
                                  ("kv", 2304, 1536), ("output", 3072, 2304)):
@@ -87,6 +88,10 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
         yield "head-pair", "lm_head_q8/lm_head_q8.py", dict(
             LMHEAD_K=2304, LMHEAD_N=200064, LMHEAD_CORES=8, LMHEAD_ROWS=2, LMHEAD_SCALES_F32=1,
             LMHEAD_OUTPUT_BANDS=1)
+    if head_screen:
+        # A 4-bit plane of the Q8_0 head for a decode row; the host recomputes the largest logits.
+        yield "head-screen", "lm_head_q4/lm_head_q4.py", dict(
+            LMHEAD_K=2304, LMHEAD_N=200064, LMHEAD_CORES=8, LMHEAD_Q4_0=1)
 
     for width, outputs in VISION_PROJECTIONS:
         yield f"k{width}-n{outputs}", "gemma4_mm/gemma4_mm.py", dict(
@@ -106,10 +111,10 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
 
 
 def build_kernels(build_dir: Path, wide_old_attention=False, head_pair=False, singleton_decode=False, near_attention=False,
-                  kv_format="bf16", int_sums=False, dense_bfp16=False, expert_bfp16=False):
+                  kv_format="bf16", int_sums=False, dense_bfp16=False, expert_bfp16=False, head_screen=False):
     env = {name: value for name, value in os.environ.items() if not name.startswith(SPECIALIZATION_PREFIXES)}
     for name, design, settings in kernel_builds(wide_old_attention, head_pair, singleton_decode, near_attention,
-                                                int_sums, kv_format, dense_bfp16, expert_bfp16):
+                                                int_sums, kv_format, dense_bfp16, expert_bfp16, head_screen):
         print(f"Building {name}", flush=True)
         stream_env = dict(env, **{key: str(value) for key, value in settings.items()})
         # Every stream of the singleton image is built for the same K/V cache format.
@@ -120,7 +125,7 @@ def build_kernels(build_dir: Path, wide_old_attention=False, head_pair=False, si
 
 
 def package(build_dir: Path, out: Path, wide_old_attention=False, head_pair=False, singleton_decode=False,
-            reclaim_packed_keys=False, near_attention=False, kv_format="bf16", dense_bfp16=False):
+            reclaim_packed_keys=False, near_attention=False, kv_format="bf16", dense_bfp16=False, head_screen=False):
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f".{out.name}-", dir=out.parent) as temp:
         staged = Path(temp) / "bundle"
@@ -137,6 +142,8 @@ def package(build_dir: Path, out: Path, wide_old_attention=False, head_pair=Fals
             command.extend(["--near-attention", build_dir / "near-attention"])
         if head_pair:
             command.extend(["--head-pair", build_dir / "head-pair"])
+        if head_screen:
+            command.extend(["--head-screen", build_dir / "head-screen"])
         if dense_bfp16:
             command.extend(["--dense-bfp16", build_dir])
         if singleton_decode:
@@ -156,6 +163,9 @@ def main():
                         help="release duplicate raw key pages on Windows with wide older-key attention")
     parser.add_argument("--head-pair", action=argparse.BooleanOptionalAction, default=True,
                         help="include the two-row Q8 verification head (halves the head time of verify passes)")
+    parser.add_argument("--head-screen", action=argparse.BooleanOptionalAction, default=True,
+                        help="include the screening head for decode rows: a 4-bit plane of the Q8 head on the NPU "
+                             "(half of its bytes) and the largest logits from the GGUF rows on the host")
     parser.add_argument("--near-attention", action="store_true",
                         help="include the 256-row near-range block attention stream")
     parser.add_argument("--singleton-decode", action=argparse.BooleanOptionalAction, default=True,
@@ -193,9 +203,10 @@ def main():
         if build_dir.exists() and (not build_dir.is_dir() or any(build_dir.iterdir())):
             parser.error(f"choose an empty build directory: {build_dir}")
         build_kernels(build_dir, args.wide_old_attention, args.head_pair, args.singleton_decode, args.near_attention,
-                      args.kv_format, args.prefill_int_sums, args.prefill_dense_bfp16, args.prefill_expert_bfp16)
+                      args.kv_format, args.prefill_int_sums, args.prefill_dense_bfp16, args.prefill_expert_bfp16,
+                      args.head_screen)
     package(build_dir, out, args.wide_old_attention, args.head_pair, args.singleton_decode, args.reclaim_packed_keys,
-            args.near_attention, args.kv_format, args.prefill_dense_bfp16)
+            args.near_attention, args.kv_format, args.prefill_dense_bfp16, args.head_screen)
     print(f"Wrote Inkling 2 Mini v11 kernels to {out}")
 
 

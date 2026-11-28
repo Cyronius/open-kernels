@@ -36,7 +36,8 @@ UP_K, DOWN_K, PAIRS = 2304, 1152, BANDS // 2
 def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime[bool],
                   chunks: CompileTime[int], singleton: CompileTime[bool] = False,
                   bands: CompileTime[int] = BANDS, moe: CompileTime[bool] = False,
-                  static: CompileTime[bool] = False, source_hash: CompileTime[int] = 0):
+                  static: CompileTime[bool] = False, slots: CompileTime[int] = SLOTS,
+                  source_hash: CompileTime[int] = 0):
     if moe:
         # Gate/up, SiTU and down of one token in one launch; the down leg sets the band geometry.
         if not singleton or chunks or bands != BANDS:
@@ -44,6 +45,10 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
         k = DOWN_K
     if static and (k or not singleton or not KV_STATIC_BYTES or chunks != KV_STATIC_CHUNKS):
         raise ValueError("the static attention tier needs the singleton image of a quantized K/V cache")
+    # A dense projection with fewer output tiles than the array has cores reads and drains `slots` columns: the
+    # engine packs its tiles a column at a time. The other columns' cores wait for the next launch's first record.
+    if slots != SLOTS and (not 1 <= slots < SLOTS or not singleton or not k or moe):
+        raise ValueError("only a singleton dense projection can leave columns out")
     if k == 0:
         if not 1 <= chunks <= (KV_STATIC_CHUNKS if static else 128) or bands != OUT_FRAMES:
             raise ValueError("invalid shared attention tier")
@@ -263,7 +268,7 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
     def sequence(first, second, out, a_prods, b_prods, c_conss):
         set_modes()
         group = TaskGroup()
-        for col in range(SLOTS):
+        for col in range(slots):
             c_conss[col].drain(out, tap=TensorAccessPattern(
                 (SLOTS, c_elems), col * c_elems, [1, 1, c_elems // 256, 256], [0, 0, 256, 1]),
                 wait=True, group=group)
@@ -328,6 +333,7 @@ SPECIALIZE = {
     "bands": int(os.environ.get("INKLING2_SHARED_BANDS", str(BANDS))),
     "moe": bool(int(os.environ.get("INKLING2_SHARED_MOE", "0"))),
     "static": bool(int(os.environ.get("INKLING2_SHARED_STATIC", "0"))),
+    "slots": int(os.environ.get("INKLING2_SHARED_SLOTS", str(SLOTS))),
     "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + os.environ.get("INKLING2_SHARED_NULL", "").encode()
                                       + KV_FORMAT.encode()
                                       + b"".join(p.read_bytes() for p in (

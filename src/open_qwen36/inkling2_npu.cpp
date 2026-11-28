@@ -48,6 +48,21 @@ constexpr size_t width = 2304, expert_width = 1152, experts = 128, slots = 8, la
 constexpr size_t values = slots * width;
 constexpr size_t vocab = Inkling2Host::vocabulary_size, file_vocab = 201024, head_band = 128;
 constexpr size_t head_rows = (vocab + head_band - 1) / head_band * head_band;
+// The screening head (manifest kernels "head-screen", format inkling2-head-screen-v1): a 4-bit plane of the Q8_0
+// head as Q4_0-native chunks of the 4-bit head kernel (designs/lm_head_q4, 32 rows x 256 inputs in 4,608 bytes,
+// 64-row bands). A code is round(q / screen_step) in [-8, 7] and a block's scale is its Q8_0 scale times
+// screen_step as BF16, so every Q8_0 code is within half a step. The stream is half the head's bytes; the host
+// then computes the largest logits from the GGUF rows.
+constexpr size_t screen_band = 64, screen_chunk = 4608;
+constexpr size_t screen_rows = (vocab + screen_band - 1) / screen_band * screen_band;
+constexpr size_t screen_bytes = (screen_rows / 32) * (width / 256) * screen_chunk;
+constexpr float screen_step = 127.0f / 7.5f;
+// The plane's largest logits are recomputed: at least screen_exact of them (all of the eighth-of-a-unit bin
+// that completes the count). The plane's error is about 0.35 (its standard deviation over the vocabulary on real
+// rows), and on 24 real rows the exact top token was the plane's top token; with the 1,024 largest exact, the
+// KL from the exact head was 4e-5.
+constexpr size_t screen_exact = 1024, screen_bins = 512;
+constexpr float screen_bin = 0.125f;
 constexpr size_t head_bytes = (head_rows / 32) * (width / 256) * 9216;
 constexpr size_t align_bo = 1u << 20;  // XDNA buffer alignment
 namespace block_layout = pools::inkling2_block;
@@ -245,7 +260,7 @@ struct SingletonStream {
     SingletonStream(const xrt::device& device, uint32_t group, const std::filesystem::path& path, shared_dense::Shape role)
         : shape(role) {
         const auto words = read_stream(path);
-        shared_dense::check_stream(words, {shape.weight_bytes(), shape.input_bytes(), shape.output_bytes()});
+        shape.used = shared_dense::check_stream(words, {shape.weight_bytes(), shape.input_bytes(), shape.output_bytes()});
         count = words.size();
         instruction = xrt::bo(device, count * sizeof(uint32_t), xrt::bo::flags::cacheable, group);
         std::memcpy(instruction.map<void*>(), words.data(), count * sizeof(uint32_t));
@@ -306,9 +321,10 @@ struct Head {
     xrt::bo instruction;
     size_t count = 0;
 
-    Head(xrt::device& device, const std::filesystem::path& root, const std::string& name, size_t rows) {
+    Head(xrt::device& device, const std::filesystem::path& root, const std::string& name, size_t rows,
+         size_t weight_bytes = head_bytes, size_t output_rows = head_rows) {
         const auto words = read_stream(root / (name + ".bin"));
-        const std::array<size_t, 3> bytes{head_bytes, rows * width * sizeof(uint16_t), rows * head_rows * sizeof(float)};
+        const std::array<size_t, 3> bytes{weight_bytes, rows * width * sizeof(uint16_t), rows * output_rows * sizeof(float)};
         std::array<size_t, 3> covered{};
         size_t bd_write = 0;
         for (size_t i = 4; i < words.size(); i += stream_patch::op_len(words[i])) {
@@ -599,6 +615,24 @@ inline void pack_row_bias(const Inkling2AttentionView& view, size_t query, size_
             const size_t h = head * group + g;
             const float* rel = view.relative + ((row0 + r) * heads + h) * relative_dim;
             float* out = bias + (r * group + g) * key_rows;
+            if (view.bias_lines) {
+                // The row's line for this head, farthest distance first: a chunk's visible keys are one run of it.
+                const float* line = view.bias_lines + ((row0 + r) * heads + h) * extent;
+                size_t low = at;
+                const size_t high = std::min({at + key_rows, end, q + 1});
+                if (view.window && q + 1 > view.window) low = std::max(low, q + 1 - view.window);
+                std::fill_n(out, key_rows, hidden);
+                if (low >= high) continue;
+                // Keys at a distance of `extent` or more have no bias.
+                const size_t near = q + 1 > extent ? std::max(low, q + 1 - extent) : low;
+                if (near > low) std::fill_n(out + (low - at), std::min(near, high) - low, 0.0f);
+                if (near < high) std::copy_n(line + (extent - 1 - (q - near)), high - near, out + (near - at));
+                continue;
+            }
+#ifdef __AVX2__
+            static_assert(relative_dim == 16);
+            const __m256 low = _mm256_loadu_ps(rel), high = _mm256_loadu_ps(rel + 8);
+#endif
             for (size_t j = 0; j < key_rows; ++j) {
                 const size_t key = at + j;
                 const bool visible = key < end && key <= q && (!view.window || key + view.window > q);
@@ -607,7 +641,16 @@ inline void pack_row_bias(const Inkling2AttentionView& view, size_t query, size_
                     value = 0.0f;
                     if (q - key < extent) {
                         const float* t = view.table + (q - key) * relative_dim;
+#ifdef __AVX2__
+                        // One order for every row of every route: decode and verify rows both come through here.
+                        const __m256 sum = _mm256_fmadd_ps(high, _mm256_loadu_ps(t + 8),
+                                                           _mm256_mul_ps(low, _mm256_loadu_ps(t)));
+                        const __m128 half = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+                        const __m128 pair = _mm_add_ps(half, _mm_movehl_ps(half, half));
+                        value = _mm_cvtss_f32(_mm_add_ss(pair, _mm_shuffle_ps(pair, pair, 1)));
+#else
                         for (size_t d = 0; d < relative_dim; ++d) value += rel[d] * t[d];
+#endif
                     }
                 }
                 out[j] = value;
@@ -794,9 +837,11 @@ void pack_kv_static(const Inkling2AttentionView& view, size_t first, size_t chun
 // than the relative extent before every query of a full-attention visit, so its bias is 0 for every row and
 // stays 0. Returns the first chunk this call changed (used when nothing changed). Every byte the kernel reads
 // equals what pack_kv_rows writes for the same call.
+// `zeros` is the tile's run of slots known to hold zeros, [from, to): a decode step then packs its new keys
+// and leaves the unused slots of the last chunk alone, where it used to write them again for every token.
 size_t pack_kv_rows_resident(const Inkling2AttentionView& view, size_t query, size_t rows, size_t first, size_t end,
                              size_t chunks, uint8_t* dst, size_t& packed, size_t& static_chunks, size_t max_rows,
-                             KvRecord record) {
+                             KvRecord record, std::array<size_t, 2>& zeros) {
     const auto block_at = [&](size_t head, size_t chunk) { return dst + (head * chunks + chunk) * record.bytes(); };
     const auto bias_at = [&](size_t head, size_t chunk) {
         return reinterpret_cast<float*>(block_at(head, chunk) + record.bias_at());
@@ -821,21 +866,32 @@ size_t pack_kv_rows_resident(const Inkling2AttentionView& view, size_t query, si
         for (size_t chunk = 0; chunk < static_chunks; ++chunk)
             for (size_t head = 0; head < kv_heads; ++head)
                 std::fill_n(bias_at(head, chunk), max_rows * group * key_rows, 0.0f);
+        zeros = {std::min(end - first, used * key_rows), used * key_rows};
         return 0;
     }
     size_t lowest = std::min(static_chunks, start / key_rows);
-    // Keys from the old committed end to the last used slot: committed keys, pending rows, then zeros.
-#pragma omp parallel for schedule(static) if ((used * key_rows - start) * kv_heads >= 4096)
-    for (long long item = 0; item < static_cast<long long>((used * key_rows - start) * kv_heads); ++item) {
-        const size_t slot = start + static_cast<size_t>(item) / kv_heads, head = static_cast<size_t>(item) % kv_heads;
-        auto* block = block_at(head, slot / key_rows);
-        if (record.q8()) pack_kv_slot_q8(view, first + slot, end, head, slot % key_rows, block, record);
-        else pack_kv_slot(view, first + slot, end, head, slot % key_rows, reinterpret_cast<uint16_t*>(block));
-    }
+    // Keys from the old committed end to the last used slot: committed keys, pending rows, then zeros where the
+    // tile does not hold them yet.
+    const size_t slots_used = used * key_rows, keys = std::min(end - first, slots_used);
+    const auto pack_slots = [&](size_t from, size_t to) {
+        if (from >= to) return;
+#pragma omp parallel for schedule(static) if ((to - from) * kv_heads >= 4096)
+        for (long long item = 0; item < static_cast<long long>((to - from) * kv_heads); ++item) {
+            const size_t slot = from + static_cast<size_t>(item) / kv_heads, head = static_cast<size_t>(item) % kv_heads;
+            auto* block = block_at(head, slot / key_rows);
+            if (record.q8()) pack_kv_slot_q8(view, first + slot, end, head, slot % key_rows, block, record);
+            else pack_kv_slot(view, first + slot, end, head, slot % key_rows, reinterpret_cast<uint16_t*>(block));
+        }
+    };
+    pack_slots(start, std::max(start, keys));
+    pack_slots(std::max(start, keys), std::min(std::max(zeros[0], keys), slots_used));
+    pack_slots(std::max({zeros[1], keys, start}), slots_used);
+    zeros = {keys, std::max(slots_used, zeros[1])};
     packed = committed;
     const size_t fixed = settle(static_chunks);
     const size_t live = used - static_chunks;
-#pragma omp parallel for schedule(static) if (live * kv_heads >= 8)
+    // A decode row's bias is about 20 us of work for the whole tile: less than waking the threads.
+#pragma omp parallel for schedule(static) if (live * kv_heads * rows >= 1024)
     for (long long item = 0; item < static_cast<long long>(live * kv_heads); ++item) {
         const size_t chunk = static_chunks + static_cast<size_t>(item) / kv_heads;
         const size_t head = static_cast<size_t>(item) % kv_heads;
@@ -893,6 +949,44 @@ struct Attention {
     xrt::bo query, kv, result;
     std::vector<uint8_t> packed_queries;
     std::array<std::vector<uint16_t>, layers> table;
+    // A layer's relative table by dimension with the farthest distance first, [16][1024], and the bias lines of
+    // the rows of one call.
+    std::array<std::vector<float>, layers> columns;
+    std::vector<float> lines;
+
+    // For each of the view's rows and heads, the relative bias at every distance, farthest first (the order of
+    // the keys): line = table x relative, added a dimension at a time over all distances (the same order for a
+    // row alone and in a block).
+    const float* bias_lines(const Inkling2AttentionView& view) {
+        auto& by_dim = columns.at(view.layer);
+        if (by_dim.empty()) {
+            by_dim.resize(relative_dim * extent);
+            for (size_t d = 0; d < relative_dim; ++d)
+                for (size_t distance = 0; distance < extent; ++distance)
+                    by_dim[d * extent + (extent - 1 - distance)] = view.table[distance * relative_dim + d];
+        }
+        lines.resize(view.rows * heads * extent);
+        for (size_t line = 0; line < view.rows * heads; ++line) {
+            const float* rel = view.relative + line * relative_dim;
+            float* out = lines.data() + line * extent;
+#ifdef __AVX2__
+            static_assert(extent % 8 == 0);
+            for (size_t at = 0; at < extent; at += 8) {
+                __m256 sum = _mm256_mul_ps(_mm256_set1_ps(rel[0]), _mm256_loadu_ps(by_dim.data() + at));
+                for (size_t d = 1; d < relative_dim; ++d)
+                    sum = _mm256_fmadd_ps(_mm256_set1_ps(rel[d]), _mm256_loadu_ps(by_dim.data() + d * extent + at), sum);
+                _mm256_storeu_ps(out + at, sum);
+            }
+#else
+            for (size_t slot = 0; slot < extent; ++slot) {
+                float sum = 0;
+                for (size_t d = 0; d < relative_dim; ++d) sum += rel[d] * by_dim[d * extent + slot];
+                out[slot] = sum;
+            }
+#endif
+        }
+        return lines.data();
+    }
 
     KvRecord record;
     // Static chunk records of a quantized cache: one launch walks static_tier->chunks of them.
@@ -1639,6 +1733,12 @@ public:
             if (head &&
                 (contexts.at("head") != "head.xclbin" || kernels.at("head").at("insts") != "head.bin"))
                 fail("invalid Inkling 2 head artifact paths");
+            if (const auto screen = kernels.find("head-screen"); screen != kernels.end()) {
+                if (!head || contexts.at("head-screen") != "head-screen.xclbin" ||
+                    screen->at("insts") != "head-screen.bin" || screen->at("format") != "inkling2-head-screen-v1")
+                    fail("invalid Inkling 2 screening head artifacts");
+                head_screen_available_ = true;
+            }
             head_pair_available_ = contexts.contains("head-pair") || kernels.contains("head-pair");
             if (head_pair_available_ &&
                 (!head || abi != "inkling2-routed-v11" || contexts.at("head-pair") != "head-pair.xclbin" ||
@@ -2252,13 +2352,18 @@ public:
                                      !(wide_old_ && wide_old_->packed_keys.has_retired()));
         if (q8 && wide_old_ && wide_old_->packed_keys.has_retired())
             fail("a Q8 K/V cache cannot read retired attention keys");
+        // Row mode (decode, verify, and any block of a quantized cache that comes this way): the bias of a row is
+        // one line per head, read by every chunk's packer. Every row count takes the lines, so a row has the same
+        // bias in a pass of any width.
+        Inkling2AttentionView lined = view;
+        if (row_mode) lined.bias_lines = attn.bias_lines(view);
         const auto upload_keys = [&](size_t position, size_t rows, size_t first, size_t last,
                                      const Tier& tier) -> xrt::bo& {
             const size_t used = used_chunks(first, last), bytes = attn.record.bytes();
             if (auto* tile = row_mode ? resident_tile(view, first, tier_keys, tier) : nullptr) {
-                const size_t lowest = pack_kv_rows_resident(view, position, rows, first, last, tier.chunks,
+                const size_t lowest = pack_kv_rows_resident(lined, position, rows, first, last, tier.chunks,
                                                             tile->bo.map<uint8_t*>(), tile->packed, tile->fixed,
-                                                            decode_rows, attn.record);
+                                                            decode_rows, attn.record, tile->zeros);
                 if (lowest < used) {
                     if (!lowest && used == tier.chunks) tile->bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, kv_heads * used * bytes, 0);
                     else for (size_t head = 0; head < kv_heads; ++head)
@@ -2268,8 +2373,8 @@ public:
                 return tile->bo;
             }
             const auto* archive = wide_old_ && wide_old_->packed_keys.has_retired() ? &wide_old_->packed_keys : nullptr;
-            if (q8) pack_kv_rows_q8(view, position, rows, first, last, tier.chunks, attn.kv.map<uint8_t*>(), attn.record);
-            else if (row_mode) pack_kv_rows(view, position, rows, first, last, tier.chunks, attn.kv.map<uint16_t*>());
+            if (q8) pack_kv_rows_q8(lined, position, rows, first, last, tier.chunks, attn.kv.map<uint8_t*>(), attn.record);
+            else if (row_mode) pack_kv_rows(lined, position, rows, first, last, tier.chunks, attn.kv.map<uint16_t*>());
             else pack_kv(view, table, position, first, last, tier.chunks, attn.kv.map<uint16_t*>(), archive);
             if (used == tier.chunks) attn.kv.sync(XCL_BO_SYNC_BO_TO_DEVICE, kv_heads * used * bytes, 0);
             else for (size_t head = 0; head < kv_heads; ++head)
@@ -2429,12 +2534,19 @@ public:
 
     std::vector<float> project_logits(const GgufFile& file, const float* input) override {
         if (!head_) return {};
+        if (head_screen_available_ && !head_screen_off_) {
+            auto logits = screened_logits(file, input);
+            if (head_screen_check_) check_screen(file, input, logits);
+            return logits;
+        }
         const auto* result = run_head(*head_, file, input, 1);
         return {result, result + vocab};
     }
 
     std::vector<float> project_logits_pair(const GgufFile& file, const float* input) override {
-        if (!head_pair_available_) return {};
+        // With the screening head every row takes it, so that a verify row's logits are a decode row's bit for
+        // bit: two screens cost what one pair launch does.
+        if (!head_pair_available_ || (head_screen_available_ && !head_screen_off_)) return {};
         if (!head_pair_) head_pair_ = std::make_unique<Head>(device_, root_, "head-pair", 2);
         const auto* result = run_head(*head_pair_, file, input, 2);
         std::vector<float> logits(2 * vocab);
@@ -2447,6 +2559,139 @@ public:
     }
 
 private:
+    static const uint8_t* head_rows_q8(const GgufFile& file) {
+        const std::string tensor = "output.weight";
+        const auto& info = file.tensor(tensor);
+        if (info.type != GgufFile::Type::Q8_0 || info.dims != std::vector<uint64_t>{width, file_vocab})
+            fail("unsupported Q8 head weight tensor " + tensor);
+        size_t bytes = 0;
+        const auto* src = file.raw(tensor, &bytes);
+        if (bytes != file_vocab * (width / 32) * 34) fail("unexpected Q8 head weight size");
+        return src;
+    }
+
+    // One GGUF Q8_0 row against the hidden row, in FP32.
+    static float head_row(const uint8_t* row, const float* x) {
+#ifdef __AVX2__
+        __m256 total = _mm256_setzero_ps();
+        for (size_t block = 0; block < width / 32; ++block, row += 34, x += 32) {
+            uint16_t scale;
+            std::memcpy(&scale, row, sizeof(scale));
+            __m256 sum = _mm256_setzero_ps();
+            for (size_t j = 0; j < 32; j += 8) {
+                const __m128i codes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row + 2 + j));
+                sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(codes)), _mm256_loadu_ps(x + j), sum);
+            }
+            total = _mm256_fmadd_ps(sum, _mm256_set1_ps(fp16_to_f32(scale)), total);
+        }
+        const __m128 half = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total, 1));
+        const __m128 pair = _mm_add_ps(half, _mm_movehl_ps(half, half));
+        return _mm_cvtss_f32(_mm_add_ss(pair, _mm_shuffle_ps(pair, pair, 1)));
+#else
+        float total = 0;
+        for (size_t block = 0; block < width / 32; ++block, row += 34, x += 32) {
+            uint16_t scale;
+            std::memcpy(&scale, row, sizeof(scale));
+            float sum = 0;
+            for (size_t j = 0; j < 32; ++j) sum += static_cast<float>(static_cast<int8_t>(row[2 + j])) * x[j];
+            total += sum * fp16_to_f32(scale);
+        }
+        return total;
+#endif
+    }
+
+    // The plane of the Q8_0 head in the 4-bit head kernel's pool order: chunk c of a 64-row band holds rows
+    // 32 (c % 2) of the band and inputs 256 (c / 2); in a chunk, 256 BF16 scales [input block][row], then the
+    // codes as nibbles [row half][input][row in half], the even one low.
+    static void pack_head_screen(const uint8_t* src, uint8_t* dst) {
+        constexpr size_t row_bytes = width / 32 * 34, per_band = 2 * width / 256;
+        const long long chunks = static_cast<long long>(screen_bytes / screen_chunk);
+#pragma omp parallel for schedule(static)
+        for (long long index = 0; index < chunks; ++index) {
+            const size_t chunk = static_cast<size_t>(index), at = chunk % per_band;
+            const size_t row0 = screen_band * (chunk / per_band) + 32 * (at % 2), block0 = 8 * (at / 2);
+            auto* out = dst + chunk * screen_chunk;
+            auto* scales = reinterpret_cast<uint16_t*>(out);
+            auto* nibbles = out + 512;
+            std::memset(out, 0, screen_chunk);
+            for (size_t r = 0; r < 32 && row0 + r < file_vocab; ++r) {
+                const uint8_t* row = src + (row0 + r) * row_bytes;
+                for (size_t kb = 0; kb < 8; ++kb) {
+                    const uint8_t* block = row + (block0 + kb) * 34;
+                    uint16_t scale;
+                    std::memcpy(&scale, block, sizeof(scale));
+                    scales[kb * 32 + r] = f32_to_bf16(fp16_to_f32(scale) * screen_step);
+                    for (size_t i = 0; i < 32; ++i) {
+                        const float code = static_cast<float>(static_cast<int8_t>(block[2 + i]));
+                        const long plane = std::clamp(std::lrint(code / screen_step), -8L, 7L) + 8;
+                        const size_t nibble = (r / 16) * 4096 + (kb * 32 + i) * 16 + r % 16;
+                        nibbles[nibble / 2] |= static_cast<uint8_t>(plane << (4 * (nibble & 1)));
+                    }
+                }
+            }
+        }
+    }
+
+    // The head's logits from the screening stream: the plane's logits for the whole vocabulary, and the GGUF rows
+    // in FP32 for the largest.
+    std::vector<float> screened_logits(const GgufFile& file, const float* input) {
+        if (failed_) fail("the previous dispatch failed; recreate the projector");
+        const auto* src = head_rows_q8(file);
+        if (!head_screen_) head_screen_ = std::make_unique<Head>(device_, root_, "head-screen", 1, screen_bytes, screen_rows);
+        if (!screen_weights_) {
+            auto packed = xrt::ext::bo(device_, padded_bo(screen_bytes));
+            pack_head_screen(src, packed.map<uint8_t*>());
+            packed.sync(XCL_BO_SYNC_BO_TO_DEVICE, screen_bytes, 0);
+            screen_weights_ = std::move(packed);
+        }
+        std::transform(input, input + width, input_.map<uint16_t*>(), f32_to_bf16);
+        input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, width * sizeof(uint16_t), 0);
+        const auto* result = dispatch(head_screen_->kernel, head_screen_->instruction, head_screen_->count,
+                                      screen_weights_, screen_rows, "output.weight screen");
+        std::vector<float> logits(result, result + vocab);
+        // A histogram below the largest logit gives the floor that keeps at least screen_exact rows.
+        const float top = *std::max_element(logits.begin(), logits.end());
+        std::array<uint32_t, screen_bins> bins{};
+        for (size_t token = 0; token < vocab; ++token) {
+            const float below = (top - logits[token]) * (1.0f / screen_bin);
+            if (below < static_cast<float>(screen_bins)) ++bins[static_cast<size_t>(below)];
+        }
+        size_t kept = 0, last = 0;
+        for (; last < screen_bins && kept < screen_exact; ++last) kept += bins[last];
+        const float floor = top - static_cast<float>(last) * screen_bin;
+        screen_rows_.clear();
+        for (size_t token = 0; token < vocab; ++token)
+            if (logits[token] > floor) screen_rows_.push_back(static_cast<uint32_t>(token));
+        constexpr size_t row_bytes = width / 32 * 34;
+        const long long count = static_cast<long long>(screen_rows_.size());
+#pragma omp parallel for schedule(static) if (count >= 1024)
+        for (long long i = 0; i < count; ++i)
+            logits[screen_rows_[static_cast<size_t>(i)]] = head_row(src + screen_rows_[static_cast<size_t>(i)] * row_bytes, input);
+        return logits;
+    }
+
+    // Test-only (INKLING2_TEST_HEAD_SCREEN_CHECK): the screened logits against the Q8 head kernel's.
+    void check_screen(const GgufFile& file, const float* input, const std::vector<float>& screened) {
+        const auto* exact = run_head(*head_, file, input, 1);
+        const size_t top = static_cast<size_t>(std::max_element(exact, exact + vocab) - exact);
+        const size_t picked = static_cast<size_t>(std::max_element(screened.begin(), screened.end()) - screened.begin());
+        double recomputed = 0, plane = 0, squares = 0;
+        std::vector<uint8_t> chosen(vocab, 0);
+        for (const uint32_t row : screen_rows_) chosen[row] = 1;
+        for (size_t token = 0; token < vocab; ++token) {
+            const double miss = std::fabs(static_cast<double>(screened[token]) - exact[token]);
+            if (chosen[token]) recomputed = std::max(recomputed, miss);
+            else {
+                plane = std::max(plane, miss);
+                squares += miss * miss;
+            }
+        }
+        std::fprintf(stderr, "inkling_head_screen top=%zu picked=%zu same=%d recomputed=%zu recomputed_max=%.6f "
+                             "plane_max=%.4f plane_rms=%.4f\n",
+                     top, picked, top == picked, screen_rows_.size(), recomputed, plane,
+                     std::sqrt(squares / static_cast<double>(vocab - screen_rows_.size() + 1)));
+    }
+
     const float* run_head(const Head& head, const GgufFile& file, const float* input, size_t rows) {
         if (failed_) fail("the previous dispatch failed; recreate the projector");
         const std::string tensor = "output.weight";
@@ -2482,7 +2727,7 @@ private:
         shared_dense::pack_inputs(shape, input, singleton_->activation, input_.map<uint8_t*>());
         input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, shape.input_bytes(), 0);
         const auto* result = dispatch(singleton_->kernel, stream.instruction, stream.count, weights,
-                                      shape.output_bytes() / sizeof(float), "singleton dense");
+                                      shape.drained_floats(), "singleton dense");
         const bool separate = input[0] != input[1] || input[0] != input[2];
         shared_dense::unpack_parts(shape, result, separate, parts);
     }
@@ -2504,7 +2749,7 @@ private:
         shared_dense::pack_token_rows(shape, input, rows, input_.map<uint8_t*>());
         input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, shape.input_bytes(), 0);
         const auto* result = dispatch(singleton_->kernel, stream.instruction, stream.count, weights,
-                                      shape.output_bytes() / sizeof(float), "singleton dense");
+                                      shape.drained_floats(), "singleton dense");
         for (size_t token = 0; token < rows; ++token) shared_dense::unpack_token_row(shape, result, token, parts);
     }
 
@@ -2758,6 +3003,8 @@ private:
         pool.packed.set(expert);
     }
 
+    void while_waiting(std::function<void()> work) override { waiting_work_ = std::move(work); }
+
     bool project_routed(const GgufFile& gate_up_file, const std::string& gate_up, const GgufFile& down_file,
                         const std::string& down, size_t layer, const ExpertIds& ids, float gate_cap, float up_cap,
                         const float* input, float* output) override {
@@ -2951,6 +3198,8 @@ private:
     // Resident decode/verify K/V: one buffer per visit and key tile, kept across tokens of a sequence.
     struct ResidentTile {
         size_t first = SIZE_MAX, chunks = 0, packed = 0, fixed = 0, bytes = 0;
+        // Slots that hold zeros (pack_kv_rows_resident).
+        std::array<size_t, 2> zeros{};
         xrt::bo bo;
     };
     struct ResidentVisit {
@@ -2989,6 +3238,7 @@ private:
             tile.first = first;
             tile.chunks = tier.chunks;
             tile.packed = tile.fixed = 0;
+            tile.zeros = {};
         }
         return &tile;
     }
@@ -3095,6 +3345,11 @@ private:
         run.set_arg(third ? 6 : 5, output);
         failed_ = true;
         run.start();
+        if (waiting_work_) {
+            const auto work = std::move(waiting_work_);
+            waiting_work_ = nullptr;
+            work();
+        }
         const auto state = run.wait(timeout_);
         if (state != ERT_CMD_STATE_COMPLETED) {
             if (state == ERT_CMD_STATE_TIMEOUT) run.abort();
@@ -3110,14 +3365,23 @@ private:
         return result;
     }
 
+    // Host work for the next launch's time on the device (while_waiting).
+    std::function<void()> waiting_work_;
     xrt::device device_;
     xrt::hw_context context_;
     xrt::kernel kernel_;
     std::vector<Stream> streams_;
     std::array<Pool, 2 * layers> pools_;
-    std::unique_ptr<Head> head_, head_pair_;
-    xrt::bo input_, output_, head_weights_;
+    std::unique_ptr<Head> head_, head_pair_, head_screen_;
+    xrt::bo input_, output_, head_weights_, screen_weights_;
     bool head_pair_available_ = false;
+    bool head_screen_available_ = false;
+    // Rows the last screened head recomputed.
+    std::vector<uint32_t> screen_rows_;
+    // Test-only: INKLING2_TEST_NO_HEAD_SCREEN keeps the whole Q8 head on a bundle with the screening stream;
+    // INKLING2_TEST_HEAD_SCREEN_CHECK runs both and prints how they differ.
+    const bool head_screen_off_ = std::getenv("INKLING2_TEST_NO_HEAD_SCREEN") != nullptr;
+    const bool head_screen_check_ = std::getenv("INKLING2_TEST_HEAD_SCREEN_CHECK") != nullptr;
     std::filesystem::path root_;
     bool shared_prefill_q8_ = false;
     // Gate/up pools use the paired order of the fused singleton stream, and so does every reader of them.

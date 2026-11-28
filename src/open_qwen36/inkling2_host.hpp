@@ -35,6 +35,9 @@ struct Inkling2AttentionView {
     // then the BF16 rounding of code * scale, and round(word / scale) is its code.
     const uint16_t *cached_key_scale = nullptr, *cached_value_scale = nullptr;
     const uint16_t *pending_key_scale = nullptr, *pending_value_scale = nullptr;
+    // Set by a projector for its own packers, not by the host: for each (row, head) the relative bias at every
+    // distance, farthest first, [rows][24][1024].
+    const float* bias_lines = nullptr;
 };
 
 class Inkling2ExpertProjector {
@@ -89,6 +92,10 @@ public:
     virtual bool project_attention_inputs(const GgufFile&, size_t, size_t, const std::array<const float*, 3>&,
                                           const Inkling2AttentionProjections&) { return false; }
     virtual bool project_attention_output(const GgufFile&, size_t, size_t, const float*, float*) { return false; }
+    // Runs `work` once on the calling thread while the projector's next launch is on the device (after its start,
+    // before its wait): the host uses it to read the weights of its next stages into the cache. It must not
+    // depend on that launch or call the projector. A projector without launches drops it.
+    virtual void while_waiting(std::function<void()> work) { (void)work; }
     // Verify rows through the one-row decode kernels, several tokens a launch: each token's result is bit-equal
     // to its own one-row launch. Zero when unavailable. The input variant needs one shared Q/K/V input.
     virtual size_t singleton_rows() const { return 0; }

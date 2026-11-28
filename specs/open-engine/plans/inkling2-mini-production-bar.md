@@ -6287,6 +6287,216 @@ The host no longer encodes K and V for every launch: an encoded 16-key chunk of 
 timing could not be read: the two 8K runs of the comparison differed by 1.5x in every stage, the load of the
 other session's job moving under them.
 
+### Speed program: the experts' launches are bound by the weight stream, not by the host (2026-11-27)
+
+A correction to "the experts are host-bound" above. The 164 ms of device wait per 256 tokens is only the time the
+host spent blocked: with two lanes the device runs while the host packs the next group. The standalone launches
+of the bfp16 image take 1.1-1.5 ms (gate and up) and 0.64-0.81 ms (down) for 8 slots of 64 rows, the same with
+the conversion or the multiply compiled out, and a block has about 219 such pairs per 256 tokens: about 416 ms of
+the 467 ms from launch to completion. So the stage is bound by the weight stream: 24 MB and 12 MB a pair on one
+shim channel a column (3 MB and 1.5 MB a slot), about 2.5-3 GB/s a channel through the memtile split.
+
+What follows for the design (not built):
+
+- A core holds one sum tile, rows x 96 outputs x 4 bytes: 64 rows are 24.6 KB of its 64 KB. More rows a weight
+  pass need narrower output tiles (128 rows x 48), and then twice the cores an expert and twice the activation
+  repeats: the bytes a routed row stay near 50-60 KB for every tiling between 96 x 64 and 24 x 256, because the
+  activations are streamed once for each of a core's bands. The stream per multiply-add is already near its best
+  for this memory (about 49 multiply-adds a byte).
+- The lever that is left is the split of the two shim channels of a column: the weights have one (6.9 KB a K
+  step) and the activations the other (2.3 KB, repeated for each of a core's six bands). With the activations
+  held in the memtile and repeated from there, both channels could carry weights: about 0.5 ms a gate-and-up
+  launch, which is also what the arithmetic needs (about 1,000 cycles a frame, counted, not measured). That is
+  1.9 ms to about 0.8 ms per 512 routed rows, 416 ms to about 175 ms per 256 tokens. An ObjectFifo link cannot
+  express a 166 KB memtile object sent as 2.3 KB core objects with a repeat count, so it needs hand-written
+  memtile buffer descriptors.
+- The fused launch (gate and up, SiTU on the cores, down) was started and set aside. It removes host work and
+  one launch a group, not stream bytes. Two findings from it: SiTU in place needs the gate band kept as BF16
+  (12.3 KB) beside the sum tile, which fits; and the shim's three address dimensions (the innermost at most
+  1,023 words) cannot read a pair's three operand tiles (1,728 words at 64 rows) back in the paired pool's
+  order (core r, pair j is channel block 3r + j; frames arrive as 4j + r). The way through is a sum tile sent
+  as eight 768-word objects, which makes the wire a per-core run. The kernel and design edits are kept outside
+  the tree (`.plans/inkling2-tools/fused-bfp-wip.diff`).
+
+### Speed program: decode budget, launch floor, and host stages (2026-11-27 and 28)
+
+The last idle profile of the K4/V4 default (2,048-token prefix, `gates/fb/1-fk4v4`): 140.5 ms a token.
+
+| Stage | ms | Notes |
+| --- | ---: | --- |
+| Experts, 48 launches | 54.9 | 47.4 of device wait: 40 IQ4_NL visits of 35.8 MB, 8 Q8_0 visits of 71.7 MB |
+| Dense input, 48 launches | 29.7 | 23.9 MB each |
+| Dense output, 48 launches | 14.9 | 10.6 MB each |
+| Attention | 17.0 | sliding dispatch 8.2 (40 launches), full 2.8, K/V packing 4.8 |
+| Head | 10.9 | 518 MB |
+| Controller | 9.0 + 1.3 | host, 96 applications |
+| Router, readback, the rest | 6 | host |
+
+The streams run at about 45 GB/s inside a launch (dense input: 23.9 MB in 0.62 ms less the launch's own cost), so
+the weights are at their floor for the bytes they move. What is left is the bytes, the launches and the host:
+
+- **A launch's own cost** is 0.11-0.15 ms (`singleton-attention-1.bin` with empty buffers, standalone, 24 runs:
+  0.124 ms at best, 0.149 median; `launch-cost/`). Its 160 per-core control writes are 16 us of that (the
+  same stream without them: 0.108 / 0.122). 193 launches a token are 21-29 ms.
+- **Polling for completion** before the blocking wait (`INKLING2_TEST_SPIN_US`, a test hook that was not kept)
+  changes nothing: 384 / 402 ms a token blocking against 388 / 395 polling under load, and 203 / 206 against
+  198 with a GPU job running (`gates/spin`, `gates/state2`).
+- **Padding**: the output projection streamed 3,072 output rows for 2,304 (2.65 MB a visit), the fused input
+  9,216 for about 8,600 (1.5 MB), and a Q8_0 frame carries its scale in 4 bytes where the file has 2 (about
+  2 MB a visit of dense, 4 MB of a Q8_0 expert visit).
+- **Host**: the controller's arithmetic was 64-75 us an application (scalar-order dots, libm tanh, four
+  allocations); what it reads is 2.36 MB of F32 weights each time, 227 MB a token, cold.
+
+Done so far, each measured against the bridge before it with a GPU job on the machine (which costs about 1.4x
+on every stage: 200 ms a token where the idle machine gave 140; `gates/dec-host-2048`, `gates/host-threads`):
+
+| Change | ms a token before | after | Bits |
+| --- | ---: | ---: | --- |
+| Controller with wide dots and a vector tanh; router with wide dots | 200.2 / 198.7 | 192.8 / 190.1 | change (KL to be gated) |
+| Output projection on six columns (24 tiles packed a column at a time) | 21.5 / 21.0 dense output | 19.2 / 17.6 | equal: 72 of 72 rows |
+| Relative bias of a decode row as one line a head | 6.0 K/V packing | 5.65 | change |
+
+The controller in isolation: 64-75 us to 22-25 us a row (`ctl_bench.cpp`, best of 400). In the engine it went
+from 18.6 to 12.7 ms under that load, so most of what is left is the read of its weights. The bias lines barely
+moved the K/V packing stage: the per-key visibility tests that remained were the cost, and they are now one
+copy a chunk (measurement pending).
+
+The two decode-side changes that change bits moved 3 to 5 of 72 top tokens on the K4/V4 bundle
+(`a1` against `b1`: 69 of 72 the same; `h2` against `i2`: 67 of 72). A perturbation of 1e-7 does that: the
+4-bit cache turns it into different codes. It is the same fragility as the 15 of 257 against llama.cpp.
+
+### Speed program: prefill host loops and allocation (2026-11-28)
+
+The per-row host loops of a block that were serial are threaded with the same arithmetic (the K/V quantizer,
+the clip / temperature / RMS loop after the input projections, the layer norms, the router's top-8, the two
+residual adds). Prefill logits are bit-equal. At 8K with 4,096-token chunks and a GPU job running
+(`gates/host-threads`): the post-projection stage 120 to 33-42 ms per 256 tokens, the norms 38 to 15, the block
+2,017 to 1,856 ms in the clean pair (127.0 to 138.0 tok/s); the other pair was disturbed in every stage
+(124.1 against 114.5) and is not evidence either way.
+
+Allocation churn was a suspect (a 4,096-row block is a 37.7 MB allocation, above glibc's largest mmap
+threshold, so every temporary is fresh pages): jemalloc with freed pages retained gives 134.9 / 136.6 tok/s
+against 129.1 / 131.2 with glibc (`gates/alloc`). About 4%: real, not the bound. Not changed.
+
+Development bench of the bundle with near attention v3 (`bench/dev-6.json`, Phlegm `b42228c`, a GPU job
+running, load average 2.5-3): prefill 113 / 135 / 145 / 143 tok/s and decode 5.13 / 4.98 / 4.96 / 4.94 tok/s at
+512 / 1,024 / 2,048 / 4,096 tokens. The decode figures are the GPU job's (6.84-7.06 on the idle machine with
+the same decode kernels); they are recorded as the state of the machine, not of the port.
+
+### Speed program: decode host stages, second round (2026-11-28)
+
+Four more changes on the decode path, each against the bridge before it (`gates/warm`, `gates/host-l2`; a GPU
+job on the machine except where noted):
+
+| Change | Effect | Bits |
+| --- | --- | --- |
+| The next host stages' weights read while a launch is on the device (`while_waiting`): the visit's fourth controller and the router during the output projection, the next visit's three controllers during the experts | 192.3 / 191.4 ms a token to 179.5 / 182.5; controller 12.6 to 7.0 ms, router 3.3 to 0.9 | equal: 72 of 72 rows |
+| A decode row's bias copied into each chunk as one run of the head's line | K/V packing 5.5 to 5.1 ms | equal |
+| The unused slots of a key tile's last chunk zeroed once, not for every token | K/V packing 4.7 to 3.8 ms | equal |
+| The vocabulary's soft cap with the vector tanh | head stage 14.8 to 13.9 ms | 2e-6 in a logit |
+
+One run of the last bridge fell in a gap between two GPU jobs and is the only idle figure of the night
+(`gates/host-l2/d-l2-2`, 2,048-token prefix, K4/V4): **129.0 ms a token, 7.75 tok/s**, against 140.5 ms on the
+idle machine before this work: experts 53.5, dense input 29.5 and output 12.9 (14.9 before the six columns),
+attention 15.6 (17.0), head 10.0 (10.9), controller 3.7 (10.3), router 0.7 (1.8).
+
+### Speed program: screened head (2026-11-28)
+
+The head's 518 MB are the largest single stream of a token. The engine now streams a 4-bit plane of the Q8_0 head
+instead (`head-screen`, format `inkling2-head-screen-v1`: the existing 4-bit head kernel `designs/lm_head_q4` with
+Q4_0-native chunks, 259 MB; a code is round(q x 7.5 / 127) in [-8, 7], a block's scale is its Q8_0 scale times
+127 / 7.5 as BF16) and computes the plane's largest logits from the GGUF rows in FP32 on the host. Verify pairs
+keep the two-row Q8 head.
+
+Sized offline first (`head_screen.py`: final hidden states recovered from 24 dumped decode rows by least squares
+on the head, then the exact and the plane logits of all 201,024 rows): the plane's error has a standard
+deviation of 0.33 against logits with a standard deviation of 3.6-5.4 and a top logit of 25-29; the exact top
+token was the plane's top token in 24 of 24 rows; KL(exact || exact for the plane's top N, plane for the rest) is
+1.9e-4, 4e-5 and 4e-6 for N = 256, 1,024 and 4,096.
+
+In the engine against the Q8 head kernel on 41 real rows (`INKLING2_TEST_HEAD_SCREEN_CHECK`, `gates/screen`): the
+same top token in 41 of 41; plane error 0.35 rms, 2.1 at most; the recomputed rows differ from the Q8 kernel by up
+to 0.06, which is the kernel's own error (16-bit activations) against the FP32 rows. The first selection rule (all
+rows within 10 of the plane's top) recomputed only 1 to 7 rows, too few for the tail of the distribution; the rule
+is now a histogram that keeps at least the 1,024 largest.
+
+Gates of the screened head and of the host changes together, against llama.cpp over 2,048 + 256 rows on the BF16
+K/V bundle (`gates/copies`): 0.00134 mean KL and 255 of 257 top tokens before the round; 0.00142 and 252 with the
+host changes and the whole Q8 head; 0.00149 and 252 with the screen (0.0042 with the first selection rule). The
+K4/V4 bundle: 0.01031 before, 0.01107 after. The three more differing top tokens are at reference margins of
+0.03-0.14.
+
+Partial accept compares a verify row's logits with a decode row's byte for byte, so the screen cannot be the
+decode head only: with verify on the two-row Q8 head, 24 of 30 cases differed in the accepted rows (never in the
+tokens after them). Verify rows now take the screen too, a row at a time, which costs what the pair launch did.
+One case then still differed on the BF16 bundle: the soft cap's last two logits of a single row went through
+libm's tanh and through the vector tanh when more rows followed. Every logit takes the vector tanh now.
+
+Decode with the screen on and off on the same bridge, a GPU job running (`gates/screen`): head stage 16.8 / 16.5
+ms to 9.3 / 9.0.
+
+### Speed program: prefill host stages, second round (2026-11-28)
+
+At 8K with 4,096-token chunks and the GPU at 100% (`gates/copies`, two rounds each, 6 host threads unless noted):
+
+| Bridge | tok/s | Stages per 256 tokens that moved |
+| --- | ---: | --- |
+| Before (threaded loops, wide dots) | 122.9 / 128.9 | depth mix 164 / 161 ms, convolutions 201 / 190 |
+| Block copies removed from the depth mix, the convolutions and the input norms (the same bits) | 132.4 / 133.3 | depth mix 110 / 113, convolutions 168 / 170 |
+| And the block's loop controllers on the host | 140.9 / 140.7 | controller 106 on the host; the device one was about 215 inside other stages |
+| The same on 12 threads | 154.1 / 155.2 | controller 74 / 72, depth mix 86, expert pack 129 (181) |
+
+The depth mix built its outputs as copies of one zeroed block (a 37.7 MB copy an output, 2 ms to make and 5.5
+to copy); the convolution and the input norm copied their input serially before working on it. The device
+controller is now off by default: the host one is faster on any thread count tried, and its KL is the same
+(0.00144 against 0.00149). `INKLING2_TEST_DEVICE_CONTROLLER` turns it back on.
+
+Phlegm runs the engine on half of the logical processors, 4 to 16 (16 here); the profiling tool defaulted to 6,
+so its prefill figures were below Phlegm's for the same engine. Comparisons from here on use 16.
+
+Tried and dropped: two weight frames an object in the bfp16 expert stream (`INKLING2_COMPACT_FRAMES=2`, the same
+bytes in half as many objects, to spend less of the stream on handshakes). The kernel result is identical and
+the launch takes the same time: 1.094 against 1.095 ms at best for gate and up, 0.598 against 0.601 for down
+(`bfp-expert/test-iq4-*-f1`, `-f2`, 44 runs each). So the weight stream is not bound by object handshakes, and
+with the standalone decode launches moving their 24 MB at the same 23-29 GB/s under this GPU load, it is not
+bound by its one channel a column either: an expert launch runs at the rate the array takes from memory as a
+whole (R-0012: 16 streams no faster than 8). That corrects the channel argument above. What counts is the
+bytes a routed row: 62 KB today (47 of weights, 16 of activations repeated for each of a core's six bands).
+The design that halves it is 128 rows on 48-output tiles, eight cores an expert, with the activations held in
+the memtile and replayed from there (29 KB a row; the replay is what an ObjectFifo link cannot express).
+
+### Speed program: the round as a whole (2026-11-28)
+
+The bridge and bundle of the round (`prof-p2`, K4/V4 with the six-column output stream and the screening head)
+against those before it (`prof-e2`, the near-v3 bundle), alternating, 16 host threads as Phlegm uses, the GPU at
+99-100% throughout (`gates/round-p2`, `gates/idle-p2`; the second name was a hope, the GPU job's gap had closed):
+
+| | Before | After |
+| --- | ---: | ---: |
+| Decode at 2K, ms a token (four pairs) | 218.7 / 205.4 / 237.6 / 234.6 | 175.3 / 180.5 / 161.0 / 188.2 |
+| Prefill at 8K, 4,096-token chunks, tok/s (three clean pairs) | 129.2 / 116.2 / 118.5 | 163.8 / 139.9 / 140.5 |
+
+A fourth prefill pair straddled the end of a GPU job (107.6 against 188.5) and is not a comparison; its second
+half is the only prefill figure of the round without a GPU job: 188.5 tok/s, block 1,358 ms per 256 tokens
+(experts 465, attention 338, convolutions 109, controllers 102, dense 124, depth mix 52).
+
+Partial accept is 30 of 30 on both bundles (`gates/accept-p2`).
+
+Against the targets: decode is at about 129 ms a token on the idle machine before the screening head (about 124
+with it, by the head stage's share; not measured idle), where the target is 109. Prefill is at about 190 tok/s
+without a GPU job, where the target is 378-462.
+
+What is left, largest first:
+
+- Prefill experts, 465 ms per 256 tokens, bound by bytes a routed row: activations held in the memtile and
+  replayed (needs memtile buffer descriptors outside ObjectFifo), 128 rows on 48-output tiles.
+- Prefill attention, 340-420 ms: bias and softmax (1.8 ms of a 3.4-4.6 ms launch), the older-key launches of the
+  full-attention visits, and the host's K/V encode and merge.
+- Prefill dense projections, 125-200 ms, and the convolutions, depth mix and controllers on the host (about 260).
+- Decode launches: attention with the gate and the output projection in one launch (about 6 ms; verify rows have
+  to take the same launch to stay bit-equal), the fused input's 616 padding rows (1 ms), the Q8_0 frames' 4-byte
+  scales (2.6 ms).
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools

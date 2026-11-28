@@ -6334,10 +6334,28 @@ vision streams while preserving the existing text bundle layout.
 
 The optional `loop_controller` field (`format: inkling2-controller-v1`, `rows: 256`, `eps_bits`) names
 `controller.xclbin` and two streams, `controller-qkv` (the q, k and v controllers) and `controller-ffn`.
-For blocks of at least 64 rows in loop passes 2 and 3, the reader runs the loop controllers on the NPU, padding
+The reader can run the loop controllers of blocks of at least 64 rows in loop passes 2 and 3 on the NPU, padding
 each 256-row dispatch with zero rows. The kernel keeps the GGUF controller weights exact as bf16 (the reader
 rejects any F32 weight that is not a bf16 value) and splits F32 activations into bf16 high and low halves.
-Decode and verify passes of up to 8 rows keep the host controller. Bundles without the field keep the host route.
+Every pass keeps the host controller by default: with wide dots and a vector tanh it took about half of the
+device controller's time for a block (2026-11-28). `INKLING2_TEST_DEVICE_CONTROLLER` selects the NPU controllers
+for blocks. Bundles without the field have the host route only.
+
+The optional `head-screen` kernel (`head-screen.xclbin`, `head-screen.bin`, `format: inkling2-head-screen-v1`,
+`--head-screen`, on by default) is the 4-bit head kernel `designs/lm_head_q4` with Q4_0-native chunks (32 rows by
+256 inputs in 4,608 bytes, 64-row bands). The reader packs a 4-bit plane of the Q8_0 head for it: a code is
+round(q x 7.5 / 127) in [-8, 7] and a block's scale is its Q8_0 scale times 127 / 7.5 as BF16, so every Q8_0 code
+is within half a step. A decode or verify row streams the plane (259 MB against the head's 518 MB), and the reader
+recomputes the plane's largest logits from the GGUF rows in FP32: at least 1,024, the whole of the
+eighth-of-a-unit histogram bin that completes the count. The rest keep the plane's values (about 0.35 standard
+deviation from the exact ones). With the kernel present every row takes the screen, a row a launch, so a verify
+row's logits are a decode row's bit for bit; the two-row head is then unused. `INKLING2_TEST_NO_HEAD_SCREEN` keeps
+the whole Q8 head.
+
+A singleton dense stream may read fewer than the array's eight columns: the reader takes the stream's count of
+weight transfers as its columns and then places the projection's output tiles a column at a time, so the tiles it
+does not compute are whole columns. The output projection (24 tiles) is built on six columns
+(`INKLING2_SHARED_SLOTS=6`); the buffers keep the eight-column layout.
 
 The optional `singleton_decode.gate_up_order: paired-v1` field adds the `iq4-moe` and `q8-moe` singleton streams.
 One launch runs a decode row's 8 routed experts through gate/up, SiTU on the cores (caps 4 and 25 built in) and

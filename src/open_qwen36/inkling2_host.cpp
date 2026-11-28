@@ -33,7 +33,9 @@ constexpr size_t taps = 4, rank = 64, window = 1024, extent = 1024;
 // Query rows of one block-attention launch: a longer prefill chunk attends this many rows at a time.
 constexpr size_t attention_block = 256;
 constexpr size_t core_start = 6, core_end = 18, passes = 3, block_size = 6;
-// Decode and verify passes keep the host loop controller; the NPU one runs whole 256-row blocks.
+// Every pass keeps the host loop controller. For a block it measured faster than the device controller, whose
+// four-fold weight broadcast is bound by transfer: about 106 ms per 256 tokens on six threads and 72 on twelve
+// against about 215 (2026-11-28). The device one (INKLING2_TEST_DEVICE_CONTROLLER) takes blocks of this many rows.
 constexpr size_t device_controller_rows = 64;
 constexpr size_t visits = layers + (passes - 1) * (core_end - core_start);
 constexpr size_t padded_vocab = 201024, vocab = Inkling2Host::vocabulary_size;
@@ -42,6 +44,9 @@ using inkling2_cpu::Rows;
 using inkling2_cpu::Projection;
 using inkling2_cpu::checked_tensor;
 using inkling2_cpu::dot;
+#ifdef __AVX2__
+using inkling2_cpu::dot_wide;
+#endif
 using inkling2_cpu::fail;
 using inkling2_cpu::load_small;
 using inkling2_cpu::norm;
@@ -143,14 +148,30 @@ Rows situ(const Rows& both, float gate_cap, float up_cap) {
 void clip(float* x, size_t n, float limit, const float* weight = nullptr) {
     if (weight)
         for (size_t j = 0; j < n; ++j) x[j] *= weight[j];
+#ifdef __AVX2__
+    const float scale = std::min(1.0f, limit / (std::sqrt(dot_wide(x, x, n)) + 1e-6f));
+#else
     const float scale = std::min(1.0f, limit / (std::sqrt(dot(x, x, n)) + 1e-6f));
+#endif
     for (size_t j = 0; j < n; ++j) x[j] *= scale;
+}
+
+// a += b, elementwise; a block's 9 million values are split over the threads (the same bits).
+void add_rows(Rows& a, const Rows& b) {
+    const long long count = static_cast<long long>(a.data.size());
+    float* into = a.data.data();
+    const float* from = b.data.data();
+#pragma omp parallel for schedule(static) if (count >= 262144)
+    for (long long j = 0; j < count; ++j) into[j] += from[j];
 }
 
 std::vector<Rows> mix(const std::vector<Rows>& bank, const Rows& current,
                       const std::vector<float>& query, float eps) {
     const size_t n = bank.size() + 1, nq = query.size() / hidden;
-    std::vector<Rows> out(nq, Rows(current.count(), hidden));
+    // One allocation an output: copying a zeroed block-sized array costs more than the mix itself.
+    std::vector<Rows> out;
+    out.reserve(nq);
+    for (size_t q = 0; q < nq; ++q) out.emplace_back(current.count(), hidden);
     const float scale = 1.0f / std::sqrt(static_cast<float>(hidden));
     const long long mix_rows = static_cast<long long>(current.count());
     // Token rows are independent, so splitting them keeps every output bit.
@@ -168,7 +189,11 @@ std::vector<Rows> mix(const std::vector<Rows>& bank, const Rows& current,
             }
             for (size_t q = 0; q < nq; ++q) {
                 for (size_t b = 0; b < n; ++b)
+#ifdef __AVX2__
+                    scores[b] = dot_wide(query.data() + q * hidden, normalized[b], hidden) * scale;
+#else
                     scores[b] = dot(query.data() + q * hidden, normalized[b], hidden) * scale;
+#endif
                 const float peak = *std::max_element(scores.begin(), scores.end());
                 float mass = 0;
                 for (float& score : scores) {
@@ -208,13 +233,15 @@ struct Conv {
             return t < 0 ? history.data() + static_cast<size_t>(t + static_cast<long long>(taps - 1)) * width
                          : x[static_cast<size_t>(t)];
         };
-        Rows out = x;
+        // A row starts as its input; a block's rows are copied on the threads that convolve them.
+        Rows out(count, width);
         const float scale = 1.0f / std::sqrt(static_cast<float>(1 + taps * (input ? 2 : 1)));
         const long long rows = static_cast<long long>(count);
 #pragma omp parallel for schedule(static) if (rows >= 64)
         for (long long row = 0; row < rows; ++row) {
             const size_t t = static_cast<size_t>(row);
             float* dst = out[t];
+            std::copy_n(x[t], width, dst);
             for (size_t lag = 0; lag < taps; ++lag) {
                 const float* src = history_row(static_cast<long long>(t) - static_cast<long long>(lag));
                 const float* weight = weights.data() + lag * width;
@@ -239,10 +266,70 @@ struct Conv {
     }
 };
 
+// Reads an F32 matrix, a value a cache line: a host stage that uses it next finds it in the cache. A decode
+// token reads about 280 MB of controller and router weights once each, from memory, between launches.
+void touch(const Projection& matrix) {
+    if (!matrix.f32) return;
+    const size_t count = matrix.inputs * matrix.outputs;
+    float sum = 0;
+    for (size_t j = 0; j < count; j += 16) sum += matrix.f32[j];
+    static volatile float sink;
+    sink = sum;
+}
+
 struct Controller {
     Projection down, gain, forget;
 
+    void touch_weights() const {
+        touch(down);
+        touch(gain);
+        touch(forget);
+    }
+
+#ifdef __AVX2__
+    // F32 controllers, a row at a time with wide dots and a vector tanh: decode, verify and blocks below the
+    // device controller's size all take this path, so they agree with each other.
+    void apply_wide(Rows& x, const Rows& message, float eps) const {
+        const long long update_rows = static_cast<long long>(x.count());
+#pragma omp parallel for schedule(static) if (update_rows >= 64)
+        for (long long update_row = 0; update_row < update_rows; ++update_row) {
+            const size_t t = static_cast<size_t>(update_row);
+            alignas(32) float joined[2 * hidden], z[rank];
+            const float* parts[2] = {x[t], message[t]};
+            for (size_t part = 0; part < 2; ++part) {
+                const float* source = parts[part];
+                const __m256 scale = _mm256_set1_ps(
+                    1.0f / std::sqrt(dot_wide(source, source, hidden) / static_cast<float>(hidden) + eps));
+                for (size_t j = 0; j < hidden; j += 8)
+                    _mm256_store_ps(joined + part * hidden + j, _mm256_mul_ps(_mm256_loadu_ps(source + j), scale));
+            }
+            for (size_t r = 0; r < rank; ++r) z[r] = dot_wide(joined, down.f32 + r * 2 * hidden, 2 * hidden);
+            float* row = x[t];
+            const float* note = message[t];
+            for (size_t j = 0; j < hidden; j += 8) {
+                alignas(32) float g[8], f[8];
+                for (size_t lane = 0; lane < 8; ++lane) {
+                    g[lane] = dot_wide(z, gain.f32 + (j + lane) * rank, rank);
+                    f[lane] = dot_wide(z, forget.f32 + (j + lane) * rank, rank);
+                }
+                const __m256 state = _mm256_loadu_ps(row + j);
+                const __m256 add = _mm256_mul_ps(tanh8(_mm256_load_ps(g)), _mm256_loadu_ps(note + j));
+                _mm256_storeu_ps(row + j, _mm256_add_ps(state, _mm256_fnmadd_ps(tanh8(_mm256_load_ps(f)), state, add)));
+            }
+        }
+    }
+#endif
+
     void apply(Rows& x, const Rows& message, float eps) const {
+#ifdef __AVX2__
+        // Test-only: INKLING2_TEST_SCALAR_CONTROLLER=1 keeps the scalar-order controller.
+        static const bool scalar = std::getenv("INKLING2_TEST_SCALAR_CONTROLLER") != nullptr;
+        if (!scalar && down.f32 && gain.f32 && forget.f32 && down.inputs == 2 * hidden && down.outputs == rank &&
+            gain.inputs == rank && forget.inputs == rank && gain.outputs == hidden && forget.outputs == hidden) {
+            apply_wide(x, message, eps);
+            return;
+        }
+#endif
         Rows joined(x.count(), 2 * hidden);
         for (size_t t = 0; t < x.count(); ++t) {
             std::copy_n(x[t], hidden, joined[t]);
@@ -485,7 +572,12 @@ struct Layer {
              size_t layer, Inkling2ExpertProjector* projector, bool verify = false) const {
         struct Routed { size_t token; float weight; };
         std::array<std::vector<Routed>, experts> by_expert;
+#ifdef __AVX2__
+        // Below the batched F32 path's 64 rows (decode, verify, short blocks) the router is 128 wide dots a row.
+        Rows scores = router.f32 && router.expert_scales.empty() && x.count() < 64 ? router.apply_wide(x) : router.apply(x);
+#else
         Rows scores = router.apply(x);
+#endif
         Rows rounded;
         const Rows* gathered = &x;
         if ((bfp_act_mask() & 1) && x.count() >= 16) {
@@ -493,7 +585,13 @@ struct Layer {
             bfp_round(rounded.data.data(), rounded.data.size());
             gathered = &rounded;
         }
-        for (size_t t = 0; t < x.count(); ++t) {
+        // A token's eight experts and weights, then the lists in token order.
+        std::vector<std::array<size_t, top>> chosen(x.count());
+        std::vector<std::array<float, top>> weights(x.count());
+        const long long route_rows = static_cast<long long>(x.count());
+#pragma omp parallel for schedule(static) if (route_rows >= 64)
+        for (long long route_row = 0; route_row < route_rows; ++route_row) {
+            const size_t t = static_cast<size_t>(route_row);
             std::array<size_t, experts> ids;
             std::iota(ids.begin(), ids.end(), 0);
             for (size_t e = 0; e < experts; ++e) scores[t][e] = sigmoid(scores[t][e]);
@@ -504,9 +602,13 @@ struct Layer {
             float total = 0;
             for (size_t i = 0; i < top; ++i) total += scores[t][ids[i]];
             const float scale = route_scale / std::max(total, 1e-20f);
-            for (size_t i = 0; i < top; ++i)
-                by_expert[ids[i]].push_back({t, scale * scores[t][ids[i]]});
+            for (size_t i = 0; i < top; ++i) {
+                chosen[t][i] = ids[i];
+                weights[t][i] = scale * scores[t][ids[i]];
+            }
         }
+        for (size_t t = 0; t < x.count(); ++t)
+            for (size_t i = 0; i < top; ++i) by_expert[chosen[t][i]].push_back({t, weights[t][i]});
         Rows out(x.count(), hidden);
         if (projector && x.count() == 1) {
             Inkling2ExpertProjector::ExpertIds ids{};
@@ -831,7 +933,11 @@ void encode_kv(const Rows& rows, std::vector<uint16_t>& out, std::vector<uint16_
         return text ? std::atoi(text) : -1;
     }();
     const bool fit = bits <= 4 && fit_mode != 0 && (values || fit_mode == 1);
-    for (size_t at = 0; at < rows.data.size(); at += block) {
+    const long long blocks = static_cast<long long>(rows.data.size() / block);
+    // Blocks are independent; a prefill block has thousands of them.
+#pragma omp parallel for schedule(static) if (blocks >= 2048)
+    for (long long index = 0; index < blocks; ++index) {
+        const size_t at = static_cast<size_t>(index) * block;
         const float* x = rows.data.data() + at;
         float peak = 0;
         for (size_t j = 0; j < block; ++j) peak = std::max(peak, std::fabs(x[j]));
@@ -949,6 +1055,8 @@ struct Inkling2Host::Impl {
                const std::vector<Rows>& previous, const Rows& previous_end,
                const VisitCache& state, Pending& next, bool verify) {
         const Layer& l = weights[i];
+        // Test-only: INKLING2_TEST_NO_WARM=1 leaves the next host stages' weights to be read when they are used.
+        static const bool warm_weights = std::getenv("INKLING2_TEST_NO_WARM") == nullptr;
         auto inputs = i ? mix(blocks, x, l.attn_query, eps) : std::vector<Rows>{x};
         std::vector<Rows> messages;
         if (previous_end.width) messages = mix(previous, previous_end, l.msg_query, eps);
@@ -972,8 +1080,10 @@ struct Inkling2Host::Impl {
             return result;
         };
         const bool shared_input = l.sliding && messages.empty();
-        const bool device_controllers = !messages.empty() && x.count() >= device_controller_rows &&
-                                        expert_projector;
+        // Test-only: INKLING2_TEST_DEVICE_CONTROLLER=1 runs a block's loop controllers on the device.
+        static const bool on_device_controllers = std::getenv("INKLING2_TEST_DEVICE_CONTROLLER") != nullptr;
+        const bool device_controllers = on_device_controllers && !messages.empty() &&
+                                        x.count() >= device_controller_rows && expert_projector;
         std::array<Rows, 3> controlled;
         bool controlled_on_device = false;
         if (device_controllers) {
@@ -989,8 +1099,19 @@ struct Inkling2Host::Impl {
                 file, i, 0, controlled.size(), x.count(), eps, sources.data(), notes.data(), outputs.data());
         }
         const auto normalized_input = [&](size_t n) {
-            Rows u = controlled_on_device ? std::move(controlled[n]) : inputs[l.sliding ? 0 : n];
-            if (!messages.empty() && !controlled_on_device) l.controller[n].apply(u, messages[n], eps);
+            Rows u;
+            if (controlled_on_device) {
+                u = std::move(controlled[n]);
+            } else {
+                // A block's rows are copied on the threads; the controller and the norm work on the copy.
+                const Rows& source = inputs[l.sliding ? 0 : n];
+                u = Rows(source.count(), source.width);
+                const long long rows = static_cast<long long>(source.count());
+#pragma omp parallel for schedule(static) if (rows >= 64)
+                for (long long row = 0; row < rows; ++row)
+                    std::copy_n(source[static_cast<size_t>(row)], source.width, u[static_cast<size_t>(row)]);
+                if (!messages.empty()) l.controller[n].apply(u, messages[n], eps);
+            }
             norm(u, eps, l.attn_norm[n]);
             return u;
         };
@@ -1064,7 +1185,10 @@ struct Inkling2Host::Impl {
             k = l.conv[0].run(k, l.sliding ? nullptr : &k_source, next.conv[0], tape(0));
             v = l.conv[1].run(v, l.sliding ? nullptr : &v_source, next.conv[1], tape(1));
         }
-        for (size_t t = 0; t < x.count(); ++t) {
+        const long long post_rows = static_cast<long long>(x.count());
+#pragma omp parallel for schedule(static) if (post_rows >= 64)
+        for (long long post_row = 0; post_row < post_rows; ++post_row) {
+            const size_t t = static_cast<size_t>(post_row);
             const float tau = l.sliding ? 1.0f :
                 1.0f + alpha * std::log(std::max(1.0f, static_cast<float>(pos + t + 1) / log_floor));
             for (size_t h = 0; h < heads; ++h) {
@@ -1133,6 +1257,12 @@ struct Inkling2Host::Impl {
                         fail("singleton verification output projection is unavailable");
             } else {
                 if ((bfp_act_mask() & 8) && x.count() >= 16) bfp_round(a.data.data(), a.data.size());
+                // A decode row: the router and this visit's last controller are next on the host.
+                if (x.count() == 1 && warm_weights)
+                    expert_projector->while_waiting([&l, looped = !messages.empty()] {
+                        if (looped) l.controller[3].touch_weights();
+                        touch(l.router);
+                    });
                 if (!expert_projector->project_attention_output(file, i, x.count(), a.data.data(),
                                                                 attention_output.data.data()))
                     fail("dense attention output projection is unavailable");
@@ -1142,8 +1272,7 @@ struct Inkling2Host::Impl {
         }
         a = l.conv[2].run(attention_output, nullptr, next.conv[2], tape(2));
         if (i % block_size == 0) blocks.push_back(x);
-        else
-            for (size_t j = 0; j < a.data.size(); ++j) a.data[j] += x.data[j];
+        else add_rows(a, x);
         Rows f = std::move(mix(blocks, a, l.ffn_query, eps).front());
         if (!messages.empty()) {
             const float* source = f.data.data();
@@ -1168,10 +1297,21 @@ struct Inkling2Host::Impl {
             }
             f = std::move(projected);
         } else {
+            // A decode row: the controllers of the next visit's inputs follow the expert launch.
+            if (x.count() == 1 && expert_projector && warm_weights && visit + 1 < visits) {
+                const size_t span = core_end - core_start, at = visit + 1;
+                const bool looped = at >= core_start + span && at < core_start + passes * span;
+                if (looped) {
+                    const Layer& after = weights[core_start + (at - core_start) % span];
+                    expert_projector->while_waiting([&after] {
+                        for (size_t n = 0; n < 3; ++n) after.controller[n].touch_weights();
+                    });
+                }
+            }
             f = l.moe(f, route_scale, gate_cap, up_cap, i, expert_projector.get(), verify_dense);
         }
         f = l.conv[3].run(f, nullptr, next.conv[3], tape(3));
-        for (size_t j = 0; j < a.data.size(); ++j) a.data[j] += f.data[j];
+        add_rows(a, f);
         return a;
     }
 
@@ -1235,7 +1375,23 @@ struct Inkling2Host::Impl {
             }
         }
         if (logits.empty()) logits = lm_head.apply(normalized, 0, vocab).data;
+#ifdef __AVX2__
+        // The vocabulary's soft cap: 0.7 ms a token with libm's tanh. Every logit goes through the vector tanh,
+        // the last few of the array in a padded group, so a row's bits do not depend on how many rows follow it.
+        const __m256 cap = _mm256_set1_ps(logit_cap);
+        size_t done = 0;
+        for (; done + 8 <= logits.size(); done += 8)
+            _mm256_storeu_ps(logits.data() + done,
+                             _mm256_mul_ps(cap, tanh8(_mm256_div_ps(_mm256_loadu_ps(logits.data() + done), cap))));
+        if (done < logits.size()) {
+            alignas(32) float last[8] = {};
+            std::copy(logits.begin() + static_cast<std::ptrdiff_t>(done), logits.end(), last);
+            _mm256_store_ps(last, _mm256_mul_ps(cap, tanh8(_mm256_div_ps(_mm256_load_ps(last), cap))));
+            std::copy_n(last, logits.size() - done, logits.begin() + static_cast<std::ptrdiff_t>(done));
+        }
+#else
         for (float& score : logits) score = softcap(score, logit_cap);
+#endif
         return logits;
     }
 

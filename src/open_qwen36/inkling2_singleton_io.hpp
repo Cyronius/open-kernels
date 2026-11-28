@@ -21,10 +21,24 @@ inline constexpr size_t activations = block::decode_tile_m, outputs_per_band = c
 
 struct Shape {
     size_t inputs, bands;
+    // Columns the stream reads and drains (its count of weight transfers). A stream that leaves columns out has
+    // its output tiles packed a column at a time, so the tiles it does not compute are whole columns; the
+    // buffers keep the layout of all `columns`.
+    size_t used = columns;
     size_t outputs() const { return outputs_per_band * bands; }
+    size_t capacity() const { return used * workers * tile * bands; }
     size_t weight_bytes() const { return block::weight_bytes(false, outputs(), inputs, true); }
     size_t input_bytes() const { return columns * block::input_bytes(activations, inputs); }
     size_t output_bytes() const { return activations * outputs() * sizeof(float); }
+    // The part of the output buffer that the stream drains.
+    size_t drained_floats() const { return activations * capacity(); }
+
+    struct Place { size_t col, worker, band; };
+    // Where output tile `group` is computed.
+    Place place(size_t group) const {
+        if (used == columns) return {group % columns, group / columns % workers, group / (columns * workers)};
+        return {group / (workers * bands), group / bands % workers, group % bands};
+    }
 };
 
 struct Part {
@@ -40,7 +54,8 @@ inline constexpr Shape output{3072, 1};
     throw std::runtime_error("shared dense Inkling 2: " + message);
 }
 
-inline void check_stream(const std::vector<uint32_t>& words, const std::array<size_t, 3>& spans) {
+// Returns the number of columns the stream reads: `columns`, or fewer for a stream built to leave columns out.
+inline size_t check_stream(const std::vector<uint32_t>& words, const std::array<size_t, 3>& spans) {
     std::array<size_t, 3> covered{};
     size_t weight_transfers = 0;
     size_t bd = 0;
@@ -64,7 +79,10 @@ inline void check_stream(const std::vector<uint32_t>& words, const std::array<si
         }
         at += op_size;
     }
-    if (covered != spans || weight_transfers != columns) fail("incomplete shared stream DMA coverage");
+    if (!weight_transfers || weight_transfers > columns) fail("incomplete shared stream DMA coverage");
+    for (size_t arg = 0; arg < spans.size(); ++arg)
+        if (covered[arg] != spans[arg] / columns * weight_transfers) fail("incomplete shared stream DMA coverage");
+    return weight_transfers;
 }
 
 inline void pack_dense(const GgufFile& file, size_t layer, Shape shape, std::initializer_list<Part> parts,
@@ -80,13 +98,13 @@ inline void pack_dense(const GgufFile& file, size_t layer, Shape shape, std::ini
         const auto& weight = file.tensor(name);
         if (weight.type != GgufFile::Type::Q8_0 ||
             weight.dims != std::vector<uint64_t>{shape.inputs, part.outputs} ||
-            source_bytes != part.outputs * row_bytes || part.outputs > shape.outputs() - at)
+            source_bytes != part.outputs * row_bytes || part.outputs > shape.capacity() - at)
             fail("unexpected dense tensor " + name);
 
         // Place each output tile in worker-major order before using the existing GGUF packer.
         for (size_t row = 0; row < part.outputs; ++row) {
             const size_t output_row = at + row, group = output_row / tile;
-            const size_t col = group % columns, worker = group / columns % workers, band = group / (columns * workers);
+            const auto [col, worker, band] = shape.place(group);
             const size_t target_tile = (worker * shape.bands + band) * columns + col;
             const size_t target_row = target_tile * tile + output_row % tile;
             std::memcpy(reordered.data() + target_row * row_bytes, source + row * row_bytes, row_bytes);
@@ -125,12 +143,12 @@ inline void unpack_token_row(Shape shape, const float* source, size_t token, std
     constexpr size_t lanes = 8, frame = activations * tile;
     size_t at = 0;
     for (const auto& part : parts) {
-        if (part.outputs % lanes || part.outputs > shape.outputs() - at || token >= activations)
+        if (part.outputs % lanes || part.outputs > shape.capacity() - at || token >= activations)
             fail("bad dense output part");
         float* destination = part.destination + token * part.outputs;
         for (size_t row = 0; row < part.outputs; row += lanes) {
             const size_t output_row = at + row, group = output_row / tile;
-            const size_t col = group % columns, worker = group / columns % workers, band = group / (columns * workers);
+            const auto [col, worker, band] = shape.place(group);
             const size_t wire_frame = (col * shape.bands + band) * workers + worker;
             const size_t offset = wire_frame * frame + (output_row % tile / lanes * activations + token) * lanes;
             std::copy_n(source + offset, lanes, destination + row);
@@ -143,12 +161,12 @@ inline void unpack_parts(Shape shape, const float* source, bool separate, std::i
     constexpr size_t lanes = 8, frame = activations * tile;
     size_t at = 0;
     for (const auto& part : parts) {
-        if (part.outputs % lanes || part.outputs > shape.outputs() - at || part.input_row >= activations)
+        if (part.outputs % lanes || part.outputs > shape.capacity() - at || part.input_row >= activations)
             fail("bad dense output part");
         const size_t activation = separate ? part.input_row : 0;
         for (size_t row = 0; row < part.outputs; row += lanes) {
             const size_t output_row = at + row, group = output_row / tile;
-            const size_t col = group % columns, worker = group / columns % workers, band = group / (columns * workers);
+            const auto [col, worker, band] = shape.place(group);
             const size_t wire_frame = (col * shape.bands + band) * workers + worker;
             const size_t offset = wire_frame * frame + (output_row % tile / lanes * activations + activation) * lanes;
             std::copy_n(source + offset, lanes, part.destination + row);

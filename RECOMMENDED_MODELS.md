@@ -111,6 +111,13 @@ Audit: `spec.md` OPEN-FAMILY-GPTOSS, "Production bar: gpt-oss:20b" (2026-11-21).
   97 to 132 tok/s at 8K under the same load, mean KL against llama.cpp 0.0016 over 256 positions, partial accept
   30 of 30, 32K recall exact.
   [Section](specs/open-engine/plans/inkling2-mini-production-bar.md#quantized-kv-cache-and-prefill-arithmetic-2026-11-27).
+- 2026-11-28 (Linux), toward the goal of 80% of Artlite's reported rates (decode 109 ms a token, prefill 378-462
+  tok/s): near attention's QK and PV on the bfp16 multiply (a launch 7.2 to 4.6 ms); the host stages vectorized and
+  threaded, block copies removed, the block controllers on the host (faster than the device ones), the next host
+  stages' weights read while a launch is on the device; the output projection on six columns; a screening head
+  (a 4-bit plane of the Q8 head on the NPU, the 1,024 largest logits from the GGUF rows in FP32). KL against
+  llama.cpp 0.0015 (BF16 K/V) and partial accept 30 of 30 after the round. Figures and what is left:
+  [speed program](specs/open-engine/plans/inkling2-mini-production-bar.md#speed-program-within-20-of-artlite-goal-set-2026-11-27-evening).
 - IQ4_NL and Q8_0 experts run on the NPU during block prefill and decode, alongside the Q8 logits head.
   The version-4 five-token block followed by NPU decode matched 64 llama.cpp greedy IDs on the Ryzen AI 9 HX PRO 370.
   Sharing the expert layout cut measured bridge NPU memory from 32.70 to 15.54 GiB at short context.

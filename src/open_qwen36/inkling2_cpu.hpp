@@ -91,6 +91,27 @@ inline std::array<float, count> dot_f32_fma_rows(const float* input, const float
     return result;
 }
 
+// A dot of n values in four eight-lane accumulators. Its sum order differs from dot(): use it where every route
+// that must agree bit for bit (decode, verify, a draft) calls this same function.
+inline float dot_wide(const float* a, const float* b, size_t n) {
+    __m256 s0 = _mm256_setzero_ps(), s1 = s0, s2 = s0, s3 = s0;
+    size_t j = 0;
+    for (; j + 32 <= n; j += 32) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j + 8), _mm256_loadu_ps(b + j + 8), s1);
+        s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j + 16), _mm256_loadu_ps(b + j + 16), s2);
+        s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j + 24), _mm256_loadu_ps(b + j + 24), s3);
+    }
+    for (; j + 8 <= n; j += 8) s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), s0);
+    const __m256 sum = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    const __m128 half = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+    float lanes[4];
+    _mm_storeu_ps(lanes, half);
+    float total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (; j < n; ++j) total += a[j] * b[j];
+    return total;
+}
+
 constexpr size_t q8_block_values = 32, q8_block_bytes = 34;
 
 template <size_t count>
@@ -126,8 +147,13 @@ inline std::array<float, count> dot_q8_rows(const float* input, const uint8_t* w
 inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 inline float softcap(float x, float cap) { return cap * std::tanh(x / cap); }
 
+// The sum of squares is in dot_wide's order where AVX2 is built in: every route normalizes through here.
 inline void rms(float* x, size_t n, float eps, const float* weight = nullptr) {
+#ifdef __AVX2__
+    const float scale = 1.0f / std::sqrt(dot_wide(x, x, n) / static_cast<float>(n) + eps);
+#else
     const float scale = 1.0f / std::sqrt(dot(x, x, n) / static_cast<float>(n) + eps);
+#endif
     if (weight)
         for (size_t j = 0; j < n; ++j) x[j] *= scale * weight[j];
     else
@@ -135,7 +161,10 @@ inline void rms(float* x, size_t n, float eps, const float* weight = nullptr) {
 }
 
 inline void norm(Rows& rows, float eps, const std::vector<float>& weight) {
-    for (size_t t = 0; t < rows.count(); ++t) rms(rows[t], rows.width, eps, weight.data());
+    const long long count = static_cast<long long>(rows.count());
+    // Rows are independent: a block's rows on several threads keep every bit.
+#pragma omp parallel for schedule(static) if (count >= 64)
+    for (long long row = 0; row < count; ++row) rms(rows[static_cast<size_t>(row)], rows.width, eps, weight.data());
 }
 
 inline const GgufFile::TensorInfo& checked_tensor(const GgufFile& file, const std::string& name,
@@ -197,6 +226,17 @@ struct Projection {
         if (type == Type::Q8_0) q8 = data.raw(name);
 #endif
     }
+
+#ifdef __AVX2__
+    // An F32 matrix against a few rows with dot_wide: decode and verify rows take it for the same matrices, so
+    // they agree with each other. Its sums are not in apply()'s order.
+    Rows apply_wide(const Rows& x) const {
+        Rows y(x.count(), outputs);
+        for (size_t t = 0; t < x.count(); ++t)
+            for (size_t r = 0; r < outputs; ++r) y[t][r] = dot_wide(x[t], f32 + r * inputs, inputs);
+        return y;
+    }
+#endif
 
     Rows apply(const Rows& x, size_t plane = 0, size_t rows = 0) const {
         if (!rows) rows = outputs;

@@ -26,6 +26,10 @@ NEAR_ATTENTION_FORMAT = "inkling2-near-v3"
 NEAR_ATTENTION_CHUNKS = 80
 LOOP_CONTROLLER_FORMAT = "inkling2-controller-v1"
 LOOP_CONTROLLER_STREAMS = ("qkv", "ffn")
+# The screening head: the engine packs round(q * 7.5 / 127) in [-8, 7] of the Q8_0 head's codes as Q4_0-native
+# chunks (32 rows x 256 inputs in 4,608 bytes, 64-row bands) with each block's scale times 127 / 7.5 as BF16,
+# streams that for a decode row, and recomputes the largest logits from the GGUF rows (inkling2_npu.cpp).
+HEAD_SCREEN_FORMAT = "inkling2-head-screen-v1"
 # Fused singleton experts: core r holds gate/up band pairs 3r..3r+2 (pools.cpp paired_band).
 FUSED_EXPERTS = ("iq4-moe", "q8-moe")
 GATE_UP_ORDER = "paired-v1"
@@ -168,6 +172,9 @@ def main():
     parser.add_argument("output", type=Path, help="new directory for the image, streams and manifest")
     parser.add_argument("--head", type=Path, help="build of the Q8 logits kernel for K=2304 and N=200064")
     parser.add_argument("--head-pair", type=Path, help="build of the two-row Q8 head with band-major output")
+    parser.add_argument("--head-screen", type=Path,
+                        help="build of the 4-bit head (lm_head_q4, Q4_0-native chunks) that screens the Q8 head: the "
+                             "engine streams a 4-bit plane of the head and computes the largest logits on the host")
     prefill = parser.add_mutually_exclusive_group()
     prefill.add_argument("--blocks", type=Path, help="parent of block-{iq4,q8}-{up,down} builds")
     prefill.add_argument("--grouped-blocks", type=Path, help="parent of prefill-{iq4,q8}-{up,down} builds (16 token rows)")
@@ -226,6 +233,8 @@ def main():
         parser.error("--near-attention requires a v11 bundle")
     if args.head_pair and not (args.head and args.vision_split_values):
         parser.error("--head-pair requires a v11 bundle with --head")
+    if args.head_screen and not args.head:
+        parser.error("--head-screen requires --head")
     if args.singleton_decode and not args.vision_split_values:
         parser.error("--singleton-decode requires a v11 bundle")
     if args.split_prefill_q8 and not (args.singleton_decode and args.grouped_blocks):
@@ -313,7 +322,7 @@ def main():
     except (ValueError, OSError) as error:
         parser.error(str(error))
 
-    for build in (args.head, args.head_pair):
+    for build in (args.head, args.head_pair, args.head_screen):
         if build and not all((build / name).is_file() for name in ("final.xclbin", "insts.bin")):
             parser.error(f"expected final.xclbin and insts.bin in {build}")
     args.output.mkdir()
@@ -341,6 +350,11 @@ def main():
         shutil.copyfile(args.head_pair / "insts.bin", args.output / "head-pair.bin")
         direct["contexts"]["head-pair"] = "head-pair.xclbin"
         direct["kernels"]["head-pair"] = {"insts": "head-pair.bin"}
+    if args.head_screen:
+        shutil.copyfile(args.head_screen / "final.xclbin", args.output / "head-screen.xclbin")
+        shutil.copyfile(args.head_screen / "insts.bin", args.output / "head-screen.bin")
+        direct["contexts"]["head-screen"] = "head-screen.xclbin"
+        direct["kernels"]["head-screen"] = {"insts": "head-screen.bin", "format": HEAD_SCREEN_FORMAT}
     if blocks:
         version = 4 if args.compact else 3
         manifest["block_rows"] = block_rows
