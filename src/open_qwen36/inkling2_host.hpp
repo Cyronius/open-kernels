@@ -114,6 +114,9 @@ public:
     // grouped_sources: the next gate/up stage_grouped packs slot s row r from rows[s * grouped_block_rows() + r]
     // (null for a row past the slot's count) and ignores its input pointer.
     virtual bool grouped_sources(const float* const*) { return false; }
+    // grouped_rows: the `count` token rows at `base` are the rows that grouped_sources() will point into until
+    // finish_grouped(). A row goes to eight experts, and a projector may prepare it once.
+    virtual void grouped_rows(const float*, size_t) {}
     // grouped_situ: the next down stage_grouped takes its activations from the finished gate/up launch `index`:
     // situ(both, gate_cap, up_cap, inner) per row, straight into the down operand.
     using SituRow = void (*)(const float*, float, float, float*);

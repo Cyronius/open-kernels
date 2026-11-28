@@ -6375,6 +6375,9 @@ four 8 x 8 sub-tiles. The host's weight, activation and sum buffers are the same
 sums are the same bits, and the manifest does not change: a bundle's expert image may be either
 (`recipes/inkling2_routed.py` recognizes both entry points). The singleton decode image reads IQ4_NL codes two a
 lookup from the pair table (`INKLING2_SHARED_PAIR_LUT=0` keeps the nibble table); the values are the same.
+`grouped_rows(base, count)` tells a projector which token rows the gate/up operands of a block will point into
+until `finish_grouped()`; the NPU projector encodes each of them once as bfp16 blocks and copies a slot's rows from
+that.
 
 A singleton dense stream may read fewer than the array's eight columns: the reader takes the stream's count of
 weight transfers as its columns and then places the projection's output tiles a column at a time, so the tiles it

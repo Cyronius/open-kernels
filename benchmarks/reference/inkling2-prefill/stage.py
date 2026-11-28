@@ -268,8 +268,7 @@ def instrument_npu_overlap(npu):
                  '            perf::idle_start = perf::Clock::now();\n'
                  '            perf::idle_open = true;\n'
                  '        }')
-    npu = change(npu, '    void finish_grouped() noexcept override { release_lanes(); }',
-                 '    void finish_grouped() noexcept override { release_lanes(); perf::idle_open = false; }')
+    npu = insert(npu, '        release_lanes();\n        encoded_base_ = nullptr;', '        perf::idle_open = false;')
     npu = change(npu, '        lane.output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, lane.floats * sizeof(float), 0);',
                  '        const auto readback_start = perf::Clock::now();\n'
                  '        lane.output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, lane.floats * sizeof(float), 0);')

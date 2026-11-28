@@ -1963,6 +1963,12 @@ public:
                 const size_t slot = static_cast<size_t>(at) / grouped_rows_, row = static_cast<size_t>(at) % grouped_rows_;
                 const bool live = row < counts[slot];
                 const float* source = sources ? sources[at] : input + (slot * grouped_rows_ + row) * cols;
+                // A gate/up row the host announced (grouped_rows): its blocks are encoded already.
+                const uint8_t* encoded = nullptr;
+                if (sources && live && encoded_base_ && source >= encoded_base_ &&
+                    source < encoded_base_ + encoded_count_ * width)
+                    encoded = encoded_.data() +
+                              static_cast<size_t>(source - encoded_base_) / width * (width / 8 * BFP16_BLOCK_BYTES);
                 alignas(32) float both[width], inner[expert_width];
                 if (sums && live) {
                     gather_bfp_row(sums, slot, row, true, both);
@@ -1976,7 +1982,8 @@ public:
                 const size_t tile_bytes = grouped_rows_ * (block_layout::tile_k / 8) * BFP16_BLOCK_BYTES;
                 for (size_t cb = 0; cb < cols / 8; ++cb) {
                     auto* block = tile + (cb / 4) * tile_bytes + (cb % 4) * 144;
-                    if (live) bfp16_encode_block(source + 8 * cb, block);
+                    if (encoded) std::memcpy(block, encoded + cb * BFP16_BLOCK_BYTES, BFP16_BLOCK_BYTES);
+                    else if (live) bfp16_encode_block(source + 8 * cb, block);
                     else std::memset(block, 0, BFP16_BLOCK_BYTES);
                 }
             }
@@ -2045,6 +2052,23 @@ public:
             for (size_t block = 0; block < blocks; ++block)
                 std::memcpy(out + group * block_layout::tile_n + block * 8, from + block * 64, 8 * sizeof(float));
         }
+    }
+
+    // A block's token rows as bfp16 blocks, once: each row is the gate/up operand of eight experts, and encoding
+    // it is three times the copy of its 288 blocks.
+    void grouped_rows(const float* base, size_t count) override {
+        encoded_base_ = nullptr;
+        if (!prefill_bfp_ || count < 64) return;
+        constexpr size_t row_bytes = width / 8 * BFP16_BLOCK_BYTES;
+        encoded_.resize(count * row_bytes);
+        auto* out = encoded_.data();
+#pragma omp parallel for schedule(static)
+        for (long long row = 0; row < static_cast<long long>(count); ++row)
+            for (size_t cb = 0; cb < width / 8; ++cb)
+                bfp16_encode_block(base + static_cast<size_t>(row) * width + 8 * cb,
+                                   out + static_cast<size_t>(row) * row_bytes + cb * BFP16_BLOCK_BYTES);
+        encoded_base_ = base;
+        encoded_count_ = count;
     }
 
     bool grouped_sources(const float* const* rows) override {
@@ -2227,7 +2251,10 @@ public:
         block_layout::unpack_grouped_output(result, counts.data(), slots, grouped_rows_, decode_core_rows_, width, output);
     }
 
-    void finish_grouped() noexcept override { release_lanes(); }
+    void finish_grouped() noexcept override {
+        release_lanes();
+        encoded_base_ = nullptr;
+    }
 
     bool block_experts_available() const override { return block_rows_ || grouped_rows_; }
     size_t grouped_block_rows() const override { return grouped_rows_; }
@@ -3626,6 +3653,10 @@ private:
     bool prefill_bfp_ = false;
     // Set by grouped_sources and grouped_situ for the next stage_grouped.
     const float* const* grouped_sources_ = nullptr;
+    // The token rows of grouped_rows() as bfp16 blocks, valid until finish_grouped().
+    std::vector<uint8_t> encoded_;
+    const float* encoded_base_ = nullptr;
+    size_t encoded_count_ = 0;
     const float* situ_sums_ = nullptr;
     SituRow situ_ = nullptr;
     float situ_gate_cap_ = 0, situ_up_cap_ = 0;

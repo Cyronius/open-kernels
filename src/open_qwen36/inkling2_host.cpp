@@ -732,6 +732,7 @@ struct Layer {
                 Inkling2ExpertProjector* projector;
                 ~Release() { projector->finish_grouped(); }
             } release{projector};
+            projector->grouped_rows((*gathered)[0], gathered->count());
             const auto stage_up = [&](size_t g) {
                 const Group& group = groups[g];
                 for (size_t slot = 0; slot < group.slots; ++slot)
@@ -824,15 +825,15 @@ struct Layer {
             if (group_count > 1) stage_up(1);
             projector->wait_grouped();
             if (group_count > 1) projector->start_grouped(false, 1);
-            // While gate/up(g + 1) is on the device the host packs down(g) and gate/up(g + 2); while down(g) is, it
-            // adds down(g - 1) into the token rows. The gate/up launch is the longer one, so it takes the two packs
-            // (they were split one to each launch, which left the device waiting on the shorter).
+            // While gate/up(g + 1) is on the device the host packs down(g) and adds down(g - 1) into the token rows;
+            // while down(g) is, it packs gate/up(g + 2). The gate/up launch is the longer one and takes the two
+            // longer jobs; the gate/up pack is a copy of rows encoded once (grouped_rows) and fits the down launch.
             for (size_t g = 0; g < group_count; ++g) {
                 finish_up(g);
-                if (g + 2 < group_count) stage_up(g + 2);
+                if (g) finish_down(g - 1);
                 projector->wait_grouped();  // gate/up(g + 1), when there is one
                 projector->start_grouped(true, g & 1);
-                if (g) finish_down(g - 1);
+                if (g + 2 < group_count) stage_up(g + 2);
                 projector->wait_grouped();
                 if (g + 2 < group_count) projector->start_grouped(false, g & 1);
             }

@@ -6870,6 +6870,14 @@ A 32K recall through `phlegm serve` on the engine of the section above (31,817 p
 depth, a GPU job running; `serve/needle32k-y.json`): exact, 186.5 s for the request, against 343 s before the
 host round.
 
+Two host changes for the faster launches, with the same bits (`gates/ab-y2-a3-w6`, `gates/ab-y2-b3-w6`): a
+token row's gate/up operand is encoded once a visit (`grouped_rows`; it is the operand of eight experts, and a
+slot's row is then a copy of 288 nine-byte blocks), and the weighted adds of down(g - 1) moved to the gate/up
+launch's window with the gate/up pack in the down launch's. The operand packing went from 94-102 to 77-87 ms per
+256 tokens in all six rounds; the stage and the prefill rate moved inside the load's noise (334 / 323 / 342 against
+360 / 334 / 330 ms; 250.6 / 259.4 / 244.4 against 241.8 / 250.8 / 251.3 tok/s), because the stage now waits on the
+device for 90-110 ms of its 295.
+
 Tried in the report and not built, or built and dropped:
 
 - The near kernel's softmax with four or eight keys a step: 144 and 162 bundles a key against 131 with two (the
