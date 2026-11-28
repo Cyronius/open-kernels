@@ -36,9 +36,9 @@ def compact_decode(w: In, x: In, y: Out, *,
     if k not in (1152, 2304) or rows not in (1, 2, 4):
         raise ValueError("expected the Inkling expert widths and 1, 2 or 4 core rows")
     if bfp:
-        # The bfp16 multiply (grouped_expert_bfp.cc): 32 or 64 rows a slot as a bfp16 A tile, fp32 sums.
-        if moe or int_sums or rows != 4 or token_rows not in (32, 64):
-            raise ValueError("the bfp16 grouped stream needs 4 core rows, 32 or 64 token rows and plain legs")
+        # The bfp16 multiply (grouped_expert_bfp.cc): 32, 64 or 96 rows a slot as a bfp16 A tile, fp32 sums.
+        if moe or int_sums or rows != 4 or token_rows not in (32, 64, 96):
+            raise ValueError("the bfp16 grouped stream needs 4 core rows, 32, 64 or 96 token rows and plain legs")
     elif token_rows not in (4, 16):
         raise ValueError("expected 4 or 16 token rows per expert")
     if split_scale and iq4:
@@ -172,7 +172,7 @@ def compact_decode(w: In, x: In, y: Out, *,
         b = ObjectFifo(byte_type(tile_b * rows), depth=2, name=f"B_{col}")
         b_core = b.cons().split([tile_b * row for row in range(rows)], tile=mem, obj_types=[b_ty] * rows)
         c = ObjectFifo(float_type(tile_c * rows), depth=2, name=f"C_{col}")
-        # A 64-row sum tile is 24.6 KB: one of them in a core's memory, not two.
+        # A 64-row sum tile is 24.6 KB and a 96-row one 36.9 KB: one of them in a core's memory, not two.
         c_core = c.prod().join([tile_c * row for row in range(rows)], tile=mem, obj_types=[c_ty] * rows,
                                **({"depths": [1] * rows} if bfp else {}))
         for row in range(rows):

@@ -6352,6 +6352,9 @@ deviation from the exact ones). With the kernel present every row takes the scre
 row's logits are a decode row's bit for bit; the two-row head is then unused. `INKLING2_TEST_NO_HEAD_SCREEN` keeps
 the whole Q8 head.
 
+`INKLING2_POLL_US=<microseconds>` (off by default) makes a launch's wait sleep for the stream's usual duration
+less that margin and then poll the command's state before the blocking wait; the results are the same.
+
 A singleton dense stream may read fewer than the array's eight columns: the reader takes the stream's count of
 weight transfers as its columns and then places the projection's output tiles a column at a time, so the tiles it
 does not compute are whole columns. The output projection (24 tiles) is built on six columns
@@ -6371,8 +6374,9 @@ singleton stream. Verify rows on IQ4_NL layers then match direct decode bit for 
 on the singleton stream because grouped Q8 keeps the one-scale prefill arithmetic.
 
 `prefill_expert_sums: bfp16-rows-v1` (`--prefill-expert-bfp16`) says the grouped prefill legs run the bfp16
-multiply (`designs/inkling2/grouped_expert_bfp.cc`) with `grouped_block_rows` 64. The streams and the weight pools
-are the same; a slot's rows go out as bfp16 A tiles (64 rows by 32 inputs, 2,304 bytes, in `gemm_bfp16`'s
+multiply (`designs/inkling2/grouped_expert_bfp.cc`) with `grouped_block_rows` 64 or 96 (the recipe builds 96: a
+core's sum tile is then 36.9 KB). The streams and the weight pools are the same; a slot's rows go out as bfp16 A
+tiles (`grouped_block_rows` rows by 32 inputs, 36 bytes a row, in `gemm_bfp16`'s
 sub-tile order, zero rows past the slot's count), and each core converts a weight frame to a bfp16 tile before the
 multiply: a code's value times the 8-bit mantissa of its BF16 block scale, rounded to 8 bits, with the scale's
 exponent plus 7 as the block exponent. The sums come back as fp32, a band a tile of 8 x 8 blocks, block

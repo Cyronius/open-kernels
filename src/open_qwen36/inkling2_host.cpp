@@ -3,6 +3,9 @@
 #include "open_qwen36/inkling2_cpu.hpp"
 #include "open_qwen36/q4nx_file.hpp"  // bf16 conversions
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -222,7 +225,9 @@ struct Conv {
                 weights[lag * width + j] = tensor[j * taps + taps - lag - 1];
     }
 
-    Rows run(const Rows& x, const Rows* input, std::vector<float>& history, std::vector<float>* tape) const {
+    // In place: rows are replaced from the last one back, so a row's three predecessors are still inputs when it
+    // is computed. A thread keeps a copy of the three rows before its range, taken before any row is written.
+    Rows run(Rows x, const Rows* input, std::vector<float>& history, std::vector<float>* tape) const {
         const size_t width = x.width, count = x.count();
         if (tape) *tape = x.data;
         Rows projected;
@@ -233,36 +238,58 @@ struct Conv {
             return t < 0 ? history.data() + static_cast<size_t>(t + static_cast<long long>(taps - 1)) * width
                          : x[static_cast<size_t>(t)];
         };
-        // A row starts as its input; a block's rows are copied on the threads that convolve them.
-        Rows out(count, width);
-        const float scale = 1.0f / std::sqrt(static_cast<float>(1 + taps * (input ? 2 : 1)));
-        const long long rows = static_cast<long long>(count);
-#pragma omp parallel for schedule(static) if (rows >= 64)
-        for (long long row = 0; row < rows; ++row) {
-            const size_t t = static_cast<size_t>(row);
-            float* dst = out[t];
-            std::copy_n(x[t], width, dst);
-            for (size_t lag = 0; lag < taps; ++lag) {
-                const float* src = history_row(static_cast<long long>(t) - static_cast<long long>(lag));
-                const float* weight = weights.data() + lag * width;
-                if (input) {
-                    for (size_t head = 0; head < width / dim; ++head) {
-                        const float delta = projected[t][head * taps + lag];
-                        const size_t first = head * dim;
-                        for (size_t j = first; j < first + dim; ++j)
-                            dst[j] += src[j] * (weight[j] + delta);
-                    }
-                } else {
-                    for (size_t j = 0; j < width; ++j) dst[j] += src[j] * weight[j];
-                }
-            }
-            for (size_t j = 0; j < width; ++j) dst[j] *= scale;
-        }
+        std::vector<float> state((taps - 1) * width);
         for (size_t r = 0; r < taps - 1; ++r) {
             const auto t = static_cast<long long>(count + r) - static_cast<long long>(taps - 1);
-            std::copy_n(history_row(t), width, history.data() + r * width);
+            std::copy_n(history_row(t), width, state.data() + r * width);
         }
-        return out;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(1 + taps * (input ? 2 : 1)));
+#pragma omp parallel if (count >= 64)
+        {
+#ifdef _OPENMP
+            const size_t threads = static_cast<size_t>(omp_get_num_threads());
+            const size_t thread = static_cast<size_t>(omp_get_thread_num());
+#else
+            const size_t threads = 1, thread = 0;
+#endif
+            const size_t begin = count * thread / threads, end = count * (thread + 1) / threads;
+            // before[lag - 1] is input row begin - lag.
+            std::vector<float> before((taps - 1) * width);
+            for (size_t lag = 1; lag < taps; ++lag)
+                std::copy_n(history_row(static_cast<long long>(begin) - static_cast<long long>(lag)), width,
+                            before.data() + (lag - 1) * width);
+#pragma omp barrier
+            for (size_t t = end; t-- > begin;) {
+                float* dst = x[t];
+                // Lag 0 reads the row itself, before any other lag has been added to it.
+                if (input) {
+                    for (size_t head = 0; head < width / dim; ++head) {
+                        const float delta = projected[t][head * taps];
+                        const size_t first = head * dim;
+                        for (size_t j = first; j < first + dim; ++j) dst[j] += dst[j] * (weights[j] + delta);
+                    }
+                } else {
+                    for (size_t j = 0; j < width; ++j) dst[j] += dst[j] * weights[j];
+                }
+                for (size_t lag = 1; lag < taps; ++lag) {
+                    const float* src = t >= begin + lag ? x[t - lag] : before.data() + (begin + lag - t - 1) * width;
+                    const float* weight = weights.data() + lag * width;
+                    if (input) {
+                        for (size_t head = 0; head < width / dim; ++head) {
+                            const float delta = projected[t][head * taps + lag];
+                            const size_t first = head * dim;
+                            for (size_t j = first; j < first + dim; ++j)
+                                dst[j] += src[j] * (weight[j] + delta);
+                        }
+                    } else {
+                        for (size_t j = 0; j < width; ++j) dst[j] += src[j] * weight[j];
+                    }
+                }
+                for (size_t j = 0; j < width; ++j) dst[j] *= scale;
+            }
+        }
+        history = std::move(state);
+        return x;
     }
 };
 
@@ -273,7 +300,7 @@ void touch(const Projection& matrix) {
     const size_t count = matrix.inputs * matrix.outputs;
     float sum = 0;
     for (size_t j = 0; j < count; j += 16) sum += matrix.f32[j];
-    static volatile float sink;
+    [[maybe_unused]] static volatile float sink;
     sink = sum;
 }
 
@@ -290,31 +317,50 @@ struct Controller {
     // F32 controllers, a row at a time with wide dots and a vector tanh: decode, verify and blocks below the
     // device controller's size all take this path, so they agree with each other.
     void apply_wide(Rows& x, const Rows& message, float eps) const {
-        const long long update_rows = static_cast<long long>(x.count());
-#pragma omp parallel for schedule(static) if (update_rows >= 64)
-        for (long long update_row = 0; update_row < update_rows; ++update_row) {
-            const size_t t = static_cast<size_t>(update_row);
-            alignas(32) float joined[2 * hidden], z[rank];
-            const float* parts[2] = {x[t], message[t]};
-            for (size_t part = 0; part < 2; ++part) {
-                const float* source = parts[part];
-                const __m256 scale = _mm256_set1_ps(
-                    1.0f / std::sqrt(dot_wide(source, source, hidden) / static_cast<float>(hidden) + eps));
-                for (size_t j = 0; j < hidden; j += 8)
-                    _mm256_store_ps(joined + part * hidden + j, _mm256_mul_ps(_mm256_loadu_ps(source + j), scale));
-            }
-            for (size_t r = 0; r < rank; ++r) z[r] = dot_wide(joined, down.f32 + r * 2 * hidden, 2 * hidden);
-            float* row = x[t];
-            const float* note = message[t];
-            for (size_t j = 0; j < hidden; j += 8) {
-                alignas(32) float g[8], f[8];
-                for (size_t lane = 0; lane < 8; ++lane) {
-                    g[lane] = dot_wide(z, gain.f32 + (j + lane) * rank, rank);
-                    f[lane] = dot_wide(z, forget.f32 + (j + lane) * rank, rank);
+        // Eight rows against a weight row at a time: a block reads the 2.4 MB of weights once for every eight
+        // rows, not for every row. Each (row, weight row) dot is the one a single row computes.
+        constexpr size_t group = 8;
+        const size_t count = x.count();
+        const long long groups = static_cast<long long>((count + group - 1) / group);
+#pragma omp parallel if (count >= 64)
+        {
+            std::vector<float> joined(group * 2 * hidden), z(group * rank);
+#pragma omp for schedule(static)
+            for (long long index = 0; index < groups; ++index) {
+                const size_t first = static_cast<size_t>(index) * group, rows = std::min(group, count - first);
+                for (size_t t = 0; t < rows; ++t) {
+                    const float* parts[2] = {x[first + t], message[first + t]};
+                    for (size_t part = 0; part < 2; ++part) {
+                        const float* source = parts[part];
+                        const __m256 scale = _mm256_set1_ps(
+                            1.0f / std::sqrt(dot_wide(source, source, hidden) / static_cast<float>(hidden) + eps));
+                        float* into = joined.data() + (t * 2 + part) * hidden;
+                        for (size_t j = 0; j < hidden; j += 8)
+                            _mm256_storeu_ps(into + j, _mm256_mul_ps(_mm256_loadu_ps(source + j), scale));
+                    }
                 }
-                const __m256 state = _mm256_loadu_ps(row + j);
-                const __m256 add = _mm256_mul_ps(tanh8(_mm256_load_ps(g)), _mm256_loadu_ps(note + j));
-                _mm256_storeu_ps(row + j, _mm256_add_ps(state, _mm256_fnmadd_ps(tanh8(_mm256_load_ps(f)), state, add)));
+                for (size_t r = 0; r < rank; ++r) {
+                    const float* weight = down.f32 + r * 2 * hidden;
+                    for (size_t t = 0; t < rows; ++t)
+                        z[t * rank + r] = dot_wide(joined.data() + t * 2 * hidden, weight, 2 * hidden);
+                }
+                for (size_t j = 0; j < hidden; j += 8) {
+                    alignas(32) float g[group][8], f[group][8];
+                    for (size_t lane = 0; lane < 8; ++lane) {
+                        const float* gain_row = gain.f32 + (j + lane) * rank;
+                        const float* forget_row = forget.f32 + (j + lane) * rank;
+                        for (size_t t = 0; t < rows; ++t) {
+                            g[t][lane] = dot_wide(z.data() + t * rank, gain_row, rank);
+                            f[t][lane] = dot_wide(z.data() + t * rank, forget_row, rank);
+                        }
+                    }
+                    for (size_t t = 0; t < rows; ++t) {
+                        float* row = x[first + t] + j;
+                        const __m256 state = _mm256_loadu_ps(row);
+                        const __m256 add = _mm256_mul_ps(tanh8(_mm256_load_ps(g[t])), _mm256_loadu_ps(message[first + t] + j));
+                        _mm256_storeu_ps(row, _mm256_add_ps(state, _mm256_fnmadd_ps(tanh8(_mm256_load_ps(f[t])), state, add)));
+                    }
+                }
             }
         }
     }
@@ -1167,8 +1213,8 @@ struct Inkling2Host::Impl {
                         {q.data.data(), k.data.data(), v.data.data(), r.data.data(), sinks.data.data(), gate.data.data()}))
                     fail("dense attention input projection is unavailable");
             }
-            k = l.conv[0].run(k, l.sliding ? nullptr : &k_input, next.conv[0], tape(0));
-            v = l.conv[1].run(v, l.sliding ? nullptr : &v_input, next.conv[1], tape(1));
+            k = l.conv[0].run(std::move(k), l.sliding ? nullptr : &k_input, next.conv[0], tape(0));
+            v = l.conv[1].run(std::move(v), l.sliding ? nullptr : &v_input, next.conv[1], tape(1));
         } else {
             const Rows k_input = shared_input ? Rows{} : normalized_input(1);
             const Rows v_input = shared_input ? Rows{} : normalized_input(2);
@@ -1182,8 +1228,8 @@ struct Inkling2Host::Impl {
                 v = host_projection(l.qkv[2], v_source);
                 r = host_projection(l.relative, q_input);
             }
-            k = l.conv[0].run(k, l.sliding ? nullptr : &k_source, next.conv[0], tape(0));
-            v = l.conv[1].run(v, l.sliding ? nullptr : &v_source, next.conv[1], tape(1));
+            k = l.conv[0].run(std::move(k), l.sliding ? nullptr : &k_source, next.conv[0], tape(0));
+            v = l.conv[1].run(std::move(v), l.sliding ? nullptr : &v_source, next.conv[1], tape(1));
         }
         const long long post_rows = static_cast<long long>(x.count());
 #pragma omp parallel for schedule(static) if (post_rows >= 64)
@@ -1270,7 +1316,7 @@ struct Inkling2Host::Impl {
         } else {
             attention_output = host_projection(l.output, a);
         }
-        a = l.conv[2].run(attention_output, nullptr, next.conv[2], tape(2));
+        a = l.conv[2].run(std::move(attention_output), nullptr, next.conv[2], tape(2));
         if (i % block_size == 0) blocks.push_back(x);
         else add_rows(a, x);
         Rows f = std::move(mix(blocks, a, l.ffn_query, eps).front());
@@ -1310,7 +1356,7 @@ struct Inkling2Host::Impl {
             }
             f = l.moe(f, route_scale, gate_cap, up_cap, i, expert_projector.get(), verify_dense);
         }
-        f = l.conv[3].run(f, nullptr, next.conv[3], tape(3));
+        f = l.conv[3].run(std::move(f), nullptr, next.conv[3], tape(3));
         add_rows(a, f);
         return a;
     }

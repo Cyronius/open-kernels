@@ -17,7 +17,8 @@ DENSE_BFP16 = {"dense-bfp16-fused": (2304, 9216), "dense-bfp16-query": (2304, 71
 DENSE_BFP16_FORMAT = "bfp16ebs8-m64-k64-n128"
 DENSE_BFP16_ROWS = 256
 PREFILL_BFP_SUMS = "bfp16-rows-v1"
-BFP_EXPERT_ROWS = 64
+# Rows a slot of the bfp16 grouped expert image: a core's sum tile is rows x 96 FP32 values (36.9 KB at 96).
+BFP_EXPERT_ROWS = 96
 VISION_PROJECTIONS = ((1024, 1024), (1024, 3072), (1024, 4096), (4096, 1024), (4096, 2304), (4096, 4096))
 VISION_ATTENTION_ROWS = (256, 512, 1024, 2304, 4096, 8192, 16384, 32768, 42496)
 WIDE_OLD_ATTENTION_KEYS = (4096, 16384)

@@ -6497,6 +6497,145 @@ What is left, largest first:
   to take the same launch to stay bit-equal), the fused input's 616 padding rows (1 ms), the Q8_0 frames' 4-byte
   scales (2.6 ms).
 
+Through Phlegm `71ba88a` on the installed bundle (K4/V4, six-column output, screening head; manifest SHA-256
+`b6e344bb...`; the one before it kept at `inkling2/model-open_kernels-2026-11-27-n3`): `serve_smoke.py` 9 of 9
+(`serve/smoke9.log`); `phlegm bench --development` with the GPU at 98-100% (`bench/dev-7.json`):
+
+| Input tokens | Prefill tok/s | Decode tok/s | First token ms |
+| ---: | ---: | ---: | ---: |
+| 512 | 120.13 | 5.24 | 4,262 |
+| 1,024 | 145.01 | 5.10 | 7,062 |
+| 2,048 | 153.72 | 5.03 | 13,323 |
+| 4,096 | 186.33 | 5.89 | 21,983 |
+
+The same bench of the bundle before the round, also under a GPU job, gave 113-145 and 4.94-5.13 (`dev-6`). Both
+are the machine's state as much as the port's; an idle bench of this bundle is still to run.
+
+What a launch's own cost is made of, standalone on the decode image (`launch-cost/run2.cfg`, 24 runs each,
+best / median): a stream of one register write 0.055 / 0.074 ms; the 160 control writes and nothing else 0.075 /
+0.085; the smallest attention launch 0.091 / 0.116. So about 0.07 ms of every launch is the command's round trip
+(submit, firmware, interrupt, wake-up), which only fewer launches remove, and about 0.03 ms its DMA set-up and
+completion.
+
+### Speed program: memtile replay works, and the experts are bound by the weight conversion (2026-11-28)
+
+Two results from one experiment.
+
+**A memtile can hold an operand and replay it to the cores.** The earlier attempts in this repository
+(`npu_offload/gemm_rtp/gemm_pretiled.py`, `designs/gemm_q4_prefill`) concluded that no reuse form builds at eight
+columns: a repeat count is refused on a shim-fed fifo, and `forward()` does not take a consumer object type. Two
+fifos joined by an explicit `ObjectFifoLink` do build and run: a shim-to-memtile fifo of big objects, linked to
+memtile-to-core fifos that are big on the producer side, one tile on the consumer side (`consumer_obj_type`) and
+replayed (`repeat_count`). The lowering gives the memtile one buffer descriptor for the whole object with the
+task's repeat count, and locks that admit the next fill only after the last replay. Probes on the NPU
+(`inkling2/replay-probe`): one part of 8 tiles replayed 3 times, and one object split to four cores at the
+experts' size (4 x 72 tiles of 1,152 bytes, 331,776 bytes, replayed 12 times): every tile in order, over
+repeated launches.
+
+**The wide expert stream built on it is slower, and says why.** `designs/inkling2/wide_expert.py` (kept, with its
+fixture `make_test_wide.py`): a column is a slot of 128 rows, its four cores read the same weight frames straight
+from the shim and hold 32 rows each, and the memtile replays the activations for each of the 24 bands. The sums
+match the operand model (7.2e-8 for gate and up, 4.4e-8 for down). A gate-and-up launch of 1,024 rows takes
+5.6 ms, against 1.1-1.3 ms for 512 rows today. Timing builds of the same stream (`inkling2/wide`, 12-16 runs
+each):
+
+| Build | ms a launch |
+| --- | ---: |
+| Full | 5.5-5.9 |
+| Without the conversion of a weight frame to a bfp16 tile | 1.85-2.1 |
+| Without the multiply | 4.2-4.7 |
+| Neither (the streams alone: 24 MB of weights, 5.3 MB of activations, 9.4 MB of sums) | 0.93-1.0 |
+
+A core here converts 1,728 frames a launch, so the conversion is about 2.1 us a frame (some 40 cycles for each
+of its 48 sub-tiles: the pair lookup, the scale's mantissa multiplied in, the 8 x 8 transpose, the store), and
+the multiply of 32 rows about 0.55 us. In the stream we ship a core converts 432 frames and multiplies 64 rows:
+about 0.9 ms of conversion and 0.45 ms of multiply in a 1.1-1.3 ms launch. So today's launch is bound by the
+conversion as much as by the transfer, the two happening to coincide, and the wide stream's four cores converting
+the same frames is four times the dominant cost.
+
+What this changes:
+
+- Rows a converted frame is the quantity to raise, in the stream we have: 96 rows a slot (a 36.9 KB sum tile,
+  which fits a core) cuts conversion and transfer a row by a third. With the conversion's per-output factors
+  hoisted out of its block loop, about 1.4x on the expert launches is in reach.
+- One core converting for three that multiply (Artlite's arrangement) needs a conversion that is cheap beside the
+  multiply. IQ4_NL's is not: a table lookup and a scale multiply for every weight, where NVFP4 codes (the
+  Unsloth file's experts: a sign, two exponent bits and a mantissa bit, one scale an expert) are exact 8-bit
+  mantissas with one exponent a tile. Artlite's prefill lead is tied to that file. The NVFP4 kernels, already
+  listed for accuracy, are also the route to its expert throughput; with them the replay mechanism above makes
+  the broadcast arrangement possible.
+
+### Speed program: a faster weight conversion and 96-row expert slots (2026-11-28)
+
+**Conversion.** With the wide stream as the harness (it is bound by the conversion, so the conversion's parts can
+be timed), builds that leave out one part of a sub-tile's conversion (`INKLING2_EXPERT_CONV_ABL`, 1,728 frames a
+core, ms a launch):
+
+| Build | Before | With the factors hoisted |
+| --- | ---: | ---: |
+| Full | 5.6 | 3.65 |
+| Without the transpose | | 3.55 |
+| Without the lookup | | 2.05 |
+| Without the scale multiply | | 2.4 |
+| Without all three | 1.9 (no conversion at all) | 1.72 |
+
+The conversion built each output octet's two 64-lane factor vectors again for every one of its four 8 x 8 code
+blocks (two loads, two replications and two packs a sub-tile). Built once a frame, the conversion goes from
+about 2.1 to about 1.0 us a frame with the same bits (the fixtures give the same 7.2e-8). What is left is
+mostly the pair lookup, 32 table reads a sub-tile.
+
+**96 rows a slot.** A core's sum tile grows to 36.9 KB, which fits beside the frame queues. Standalone
+(`bfp-expert/test-iq4-*`, 44 runs each, best / median ms a launch, a GPU job running): gate and up 1.09 / 1.20 for
+512 rows before, 1.28-1.29 / 1.45-1.48 for 768 rows now (0.86-0.98 per 512 rows); down 0.63 / 0.72 against
+0.72 / 0.81 (0.48-0.54 per 512). In the engine at 8K (`gates/rows96`, bridge `prof-r2`, 16 threads, GPU at 99%),
+the bits are equal (prefill logits and the decode rows after them, at 4,096- and 8,192-token chunks):
+
+| | 64 rows | 96 rows |
+| --- | ---: | ---: |
+| Expert launches per 256 tokens, 4,096-token chunks | 437 | 311 |
+| Device wait of the experts per 256 tokens | 159 / 163 ms | 104 / 104 ms |
+| Launch to completion | 524 / 499 ms | 458 / 458 ms |
+| Prefill tok/s | 137.7 / 147.9 | 152.1 / 150.7 |
+| Prefill tok/s, 8,192-token chunks at 16K | 136.6 | 140.5 |
+
+The device share fell by a third; the stage's time fell by a tenth, because what sits between the launches is
+now the host's packing (about 190 ms per 256 tokens) and weighted adds (about 134 ms): short parallel loops, one
+for each of some 620 launches.
+
+Tried and dropped: the activations replayed from the memtile in this stream (`INKLING2_COMPACT_REPLAY`, the
+operand as one 248,832-byte object replayed three times, the shim sending it twice for a gate/up leg instead of
+six times). Correct, and slower: 1.49 / 1.82 ms against 1.28 / 1.45 for gate and up, 0.80 / 0.90 against
+0.72 / 0.82 for down. With the operand resident the memtile has room for one joined sum object and not two, and
+a 96-row launch is no longer short of memory bandwidth (26 MB against 36 MB made no difference), so the replay
+buys nothing here. The diff is kept outside the tree (`.plans/inkling2-tools/compact-replay.diff`).
+
+Thread wake-ups were a suspect for those host loops (Phlegm sets `OMP_WAIT_POLICY=PASSIVE`, so a team sleeps
+after every loop): `GOMP_SPINCOUNT` 30,000 and 300,000 against the default gave 148.5 and 146.4 tok/s against
+142.3 in the one round where the GPU's load held still, with the packing stage unchanged at about 200 ms
+(`gates/spincount`). Not the wake-ups, then: the packing computed each block's place in the operand with
+divisions by the run-time tile size, for 432 blocks a routed row.
+
+One run of that test fell in a gap between GPU jobs and is the first prefill figure of the 96-row bundle
+without one (`gates/spincount/p-none-1`, 8K, 4,096-token chunks, 16 threads): **208.6 tok/s**, a block of
+1,227 ms per 256 tokens (experts 393 with 126 of device wait, attention 338, convolutions 93, controllers 90,
+depth mix 56), and 152.9 ms a token over the 24 decode steps after it.
+
+Host changes of this step, each with the same bits as the bridge before it:
+
+- The convolutions work in place (rows from the last one back, a thread keeping the three rows before its
+  range), and the host controller takes eight rows against a weight row at a time: 102.4 to 106.6 and 90.0 to
+  93.5 tok/s under a heavier load than the rest of the night (`gates/poll`).
+- The expert operand is packed with a block's place in closed form, and the down sums are added to the token
+  rows eight at a time: the adds 133-139 to 107 ms per 256 tokens, the packing unchanged at about 195
+  (`gates/pack`: 135.7 / 150.5 / 147.8 against 149.1 / 150.2 / 149.4 tok/s). The packing is not arithmetic: it reads
+  98,304 routed rows of 9 KB from a 37.7 MB block and as many from the launches' sum tiles.
+
+Tried, kept as an option that is off: `INKLING2_POLL_US`, which sleeps for a stream's usual launch time less a
+margin and then polls the command's state, to meet a completion awake. Decode with a margin of 150 and 300 us
+against the blocking wait, three rounds with a GPU job running: 220.4 / 220.4 / 221.9 and 164.2 / 223.3 / 220.5
+against 217.1 / 217.3 / 179.3 ms a token (the two short ones are gaps in the GPU's load). No gain to see under
+this load; whether an idle machine's deeper sleep states change that is open.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools

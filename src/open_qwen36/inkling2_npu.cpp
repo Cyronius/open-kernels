@@ -31,10 +31,14 @@
 #include <initializer_list>
 #include <new>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+#ifdef __linux__
+#include <sys/prctl.h>
 #endif
 
 #if defined(__AVX2__) || defined(_M_X64) || defined(__x86_64__)
@@ -1655,7 +1659,8 @@ public:
                 else if (*sums == "int32-pair-shift-v1") prefill_int_sums_ = true;
                 else fail("unsupported grouped expert sums");
             }
-            if (grouped_rows_ != (prefill_bfp_ ? bfp_slot_rows : block_layout::tile_m))
+            // A bfp16 image has 64 or 96 rows a slot: the rows of its sum tile, 24.6 or 36.9 KB of a core.
+            if (prefill_bfp_ ? grouped_rows_ != 64 && grouped_rows_ != 96 : grouped_rows_ != block_layout::tile_m)
                 fail("unsupported grouped expert block row count");
         } else if (block) {
             block_rows_ = info.at("block_rows").get<size_t>();
@@ -1929,7 +1934,7 @@ public:
         }
         if (prefill_bfp_) {
             // One bfp16 A tile of grouped_rows_ rows for each 32 inputs, zero rows past a slot's count.
-            const Bfp16Tiling tiling{grouped_rows_, block_layout::tile_k, block_layout::tile_n, 8, 4};
+            static_assert(block_layout::tile_k == 32);
             const long long total = static_cast<long long>(slots * grouped_rows_);
             // Direct stages (grouped_sources, grouped_situ): rows straight from the host's token rows, or SiTU of
             // the finished gate/up launch's sum tiles, with no copy in between.
@@ -1950,9 +1955,12 @@ public:
                     situ_(both, situ_gate_cap_, situ_up_cap_, inner);
                     source = inner;
                 }
-                auto* tile = activation + slot * a_bytes;
+                // bfp16_a_offset() of this tiling in closed form: a K tile is grouped_rows_ rows of four blocks, a
+                // sub-tile is (row pair of 16, block, half of the pair), 72 bytes, a row nine of them.
+                auto* tile = activation + slot * a_bytes + ((row / 16) * 8 + (row / 8) % 2) * 72 + (row % 8) * BFP16_BLOCK_BYTES;
+                const size_t tile_bytes = grouped_rows_ * (block_layout::tile_k / 8) * BFP16_BLOCK_BYTES;
                 for (size_t cb = 0; cb < cols / 8; ++cb) {
-                    auto* block = tile + bfp16_a_offset(row, cb, cols, tiling);
+                    auto* block = tile + (cb / 4) * tile_bytes + (cb % 4) * 144;
                     if (live) bfp16_encode_block(source + 8 * cb, block);
                     else std::memset(block, 0, BFP16_BLOCK_BYTES);
                 }
@@ -2059,12 +2067,27 @@ public:
                     const float weight = weights[cell];
                     const float* from = band + (row / 8) * blocks * 64 + (row % 8) * 8;
                     float* to = out + tokens[cell] * width + group * block_layout::tile_n;
+#ifdef __AVX2__
+                    // Eight sums a block: the same product and sum for each, and a sum of everything for the
+                    // finite check.
+                    const __m256 scale = _mm256_set1_ps(weight);
+                    __m256 seen = _mm256_setzero_ps();
+                    for (size_t block = 0; block < blocks; ++block) {
+                        const __m256 value = _mm256_loadu_ps(from + block * 64);
+                        seen = _mm256_add_ps(seen, value);
+                        _mm256_storeu_ps(to + block * 8, _mm256_add_ps(_mm256_loadu_ps(to + block * 8), _mm256_mul_ps(scale, value)));
+                    }
+                    alignas(32) float lanes[8];
+                    _mm256_store_ps(lanes, seen);
+                    for (const float lane : lanes) check += lane;
+#else
                     for (size_t block = 0; block < blocks; ++block)
                         for (size_t j = 0; j < 8; ++j) {
                             const float value = from[block * 64 + j];
                             check += value;
                             to[block * 8 + j] += weight * value;
                         }
+#endif
                 }
             }
             finite = finite && std::isfinite(check);
@@ -3345,11 +3368,13 @@ private:
         run.set_arg(third ? 6 : 5, output);
         failed_ = true;
         run.start();
+        const auto started = std::chrono::steady_clock::now();
         if (waiting_work_) {
             const auto work = std::move(waiting_work_);
             waiting_work_ = nullptr;
             work();
         }
+        if (poll_us_) poll_for(run, instruction, started);
         const auto state = run.wait(timeout_);
         if (state != ERT_CMD_STATE_COMPLETED) {
             if (state == ERT_CMD_STATE_TIMEOUT) run.abort();
@@ -3367,6 +3392,52 @@ private:
 
     // Host work for the next launch's time on the device (while_waiting).
     std::function<void()> waiting_work_;
+
+    // INKLING2_POLL_US=<microseconds> (off by default): meet a launch's completion awake. A blocking wait costs
+    // the sleep and the wake-up on top of the launch, about 25 us of a 0.1-1 ms launch, 190 times a token. With
+    // the option the thread sleeps until the stream's usual duration less this margin and then polls the
+    // command's state, so it spends about the margin a launch on a busy processor.
+    const long poll_us_ = [] {
+        const char* text = std::getenv("INKLING2_POLL_US");
+        const long value = text ? std::max(0L, std::atol(text)) : 0L;
+#ifdef __linux__
+        // The nap before the poll has to end on time: a thread's default timer slack is 50 us.
+        if (value) prctl(PR_SET_TIMERSLACK, 1000UL, 0UL, 0UL, 0UL);
+#endif
+        return value;
+    }();
+    // A stream's usual launch time in microseconds, by its instruction buffer.
+    std::vector<std::pair<const void*, float>> usual_us_;
+
+    void poll_for(const xrt::run& run, const xrt::bo& instruction, std::chrono::steady_clock::time_point started) {
+        const void* key = instruction.map<const void*>();
+        auto entry = std::find_if(usual_us_.begin(), usual_us_.end(), [key](const auto& e) { return e.first == key; });
+        if (entry == usual_us_.end()) {
+            usual_us_.emplace_back(key, 0.0f);
+            entry = usual_us_.end() - 1;
+        }
+        const auto elapsed = [&] {
+            return std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - started).count();
+        };
+        const float margin = static_cast<float>(poll_us_);
+        const float nap = entry->second - margin - elapsed();
+        if (nap > 50.0f) std::this_thread::sleep_for(std::chrono::microseconds(static_cast<long>(nap)));
+        // Poll up to the usual time and the margin again; a launch that takes longer falls back to the wait.
+        const float until = std::max(entry->second, margin) + margin;
+        for (;;) {
+            const auto state = run.state();
+            if (state != ERT_CMD_STATE_NEW && state != ERT_CMD_STATE_QUEUED && state != ERT_CMD_STATE_RUNNING &&
+                state != ERT_CMD_STATE_SUBMITTED) {
+                const float took = elapsed();
+                entry->second = entry->second ? 0.875f * entry->second + 0.125f * took : took;
+                return;
+            }
+            if (elapsed() > until) break;
+            for (int i = 0; i < 8; ++i) _mm_pause();
+        }
+        // Late: the next launches of this stream start polling later.
+        entry->second = std::max(entry->second, elapsed());
+    }
     xrt::device device_;
     xrt::hw_context context_;
     xrt::kernel kernel_;
@@ -3408,7 +3479,6 @@ private:
     bool prefill_int_sums_ = false;
     // The grouped prefill legs run the bfp16 multiply (manifest prefill_expert_sums bfp16-rows-v1).
     bool prefill_bfp_ = false;
-    static constexpr size_t bfp_slot_rows = 64;
     // Set by grouped_sources and grouped_situ for the next stage_grouped.
     const float* const* grouped_sources_ = nullptr;
     const float* situ_sums_ = nullptr;
