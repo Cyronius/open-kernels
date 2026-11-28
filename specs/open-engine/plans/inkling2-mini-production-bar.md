@@ -7093,6 +7093,38 @@ The prefill logits and the decode rows after it are the xclbin route's bits at b
 1,024-token chunk loses 0.55 s (12%), a 4,096-token chunk 0.2 s a 1,024 tokens (6%), as the entry cost
 predicted. The loop controllers' time did not move (their launches are a small part of it).
 
+**Quiet machine** (`arbiter run --measure`, no GPU job, 13:39-13:47; `gates/idle-a7.log`, `bench/dev-13.json`;
+Phlegm `79ed60b`, engine `b5c867b`, the installed bundle `bundle-a7`, 16 host threads, NPU performance mode).
+Arbiter marked the window NOISY, and the processes it names are this run's own. `phlegm bench --development`:
+
+| Input tokens | Prefill tok/s | Decode tok/s | First token ms | Before (`dev-12`) prefill |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 287.9 | 9.22 | 1,779 | 240.1 |
+| 1,024 | 372.0 | 9.02 | 2,753 | 332.5 |
+| 2,048 | 421.4 | 8.95 | 4,860 | 399.0 |
+| 4,096 | 444.7 | 8.82 | 9,211 | 436.0 |
+
+The profiled bridge in the same window, 8,192 tokens: 1,024-token chunks 303.8 tok/s steady in one ELF context
+against 269.9 in xclbin contexts (843 against 949 ms per 256 tokens; the first warm chunk 3,146 against 3,535 ms;
+the same prefill logits), 4,096-token chunks 363.4 tok/s (349.0 before). Decode at 2K 110.9 ms a token, unchanged.
+
+Against the targets: prefill at 1K is 372.0 of 378 tok/s (98%), where it was 88%; decode is 8.82-9.22 of 9.2.
+A visit still pays four set changes of 0.6-0.9 ms; what is left at 1K is in the stages themselves (experts 373
+and attention 263 of the 843 ms).
+
+**Open: another process on the NPU.** The firmware does not restore an ELF context's configuration when another
+context has run (the probe above; `compose_elf.py` says the same of another process's design). The engine
+handles its own xclbin contexts, but a launch by another process between two launches of one set leaves the
+array with that process's design: the next launch then hangs (state 8 after the driver's timeout of about 2 s),
+or completes with wrong sums if the other design happens to complete the stream. Not reproduced across
+processes yet. The driver reports every context's submitted commands
+(`DRM_IOCTL_AMDXDNA_GET_ARRAY`, `DRM_AMDXDNA_HW_CONTEXT_ALL`; `elfprobe/ctxwatch.c`), so a guard is possible on
+Linux: after each ELF launch the total must be the previous total plus the engine's own launches, or the set is
+configured again and the launch repeated. Until that guard exists and is tested (the cross-process case, the
+counters seen from another process, recovery after a timeout), the ELF route is for a machine where this engine
+is the only NPU user; `INKLING2_TEST_NO_PREFILL_ELF=1` selects the xclbin contexts. On other platforms the
+route is unmeasured.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools
