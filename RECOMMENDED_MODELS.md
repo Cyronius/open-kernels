@@ -122,9 +122,10 @@ Audit: `spec.md` OPEN-FAMILY-GPTOSS, "Production bar: gpt-oss:20b" (2026-11-21).
   finished behind the dense, attention and expert launches; a sampled host profile, which found a one-thread
   projection and the clearing of chunk arrays; the experts' weight planes packed on the threads. Prefill at 8K
   with a GPU job running: 232 tok/s against 183 before the step (bit-equal), 40 s against 65 s for the first 8K of
-  a process. Development sweep with a GPU job running, 16 host threads: 158 / 221 / 267 / 285 tok/s prefill at
-  512 / 1,024 / 2,048 / 4,096 tokens, 5.7-5.9 tok/s decode. The earlier comparisons of the program ran with six
-  host threads, not 16.
+  a process. Development sweep on the quiet machine, 16 host threads: 197 / 275 / 336 / 370 tok/s prefill at
+  512 / 1,024 / 2,048 / 4,096 tokens, 7.8-8.0 tok/s decode (158 / 221 / 267 / 285 and 5.7-5.9 with a GPU job
+  running); the goal is 378 at 1K and 9.2. The earlier comparisons of the program ran with six host threads, not
+  16.
   [Sampling and overlap](specs/open-engine/plans/inkling2-mini-production-bar.md#speed-program-the-hosts-time-measured-by-sampling-and-host-work-behind-the-launches-2026-11-28).
 - IQ4_NL and Q8_0 experts run on the NPU during block prefill and decode, alongside the Q8 logits head.
   The version-4 five-token block followed by NPU decode matched 64 llama.cpp greedy IDs on the Ryzen AI 9 HX PRO 370.
