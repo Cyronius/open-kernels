@@ -6201,6 +6201,33 @@ stage is still host-bound (about 110 ms of device wait in 1,050 ms from launch t
 the host still does for every routed row is one bfp16 encode of 2,304 values, SiTU of 1,152, one encode of 1,152
 and one weighted add of 2,304.
 
+### Speed program: where a near-attention launch goes on this machine (2026-11-27)
+
+`near_attention.cc` built with its timing ablations (`INKLING2_NEAR_ABL`: 1 QK, 2 bias, 4 softmax, 8 PV; the
+outputs are wrong) and run through a 2,048-token chunk, 408 near launches each. The stage is device-bound, so the
+figures hold although the load average was 27-34 (`gates/near-abl`, `gates/phaseNA.log`):
+
+| Build | ms a launch |
+| --- | ---: |
+| Full | 7.56 / 7.45 |
+| Without QK | 6.30 |
+| Without PV | 5.65 |
+| Without QK and PV | 4.68 |
+| Transfer and launch only | 2.91 |
+
+So of 7.5 ms: transfer and launch 2.9, relative bias and softmax 1.8, QK 1.3, PV 1.9. QK and PV are elementwise
+BF16 multiply-adds (a key value broadcast against a 32-row vector: 16 multiply-adds an operation where the
+bfp16 matrix unit does 512), so the rewrite planned above is worth about 2.4 ms of the 7.5 (a 256-token share of
+attention from about 480 to about 330 ms), not a multiple. The transfer is the largest part: every one of the 24
+query heads streams its KV head's key and value chunks again, and 60% of every key frame is the four cores'
+relative strips (6,144 of 10,240 bytes), which do not depend on the head. Keeping the strips resident (a core's
+strip sequence in its memtile, replayed per head) is the second lever.
+
+Also from the plan's own record: the on-device loop controller costs about 3.9 ms of kernel time a looped visit
+for 256 rows (24 visits: about 95 ms per 256 tokens) plus staging, and its null-compute copy alone was 2.0 ms:
+transfer-bound by a four-fold weight broadcast. With the staging it accounts for most of the 200 ms of a block
+that the stage timers leave unattributed.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools
