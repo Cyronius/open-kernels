@@ -6045,7 +6045,19 @@ about 180 expert passes a visit for the uneven routing, the experts would take a
 767 now: 1.87 s to about 1.45 s per 256 tokens (about 175 tok/s). At 2,048-token chunks half of the rows of a
 256-row launch are padding and the gain is smaller, so a 128-row variant of the image is part of the work.
 
-What the build needs, none of it started:
+A second route to the same multiply keeps more of what exists, and is the one to build first. `gemm_bfp16`'s own
+dataflow wants the expert weights in its 128 x 64 tiles: a prefill-only pool beside the decode pool, about 16 GB
+more memory. The grouped expert image already streams the shared pool a frame at a time (two IQ4_NL K32 tiles,
+96 outputs by 64 inputs), which is the shape of a bfp16 B tile. So: keep the grouped design's pools, streams and
+slots, and replace the core arithmetic with (a) the frame converted to a bfp16 tile in L1 (pair lookup, the block
+scale's mantissa multiplied in, the exponent byte) and (b) `mm_bfp_acc.cc`'s multiply over an activation tile of
+64 rows with fp32 sums. Counted from the bundles of that multiply elsewhere in this repository (not measured
+here): about 1,000 cycles a frame for 64 rows against 144 bundles for 16 rows by 8 outputs today, seven times the
+multiply-adds a cycle, and four times the rows a weight pass. At 4,096-token chunks that is about 150 launches a
+visit at about 0.5 ms, some 225 ms per 256 tokens against 767. No extra pool, the same launches and the same
+host route with 64-row slots; the activations go out as bfp16 rows and the sums come back as fp32.
+
+The `gemm_bfp16` route as measured above, for comparison, would need:
 
 1. A weight variant of `gemm_bfp16` that converts an IQ4_NL tile (and a Q8_0 one for layers 20-23) to bfp16 in
    the core, as `GB_B=mx4` does for MXFP4. Host-converted expert weights would be 27 GB. IQ4_NL's block scale is
