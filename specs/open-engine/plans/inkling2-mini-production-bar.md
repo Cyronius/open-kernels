@@ -6885,6 +6885,12 @@ Tried in the report and not built, or built and dropped:
 - The conversion as one flat loop with a requested initiation interval: the scheduler computes a recurrence of 52
   to 67 bundles and pipelines nothing.
 - The decode projection's column loop unrolled by two: two bodies one after the other, 114 + 111 bundles.
+- The near kernel's QK loop unrolled by two or four dims: 72 and 140 bundles a step against 15 for one dim.
+
+The near kernel in the same report, bundles a 16-key chunk step of a core: the softmax about 2,350 (131 a key
+for the exponential, which is fp32 arithmetic in BF16 limbs), QK about 1,350, the relative bias about 890 (8
+bundles for each two dims of a key pair, at its floor), PV about 830. What is left there changes the
+arithmetic (a cheaper exponential) or the dataflow (the bias on the matrix unit).
 
 ## Rebuild the v11 kernel bundle
 
