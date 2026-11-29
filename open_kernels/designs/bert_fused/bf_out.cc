@@ -1,6 +1,5 @@
 #include "bert_fused.h"
-// The final states in two packets: half h carries this core's tokens 4h .. 4h + 3, [4][384] fp32 in
-// natural channel order (6144 bytes).
+// The final states in two packets: half h carries tokens 4h .. 4h + 3, [4][384] fp32.
 extern "C" void bf_out(const float *x,uint8 *e,int half) {
 #ifdef BF_STUB
   return;

@@ -1,15 +1,4 @@
-"""Generate gelu_lut.h: the erf GELU (BERT's "gelu") as 128 linear pieces over [-8, 8) for aie::linear_approx.
-
-    python open_kernels/designs/bert_fused/gelu_lut.py          # rewrites gelu_lut.h
-    python open_kernels/designs/bert_fused/gelu_lut.py --check  # fails if gelu_lut.h is stale
-
-bert_fused.h's gelu16 reads it. Piece i covers [-8 + i/8, -8 + (i + 1)/8). Its slope is bf16 and its
-offset fp32, as the bf16 linear_approx requires. Of the seven bf16 slopes nearest the chord, it keeps the
-one with the smallest worst-case error, with the offset that is minimax over every bf16 input in the
-piece. The core rounds its fp32 input to bf16 first and clamps the index, so the first piece is exactly
-0 (GELU(x) < 1e-14 there) and the last exactly x. It prints the worst error against the fp64 GELU of
-the bf16 input.
-"""
+"""Generate gelu_lut.h: the erf GELU as 128 linear pieces over [-8, 8); --check verifies it (2026-11-29)."""
 import argparse
 import math
 import sys

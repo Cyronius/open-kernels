@@ -1,0 +1,124 @@
+# bert_fused: a width-384 BERT encoder in one NPU dispatch
+
+This design runs every layer of a width-384 post-norm BERT embedding model on the 32 cores of the XDNA2
+NPU in one dispatch per 256 tokens. It serves all-MiniLM-L6-v2 (6 layers, mean pooling) and
+BGE-small-en-v1.5 up to 256 tokens (12 layers, CLS pooling) from their Q8_0 GGUFs. The geometry is fixed:
+12 heads of 32, FFN 1536, erf GELU, eight token rows a core.
+
+The host does tokenization, the embedding gather (word + position + type), pooling and the unit norm.
+Everything between runs on the cores: the input LayerNorm, all projections, attention, GELU, residuals
+and both LayerNorms of each layer.
+
+| File | What |
+|---|---|
+| `bert_design.py` | IRON design: streams, buffers, the runtime sequence |
+| `bert_fused.h`, `bf_*.cc` | AIE kernels; they use `open_kernels/include/vecmath.h` |
+| `gelu_lut.py`, `gelu_lut.h` | The erf GELU table and its generator (`--check` verifies the header) |
+| `build.py` | Compile to `build/` (6 layers) or `build_<tag>/`; `--export DIR` writes the worker's design folder |
+| `bert_ref.py` | CPU model of the arithmetic, the weight packer and the buffer layouts (NumPy) |
+| `pack.py` | Q8_0 GGUF to `weights.bin` and `model.npz` for `check.py` |
+| `bert_npu.py`, `check.py` | Development host through pyxrt; NPU against the CPU model and publisher vectors |
+| `npu_offload/bert_fused/bert_fused_host.hpp` | Production host, used by `utilities/bert-embeddings/npue_worker.cpp` |
+
+## Build and run (Windows, mlir-aie 1.4.2)
+
+```sh
+source .plans/bert/iron_env.sh
+python open_kernels/designs/bert_fused/build.py --export DESIGN            # MiniLM, 6 layers
+python open_kernels/designs/bert_fused/build.py --layers 12 --export DESIGN12   # BGE-small
+python open_kernels/designs/bert_fused/pack.py model.gguf PACKED            # needs gguf
+python open_kernels/designs/bert_fused/check.py --packed PACKED --cases cases.npz
+```
+
+The embedding worker selects this route when its design folder has `bert_fused/design.json`.
+`utilities/bert-embeddings/pack_gguf.py` then writes one `.npue` with the weight stream, the embedding
+tables and the vocabulary. Phlegm needs no option beyond `--embed-design DESIGN`; a fused design can also
+be a short tier under a GEMM full design (`--embed-short-design`), as BGE-small uses it.
+
+## Dataflow
+
+A dispatch carries one 256-token slot. Core `4 * column + row` holds tokens `8 * core .. + 7`. Two
+broadcast streams of 4096-byte elements feed each half of the array (shim columns 0 and 1 for columns
+0-3, 4 and 5 for columns 4-7). A core consumes element pairs, one element from each stream.
+
+- Preamble, 26 pairs (`bf_pre`): the mask packet (an int32 segment ID per token), the half's input
+  states in 24 pairs (each core keeps its own 12,288 bytes), then the input LayerNorm's parameters.
+- A layer, 338 pairs (`bf_step`): K, V and Q (24 pairs each), attention (48), the output projection (24),
+  the first LayerNorm (1), four FFN groups of 24 up and 24 down pairs, the second LayerNorm (1).
+- K and V leave each core in one 6,912-byte packet after step 49, cross the cores through DDR, and
+  come back on all four streams: a head's 256 keys are eight elements of four cores' K and V.
+- After the last layer each core sends its final states in two packets.
+
+The weight stream is one element for the input LayerNorm and 290 elements of 8,192 bytes a layer:
+14.3 MB for MiniLM, 28.5 MB for BGE-small.
+
+Segments: a token attends only to tokens with its own nonzero segment ID, so several texts share a
+dispatch. The host puts each text on whole cores and gives the spare rows of its last core a segment of
+their own with zero states. With that, a text's vector is bit-identical at any core offset and with any
+neighbours.
+
+## Layouts and formats
+
+- Activations: `[k/8][t][8]`, 8-channel chunks of the 8 token rows (64 values a chunk). This is the A or
+  C layout of an 8 x 8 x 8 matrix product.
+- Codes (`quant`): a token's values as 16-bit codes `c = round(x / 2^e)` in two int8 digits,
+  `c = 256 hi + lo`. A chunk is 128 bytes, `[hi][t][8]` then `[lo][t][8]`. The scale exponent is
+  `e = exponent(max |x|) - 14`, plus 1 when the mantissa would round past 32512. `hi` rounds `c / 256` half
+  to even and `lo` saturates at 127. The GELU outputs and the attention outputs are quantized in place.
+- Patterns: `quant` also writes, per token, the bits of `1.5 * 2^(23 + e)` and `1.5 * 2^(31 + e)`. Adding
+  a pattern to an int32 sum and reading the result as fp32 gives the constant plus the scaled sum, exactly,
+  while the sum is under 2^22. The packer keeps a row's sum of |codes| under 2^15 for that.
+- Weight packet (4,096 bytes, 8 output channels): the byte at `(kb, k, n)` is the int8 weight of input
+  channel `8 kb + k` for output `n` (a B operand a K block). The bias (fp32) is at byte 3072 and the row
+  scale (bf16) at 3328, each `[t][8]`. An FFN group's down columns have row scales of their own.
+- LayerNorm packet: gamma as bf16 hi and lo halves at bytes 0 and 768, beta (fp32) at 2048.
+- K/V head slot (576 bytes of the output packet): K mantissas `[chunk][64]` at 0, V transposed at 256,
+  their exponents at 512 and 544. K blocks run along the head dimension, V blocks along the tokens.
+- Output packet: half `h` carries the core's tokens `4h .. 4h + 3`, `[4][384]` fp32.
+
+## Arithmetic
+
+- Projections: int8 weights with one bf16 scale per output row, on `mac_8x8_8x8` with a hi and a lo
+  accumulator. `y = bias + sum * scale`.
+- Attention: Q, K, V and the probabilities are bfp16 (8-bit mantissas, 8 values share an exponent) on
+  `mac_8x8_8x8T`. Softmax runs online in base 2 with a running maximum per row.
+- GELU: 128 linear pieces over [-8, 8) on the bf16 input, worst error 8.1e-4.
+- LayerNorm and residuals: fp32, products from bf16 hi/lo halves.
+
+## Measured (Strix Point, Ryzen AI 9 HX PRO 370, Windows 26200, NPU driver 32.0.20102.3930, 2026-11-29)
+
+Cosine of NPU vectors to the publisher FP32 model, weights from the Q8_0 GGUF:
+
+| Model | Texts | Minimum | Mean | Dispatch |
+|---|---:|---:|---:|---:|
+| all-MiniLM-L6-v2 | 46 (13 to 256 tokens) | 0.99899 | 0.99927 | 1.26 ms |
+| BGE-small-en-v1.5 | 43 (13 to 256 tokens) | 0.99966 | 0.99976 | 2.6 to 3.1 ms |
+
+The NPU agrees with the CPU model at cosine 0.99996. The numerical model gave these mean cosines for
+MiniLM, one step at a time on 60 texts: int8 row weights 0.99946, int8 activations 0.99701, 16-bit
+activations 1.00000, bfp16 attention 0.99988, the GELU table 0.999997.
+
+Timing of one MiniLM dispatch with fixed inputs (Arbiter `--measure`): 1.26 to 1.31 ms, against 1.01 to
+1.04 ms with every kernel stubbed (`build.py --stub all`). The weight stream is the floor.
+
+Budgets (6 layers): program 14,048 of 16,384 bytes; data memory has 2,188 bytes free (stack 2,304,
+broadcast buffers 16,384, tables 4,788).
+
+## What did not work
+
+- int8 activations (the ternary design's choice): with the other steps, minimum cosine 0.9939 and mean
+  0.9962 to the publisher model. The query, key and value inputs lose the most.
+- One score maximum per core: BGE-small has rows 136 log2 units under their core's maximum. Their sums
+  fell under the reciprocal's 1e-20 floor and their attention output was lost (minimum cosine 0.9975).
+- `aie::max` on fp32 vectors for the row maxima: negative scores are not ordered (cosine 0.1). bf16
+  vector maxima are correct.
+- Leaving the rounding mode to the first projection: the input LayerNorm of the first dispatch after a
+  load then used the reset mode, and that dispatch differed from the next ones.
+- Column equalization and calibrated bias correction of the int8 weights: no gain in the numerical model.
+
+## Open
+
+- The 257 to 512 token inputs of BGE-small stay on the GEMM route: 16 rows a core do not fit L1.
+- The stream holds 640 unused bytes a weight packet, and the K/V come back to all cores (2.4 MB a
+  dispatch for MiniLM).
+- Pooling on the cores, and int8 embedding tables on the host (the fp32 word table is 47 MB).

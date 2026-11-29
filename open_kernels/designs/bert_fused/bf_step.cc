@@ -1,17 +1,5 @@
 #include "bert_fused.h"
-// A layer, one broadcast element pair a call; st[0] counts its kSteps steps:
-//   0-71     K, V, Q (24 steps each), two packets (stream A's, stream B's) a step; quantizes x first.
-//            K and V leave after step 49 (bert_design.py), so their exchange runs while Q computes
-//   72-119   attention: head (i - 72) / 4, keys 64 ((i - 72) % 4) on: 32 from each stream
-//   120-143  O projection into the residual; quantizes the attention output first
-//   144      first LayerNorm
-//   145-336  FFN, four groups of 48: 24 up steps (384 GELU channels), then 24 down steps into the
-//            residual. The first up step quantizes x; each group's first down step quantizes its GELU
-//            outputs
-//   337      second LayerNorm
-// The plan, one entry a step: op, the projection kind or attention element (a's; b's is the next),
-// the packet (a's j; b's is j + 1) or head, what to quantize first, and the projection's source. A table
-// instead of code: no divisions, one call site each.
+// A layer, one element pair a call (README.md, Dataflow); the plan is a table, so the core does no divisions.
 enum : uint16 { kProject=0,kAttend=1,kNorm=2, kQuantX=1<<11,kQuantQ=1<<12,kFromQ=1<<13 };
 static constexpr uint16 plan_entry(int i) {
   if(i<72) return kProject|((i/24+1)%3)<<2|(2*(i%24))<<5|(i==0 ? kQuantX : 0);

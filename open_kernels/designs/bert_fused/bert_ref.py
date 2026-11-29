@@ -1,15 +1,4 @@
-"""CPU model of the fused BERT encoder's arithmetic, its weight packer and its buffer layouts (2026-11-29).
-
-    model = Model.from_gguf('model.gguf')          # needs the gguf package
-    model.save('packed/')                           # weights.bin (the NPU's weight stream), model.npz
-    model = Model.load('packed/')
-    vectors, states = model.encode([ids, ...])      # one dispatch: texts of at most 256 tokens in all
-
-The model follows bert_fused.h step by step: 16-bit activation codes per token (two int8 digits), int8
-weights with one bf16 scale per output row, bfp16 attention operands, the erf GELU table. The integer
-steps (quant, the projections' sums) are exact twins of the kernels; the float steps differ from the
-cores in the last bits. NumPy only, so the device runner can import the layouts.
-"""
+"""CPU model of the fused BERT encoder, its weight packer and its buffer layouts; see README.md (2026-11-29)."""
 from pathlib import Path
 
 import numpy as np
@@ -40,8 +29,7 @@ def bf16(v):
 
 
 def bfp(v):
-    """bf16 -> bfp16ebs8 and back: blocks of 8 along the last axis share an exponent, int8 mantissas
-    (the cores' converter: a mantissa that rounds out of int8 raises the block's exponent)."""
+    """bf16 -> bfp16ebs8 and back, as the cores convert: blocks of 8 along the last axis share an exponent."""
     v = bf16(v)
     b = v.reshape(-1, 8).astype(np.float64)
     m = np.abs(b).max(1, keepdims=True)
@@ -52,8 +40,7 @@ def bfp(v):
 
 
 def quantize_rows(w):
-    """[N, K] fp32 -> int8 codes [N, K] and bf16-exact row scales [N]: w ~ codes * scale. A row's sum of
-    |codes| stays under 2^15, so the cores' sums of 128 * |code| fit the float conversion (project)."""
+    """[N, K] fp32 -> int8 codes and bf16-exact row scales; a row's sum of |codes| stays under 2^15."""
     w = np.asarray(w, F32)
     top = np.abs(w).max(1)
     scale = np.where(top > 0, top / 127, 1).astype(F32)
@@ -115,9 +102,7 @@ class Linear:
 
 class Model:
     def __init__(self, tensors):
-        """tensors: fp32 arrays by name: word, position, type, norm.weight/bias, and per layer i
-        'i.q.weight', 'i.q.bias', ... k, v, o, up, down, 'i.norm1.weight', ... norm2; or, from load(), the
-        quantized projections 'i.q.codes', 'i.q.scale', 'i.q.bias', ... (PROJECTIONS)."""
+        """tensors: fp32 arrays by name ('word', 'norm.weight', '0.q.weight', ...) or load()'s quantized ones."""
         self.t = t = dict(tensors)
         self.layers = 1 + max(int(k.split('.')[0]) for k in t if k[0].isdigit())
         assert t['word'].shape[1] == D
@@ -175,8 +160,7 @@ class Model:
 
     @staticmethod
     def parameter_packet(weight, bias):
-        """A LayerNorm packet: gamma as bf16 hi/lo halves ([384] each at bytes 0 and 768), beta fp32 at
-        byte 2048 (bert_fused.h norm_out)."""
+        """A LayerNorm packet: gamma as bf16 hi and lo halves at bytes 0 and 768, beta fp32 at 2048."""
         g = np.asarray(weight, F32)
         gh = bf16_bits(g)
         gl = bf16_bits(g - (gh.astype(np.uint32) << 16).view(F32))
@@ -188,8 +172,7 @@ class Model:
 
     @staticmethod
     def weight_packets(codes, scale, bias):
-        """48 packets of a [384, 384] projection: 8 output channels each, bytes [k/8][k%8][n], then at
-        3072 the bias (fp32) and at 3328 the row scale (bf16), each repeated for the 8 token rows."""
+        """48 packets of a [384, 384] projection, 8 output channels each (README.md, Weight packet)."""
         assert codes.shape == (D, D)
         out = np.zeros((D // 8, PACKET), np.uint8)
         out[:, :3072] = codes.reshape(D // 8, 8, D // 8, 8).transpose(0, 2, 3, 1).reshape(D // 8, 3072).view(np.uint8)
@@ -198,10 +181,7 @@ class Model:
         return out
 
     def weight_stream(self):
-        """The input LayerNorm's element, then per layer 290 elements of 8192 bytes in consumption order
-        (bf_step): K, V, Q, O, the first LayerNorm, four FFN groups (384 up channels, then their down
-        columns; the down bias rides the first group), the second LayerNorm. A LayerNorm packet has an
-        element of its own."""
+        """The input LayerNorm's element, then 290 elements a layer in the order bf_step consumes them."""
         pad = np.zeros(PACKET, np.uint8)
         norm = lambda name: [self.parameter_packet(self.t[name + '.weight'], self.t[name + '.bias']), pad]
         parts = norm('norm')
@@ -275,17 +255,14 @@ class Model:
         return x
 
     def encode(self, texts, layers=None, cls=False):
-        """texts: token-id lists, at most 256 tokens together. Returns unit vectors [n, 384] and the
-        dispatch's final states [256, 384]."""
+        """Token-id lists (one dispatch) -> unit vectors [n, 384] and the final states [256, 384]."""
         x, seg, spans = layout(self, texts)
         final = self.states(x, seg, layers)
         return pool(final, spans, cls), final
 
 
 def layout(model, texts):
-    """One dispatch's input states [256, 384], segment IDs [256] and (start, end) spans, as the worker
-    lays texts out: each text starts on a core, and the spare rows of its last core are a segment of
-    their own (zero states), so a text's vector does not depend on its place or its neighbours."""
+    """Input states [256, 384], segment IDs and (start, end) spans, laid out as the worker does (README.md)."""
     x, seg, spans, at = np.zeros((TOKENS, D), F32), np.zeros(TOKENS, np.int32), [], 0
     for n, ids in enumerate(texts):
         end = at + len(ids)

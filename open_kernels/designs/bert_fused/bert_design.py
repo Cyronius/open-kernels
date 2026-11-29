@@ -1,24 +1,4 @@
-"""Fused BERT encoder (width 384, int8 weights): every layer in one 32-core dispatch (2026-11-29).
-
-A dispatch carries one 256-token slot, eight token rows per core (core 4 * column + row holds tokens
-8 * core .. + 7). Two broadcast streams of 4096-byte elements feed each half of the array, one per core
-input channel (columns 0-3 from shim columns 0 and 1, columns 4-7 from 4 and 5). The weights and the K/V
-go out on all four; the input states go only to their half's cores.
-
-The cores consume element pairs, one from each of their streams. A dispatch starts with 26 preamble pairs
-(bf_pre): the mask packet, a segment ID per token (0 = padding; tokens attend only within their own
-segment, so the slot serves any packing of texts), the half's input states, of which each core keeps its
-own, and the input LayerNorm's parameters. A layer is then 338 pairs (bf_step, bert_fused.h kSteps):
-stream A carries packet 2j and stream B packet 2j + 1 of the layer's 8192-byte weight elements (packets
-of 4096 bytes: 8 output channels' int8 weights and, at byte 3072, their bias and scale,
-bert_ref.weight_stream; each LayerNorm packet has an element of its own), except for attention: K and V
-cross the cores through DDR and come back on all streams, a head's 256 keys in eight elements of four
-cores' 8 keys each, two elements a pair.
-
-Only the last layer's states leave the array, in two packets a core after the layer loop.
-
-BERT_FUSED_STUB=all compiles every kernel as an immediate return (data movement and sync only); a comma
-list such as BERT_FUSED_STUB=step stubs only those kernels. BERT_FUSED_LAYERS sets the layer count."""
+"""Fused BERT encoder (width 384, int8 weights), every layer in one 32-core dispatch; see README.md (2026-11-29)."""
 import hashlib
 import os
 import sys
@@ -87,8 +67,7 @@ def encoder(wts: In, mask: In, x: In, kv: InOut, out: Out, *, depth: CompileTime
                 a = ca.acquire(1); b = cb.acquire(1); pref(a, b, xv, bias, st, core); ca.release(1); cb.release(1)
             # Constant loop counts are preserved by dynamic FIFO lowering.
             for _ in range_(depth):
-                # K and V, which leave in one core packet, and two Q steps; then the other Q steps while
-                # K and V cross the cores.
+                # K, V and two Q steps hold the output packet; K and V then cross the cores while Q computes.
                 dest = oy.acquire(1)
                 for _ in range_(KV_STEPS):
                     a = ca.acquire(1); b = cb.acquire(1); stepf(a, b, xv, q, par, ml, bias, aq, pat, dest, st); ca.release(1); cb.release(1)
@@ -102,8 +81,7 @@ def encoder(wts: In, mask: In, x: In, kv: InOut, out: Out, *, depth: CompileTime
         return body
 
     for c in range(NC):
-        # Each column's packets leave on both of its shim's input channels: rows 0-1 joined on one,
-        # rows 2-3 on the other (outputs[2c + part]), which halves the time the K/V take to drain.
+        # Rows 0-1 and rows 2-3 leave on separate shim channels (outputs[2c + part]): the K/V drain twice as fast.
         outs = []
         for part in range(2):
             fo = ObjectFifo(OC, name=f'yo{c}_{part}', depth=1)
@@ -145,8 +123,7 @@ def encoder(wts: In, mask: In, x: In, kv: InOut, out: Out, *, depth: CompileTime
             tk = TaskGroup()
             for c in range(NC):
                 for part in range(2):
-                    # Column c's cores 4c .. 4c + 3 fill element (head, c): each head's 576 bytes into its
-                    # 1024-byte place.
+                    # Column c fills element (head, c): each head's 576 bytes into its 1024-byte place.
                     outs[2 * c + part].drain(scratch, tap=TensorAccessPattern(
                         (1, KV), c * 4096 + part * 2048, [1, NR // 2, 12, HEAD], [0, 1024, 8 * 4096, 1]),
                         wait=True, group=tk)

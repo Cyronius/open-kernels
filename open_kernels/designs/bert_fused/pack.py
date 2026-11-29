@@ -1,10 +1,4 @@
-"""Pack a Q8_0 BERT GGUF (width 384, 12 heads, FFN 1536) for the fused encoder (2026-11-29).
-
-    python open_kernels/designs/bert_fused/pack.py model.gguf packed/
-
-Writes weights.bin (the NPU's weight stream) and model.npz (the embedding tables, LayerNorm parameters and
-the int8 projections with their row scales). Needs the gguf package.
-"""
+"""Pack a Q8_0 BERT GGUF for check.py: weights.bin and model.npz in OUT (needs gguf) (2026-11-29)."""
 import argparse
 import hashlib
 import json

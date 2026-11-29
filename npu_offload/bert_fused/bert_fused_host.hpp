@@ -108,8 +108,7 @@ class Encoder {
                 segment[text.offset + t] = static_cast<int32_t>(2 * k + 1);
                 write_row(x, text.offset + t, ids[text.index][t], t);
             }
-            // A text owns whole cores. The spare rows of its last core are zero states in a segment of
-            // their own, so its vector does not depend on its place or its neighbours.
+            // The spare rows of a text's last core are zero states in their own segment (README.md, Dataflow).
             rows = (text.offset + text.length + kRows - 1) / kRows * kRows;
             for (int r = text.offset + text.length; r < rows; ++r) {
                 segment[r] = static_cast<int32_t>(2 * k + 2);

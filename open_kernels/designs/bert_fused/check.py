@@ -1,12 +1,4 @@
-"""Check the fused encoder on the NPU against its CPU model and the publisher's vectors (2026-11-29).
-
-    python open_kernels/designs/bert_fused/check.py --packed packed/ --cases cases.npz [--build build_L1_d2]
-
-cases.npz holds token ids (ids, offsets) and optionally the publisher model's unit vectors (publisher).
-Each text runs alone in a dispatch, then the texts run packed into shared dispatches. With a build of
-fewer layers than the model, only the states are compared (the vectors are not embeddings).
-Hold the NPU while it runs (arbiter).
-"""
+"""Check the fused encoder on the NPU against its CPU model and publisher vectors (2026-11-29)."""
 import argparse
 import json
 import statistics
@@ -64,9 +56,8 @@ def main():
     shared = np.zeros_like(single)
     for g in groups:
         shared[g] = npu.encode([ids[i] for i in g], cls)[0]
-    packed_cos = np.sum(single * shared, 1)
     report['dispatches_packed'] = len(groups)
-    report['packed_vs_single_cosine_min'] = float(packed_cos.min())
+    report['packed_vs_single_max_abs_difference'] = float(np.abs(single - shared).max())
 
     cos, err = [], []
     for g in groups[:a.reference]:

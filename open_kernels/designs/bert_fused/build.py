@@ -1,13 +1,4 @@
-"""Compile the fused BERT encoder into build/ (six layers) or build_<tag>/ (other layer counts, stubs).
-
-    source .plans/bert/iron_env.sh               # or any mlir-aie 1.4.2 + Peano env
-    python open_kernels/designs/bert_fused/build.py
-    python open_kernels/designs/bert_fused/build.py --layers 1
-    python open_kernels/designs/bert_fused/build.py --stub all     # data movement only
-
-build.json records the program size (16 KiB per core is the ceiling), the data size and the source and
-artifact hashes.
-"""
+"""Compile the fused BERT encoder into build/ (six layers) or build_<tag>/; see README.md (2026-11-29)."""
 import argparse
 import hashlib
 import importlib.metadata

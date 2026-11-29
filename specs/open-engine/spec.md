@@ -10793,3 +10793,26 @@ A checkpoint with a supported family recipe can be derived, validated, built and
 - `RC=0, spec ready` reports an existing compatible set or a completed gate, build and registration. Decode with the resulting kernel set through Phlegm.
 - If the recipe rejects the shape, the command names the constraint and saves the generated spec in `open_kernels/recipes/candidates/`.
 - `NOT_AUTOMATED` identifies the operation that needs a manual fixture or design change.
+
+### OPEN-BERT-FUSED: width-384 BERT encoders in one NPU dispatch
+
+**Applies to:** open-kernels (`open_kernels/designs/bert_fused`, `npu_offload/bert_fused`,
+`utilities/bert-embeddings`), phlegm
+**Verification:** test for the packer and CPU model; manual for the hardware gates
+
+A width-384 BERT embedding GGUF (12 heads, FFN 1536, Q8_0) with inputs to 256 tokens runs all its layers
+in one NPU dispatch per 256 tokens. The host does tokenization, the embedding gather, pooling and the
+unit norm. Design, formats and measurements: [bert_fused](../../open_kernels/designs/bert_fused/README.md).
+Evidence: [the BERT audit](bert-embeddings-production-bar.md).
+
+**Acceptance criteria:**
+- Row scales are bf16-exact, codes are int8, and a row's sum of |codes| is under 2^15.
+- Activation codes are two int8 digits of a 16-bit code within half a step of `x / 2^e`.
+- A weight packet holds the byte of `(kb, k, n)` at `kb * 64 + k * 8 + n`, the bias at 3072 and the scale at 3328.
+- Each text occupies whole cores; the spare rows of its last core have their own segment and zero states.
+
+**Verification (manual, NPU):**
+- `check.py --packed PACKED --cases CASES` reports cosine to the publisher vectors of at least 0.995
+  (MiniLM measured 0.99899 minimum, BGE-small 0.99966) and `packed_vs_single_cosine_min` of 1.0.
+- Through `phlegm serve`: the same cosine gate at 64, 128 and 256 tokens, an identical vector for a
+  repeated short request after a full-context request, and HTTP 400 above the model's limit.

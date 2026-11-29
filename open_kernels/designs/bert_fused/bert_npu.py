@@ -1,11 +1,4 @@
-"""Run the fused BERT encoder on the XDNA2 NPU through pyxrt (2026-11-29): the development host.
-
-    npu = BertNpu(build_dir, packed_dir)            # build.py's folder, pack.py's folder
-    states = npu.dispatch(x, seg)                   # [256, 384] embedding sums, [256] segment IDs
-    vectors, states = npu.encode([ids, ...])        # texts of at most 256 tokens in all
-
-Needs the IRON environment (pyxrt). The production host is the embedding worker.
-"""
+"""Run the fused BERT encoder on the NPU through pyxrt: the development host (2026-11-29)."""
 import json
 import sys
 from pathlib import Path
