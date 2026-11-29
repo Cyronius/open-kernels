@@ -10804,7 +10804,7 @@ A BERT embedding GGUF of width 384, 768 or 1024 (heads of 32 or 64, FFN of four 
 runs all its layers in one NPU dispatch: 256 tokens a dispatch at width 384 and 128 at the larger widths,
 and longer inputs to 512 tokens as slots. The host does tokenization, the embedding gather, pooling and the unit norm.
 The width-768 graph also runs gte-multilingual-base for inputs to 2,048 tokens (16 slots) and
-nomic-embed-text-v1.5 for inputs to 512 tokens, or 1,024 from its F16 GGUF:
+nomic-embed-text-v1.5 for inputs to 512 tokens (its Q8_0 GGUF is the shipped source):
 rotary positions on Q and K from a table the host sends, and a gated FFN (SiLU or GELU gate). Their
 prompts, reduced dimensions and GTE's sparse output work as on the GEMM route, which keeps their longer
 tiers. The pack script accepts a Q8_0, F16 or F32 GGUF for this route. Design, formats and measurements: [bert_fused](../../open_kernels/designs/bert_fused/README.md).

@@ -11,7 +11,7 @@ Slots).
 Two width-768 models with rotary positions and a gated FFN also run on the wide graph (see Rotary
 positions and the gated FFN): gte-multilingual-base (GELU gate, CLS pooling, sparse output) for inputs to
 2,048 tokens, and nomic-embed-text-v1.5 (SiLU gate, mean pooling) for inputs to 512 tokens from its Q8_0
-GGUF or 1,024 from its F16 GGUF. Their longer tiers stay on the GEMM route.
+GGUF, the shipped source (its F16 GGUF would allow 1,024). Their longer tiers stay on the GEMM route.
 
 The host does tokenization, the embedding gather (word + position + type), pooling and the unit norm.
 Everything between runs on the cores: the input LayerNorm, all projections, the rotary rotation,
@@ -51,8 +51,8 @@ The embedding worker selects this route when its design folder has `bert_fused/d
 tables and the vocabulary. Phlegm needs no option beyond `--embed-design DESIGN`. BGE-small uses the
 512-token graph as its full design and the 256-token graph as its short tier (`--embed-short-design`);
 both read one pack. Nomic and GTE use the 128-token graph as the short tier and the slot graphs as mid
-tiers (`--embed-mid-design A;B;C`): GTE to 16 slots, Nomic to 4 slots (8 from the F16 GGUF) and then the
-2,048-token GEMM design. The fused tiers share one pack.
+tiers (`--embed-mid-design A;B;C`): GTE to 16 slots, Nomic to 4 slots and then the 2,048-token GEMM
+design. The fused tiers share one pack.
 For GTE, `pack_gguf.py` gets the XLM-R tokenizer table from the packer tool (`pack-npue xlmr-table`).
 
 ## Dataflow

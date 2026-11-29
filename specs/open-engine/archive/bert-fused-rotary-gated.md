@@ -39,3 +39,10 @@ IDs in the K/V places).
 - Nomic stops at 1,024 tokens (512 from the Q8_0 GGUF): its int8 rows lose cosine with length, and at
   2,048 tokens the GEMM tier is more accurate for about the same time.
 - 64 slots for 8,192 tokens are slower than the GEMM tier by the byte counts.
+
+## Owner decisions (2026-11-29)
+
+Nomic ships from its Q8_0 GGUF: its fused tiers stop at 512 tokens. The GEMM tiers that are left take the
+one-context ELF route where the measurement supports it: Nomic's 2,048 tier. The 8,192 tier stays on two
+contexts until the owner confirms, because the ELF route there costs about 26 s once per server start
+for 2% of steady time.
