@@ -248,8 +248,9 @@ def pack(gguf_path, design, packer, output, expected_hash, *, log=None):
         raise ValueError(f"unsupported embedding GGUF {name!r}")
     arch, repo, max_context = MODELS[name]
     fused = design_file(design).parent.name == "bert_fused"
-    # The fused encoder makes its own int8 rows, so an F16 or F32 source skips one quantization step.
-    types = {gguf.LlamaFileType.MOSTLY_Q8_0} | ({gguf.LlamaFileType.MOSTLY_F16, gguf.LlamaFileType.ALL_F32} if fused else set())
+    # The packers quantize the weights themselves, so an F16 or F32 source skips one quantization step.
+    wider = fused or arch == "nomic-bert"
+    types = {gguf.LlamaFileType.MOSTLY_Q8_0} | ({gguf.LlamaFileType.MOSTLY_F16, gguf.LlamaFileType.ALL_F32} if wider else set())
     if (field(data, "general.architecture") != arch or
             field(data, "general.file_type") not in {int(t) for t in types} or
             field(data, f"{arch}.attention.causal")):

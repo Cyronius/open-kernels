@@ -128,3 +128,42 @@ def test_wide_states_layout_round_trip():
     out[0] = cores[:, :g.out]
     out[1, :, :cores.shape[1] - g.out] = cores[:, g.out:]
     assert np.array_equal(R.unpack_wide_out(out.tobytes()), x)
+
+
+def test_rotary_table_holds_each_position_as_bf16_parts_by_chunk():
+    seg = np.zeros(128, np.int32)
+    seg[:13], seg[13:16] = 1, 2          # one text of 13 tokens; its spare rows have position 0
+    seg[16:40] = 3                       # the next text starts again at position 0
+    frequencies = R.rope_frequencies(160000.0, 8 ** (2 / 64))
+    table = R.rope_table(seg, frequencies).view(np.uint16).reshape(16, 2048)[:, :1536].reshape(16, 4, 6, 8, 8)
+    part = (table.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    position = np.zeros(128)
+    position[:13], position[16:40] = np.arange(13), np.arange(24)
+    angle = (position[:, None] * frequencies[None, :].astype(np.float64)).reshape(16, 8, 4, 8).transpose(0, 2, 1, 3)
+    for k, want in enumerate((np.cos(angle), np.sin(angle), -np.sin(angle))):
+        assert np.abs(part[:, :, 2 * k] + part[:, :, 2 * k + 1] - want).max() < 2.0 ** -15
+        assert np.abs(part[:, :, 2 * k] - want).max() <= 2.0 ** -8
+    assert abs(frequencies[1] - 160000.0 ** (-1 / 32) / 8 ** (1 / 32)) < 1e-7
+
+
+def test_gated_ffn_group_is_gate_then_up_then_down_in_the_weight_stream():
+    rng = np.random.default_rng(5)
+    d = 768
+    t = {'word': np.zeros((4, d), np.float32), 'type': np.zeros((1, d), np.float32), 'gate': np.str_('silu'),
+         'rope_frequencies': R.rope_frequencies(1000.0), 'norm.weight': np.ones(d, np.float32), 'norm.bias': np.zeros(d, np.float32)}
+    for n in ('q', 'k', 'v', 'o'):
+        t[f'0.{n}.weight'], t[f'0.{n}.bias'] = np.zeros((d, d), np.float32), np.zeros(d, np.float32)
+    marks = {'gate': 1.0, 'up': 2.0, 'down': 3.0}
+    t['0.gate.weight'], t['0.up.weight'] = np.full((4 * d, d), marks['gate'], np.float32), np.full((4 * d, d), marks['up'], np.float32)
+    t['0.down.weight'] = np.full((d, 4 * d), marks['down'], np.float32)
+    for n, size in (('gate', 4 * d), ('up', 4 * d), ('down', d), ('norm1', d), ('norm2', d)):
+        t[f'0.{n}.bias'] = np.zeros(size, np.float32)
+    t['0.norm1.weight'] = t['0.norm2.weight'] = np.ones(d, np.float32)
+    model = R.Model(t)
+    pairs = model.weight_stream().reshape(-1, R.ELEMENT)
+    assert len(pairs) == 1 + 16 * 96 + 2
+    scales = pairs[:, 4096 + 3328:4096 + 3330].copy().view(np.uint16)[:, 0]     # a packet's first row scale (bf16 bits)
+    ffn = 1 + 4 * 96 + 1
+    order = [float((np.uint32(scales[ffn + g * 96]) << 16).view(np.float32)) * 127 for g in range(12)]
+    # A flat row's codes stop at the sum bound, so compare the scales by ratio.
+    assert np.allclose(np.array(order) / order[0], [marks[n] for _ in range(4) for n in ('gate', 'up', 'down')], rtol=0.01)

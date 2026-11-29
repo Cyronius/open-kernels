@@ -10802,7 +10802,11 @@ A checkpoint with a supported family recipe can be derived, validated, built and
 
 A BERT embedding GGUF of width 384, 768 or 1024 (heads of 32 or 64, FFN of four times the width, Q8_0)
 runs all its layers in one NPU dispatch: 256 tokens a dispatch at width 384 and 128 at the larger widths,
-and longer inputs to 512 tokens as slots. The host does tokenization, the embedding gather, pooling and the unit norm. Design, formats and measurements: [bert_fused](../../open_kernels/designs/bert_fused/README.md).
+and longer inputs to 512 tokens as slots. The host does tokenization, the embedding gather, pooling and the unit norm.
+The width-768 graph also runs nomic-embed-text-v1.5 and gte-multilingual-base for inputs to 512 tokens:
+rotary positions on Q and K from a table the host sends, and a gated FFN (SiLU or GELU gate). Their
+prompts, reduced dimensions and GTE's sparse output work as on the GEMM route, which keeps their longer
+tiers. The pack script accepts a Q8_0, F16 or F32 GGUF for this route. Design, formats and measurements: [bert_fused](../../open_kernels/designs/bert_fused/README.md).
 Evidence: [the BERT audit](bert-embeddings-production-bar.md).
 
 **Acceptance criteria:**
@@ -10810,10 +10814,20 @@ Evidence: [the BERT audit](bert-embeddings-production-bar.md).
 - Activation codes are two int8 digits of a 16-bit code within half a step of `x / 2^e`.
 - A weight packet holds the byte of `(kb, k, n)` at `kb * 64 + k * 8 + n`, the bias at 3072 and the scale at 3328.
 - Each text occupies whole cores; the spare rows of its last core have their own segment and zero states.
+- A core's rotary table holds, per chunk of 8 frequencies, cos, sin and -sin as bf16 high and low parts
+  `[token][8]`; high plus low is within 2^-15 of the value. A row's position is its index in its text, and
+  spare rows use position 0.
+- A gated FFN group's weight pairs are in the order gate, up, down.
 
 **Verification (manual, NPU):**
 - `check.py --packed PACKED --cases CASES` reports cosine to the publisher vectors of at least 0.995
   (MiniLM measured 0.99899 minimum, BGE-small 0.99966) and `packed_vs_single_max_abs_difference` of 0.
+  Nomic (`--pooling nomic`) measured 0.99531 from the Q8_0 GGUF and 0.99658 from the F16 GGUF at inputs
+  to 512 tokens; GTE (`--pooling cls`) measured 0.99869.
+- Through the worker, for Nomic and GTE: text input with the prompt gives the vectors of the same token
+  IDs bit for bit; a reduced `dimensions` request has cosine of at least 0.995 to the publisher's reduced
+  vector; GTE `return_sparse` has cosine of at least 0.99 to the publisher's sparse vector (measured
+  0.9980 minimum) and is the same alone or in a batch.
 - Through `phlegm serve`: the same cosine gate at 64, 128 and 256 tokens (and 257, 384 and 512 for
   BGE-small), an identical vector for a repeated short request after a full-context request, and HTTP 400
   above the model's limit.

@@ -14,8 +14,8 @@ metadata and artifact hashes. HTTP remains separately measured with
 
 | Gate | Evidence and remaining work |
 |---|---|
-| Block execution | Every layer runs its four projections as NPU streams of one resident xclbin, with batch tiers. Phlegm routes each request to the smallest length tier that fits: MiniLM 64/256, BGE 64/512, Nomic and GTE 64/512/2,048/8,192. Since 2026-11-29 MiniLM and the three BGE models run all layers in one fused dispatch at all their lengths. |
-| Performance | Production-route context sweep for all six from Q8_0 GGUF, with matched four-thread FP32 CPU timings and per-stage costs, is in "Production routes and context sweep" (2026-11-28). Every model beats the CPU at every tested length on its current tiers. The fused encoder is 3 to 7 times faster than the GEMM route for MiniLM, 3 to 12 times for BGE-small, 1.3 to 5 times for BGE-base and 1.5 to 14 times for BGE-large (2026-11-29, quiet machine). Remaining: host normalization and activation for Nomic and GTE, tier padding, attention I/O. Host: Ryzen AI 9 HX PRO 370, Windows 26200, NPU driver 32.0.20102.3930. |
+| Block execution | Every layer runs its four projections as NPU streams of one resident xclbin, with batch tiers. Phlegm routes each request to the smallest length tier that fits: MiniLM 64/256, BGE 64/512, Nomic and GTE 64/512/2,048/8,192. Since 2026-11-29 MiniLM and the three BGE models run all layers in one fused dispatch at all their lengths, and Nomic and GTE for inputs to 512 tokens (tiers 128/256/512 fused, then 2,048/8,192). |
+| Performance | Production-route context sweep for all six from Q8_0 GGUF, with matched four-thread FP32 CPU timings and per-stage costs, is in "Production routes and context sweep" (2026-11-28). Every model beats the CPU at every tested length on its current tiers. The fused encoder is 3 to 7 times faster than the GEMM route for MiniLM, 3 to 12 times for BGE-small, 1.3 to 5 times for BGE-base, 1.5 to 14 times for BGE-large, 1.4 to 11 times for Nomic and 1.6 to 13 times for GTE to 512 tokens (2026-11-29, quiet machine). Remaining: host normalization and conversion for Nomic and GTE inputs over 512 tokens, tier padding, attention I/O. Host: Ryzen AI 9 HX PRO 370, Windows 26200, NPU driver 32.0.20102.3930. |
 | Context | MiniLM served its published 256-token limit and BGE served 512-token inputs. GTE matched the publisher at 8,192 tokens. The Nomic Q8_0 GGUF pack passed Phlegm HTTP parity at 2,048 and 8,192 tokens with dynamic RoPE, at all five Matryoshka widths and in both request orders (2026-11-28). Nomic and GTE need a 512-token tier between 64 and 8,192; see the 2026-11-28 results. |
 | NPU coverage | QKV projection, attention output projection, and both FFN projections dispatch to the NPU. GTE and Nomic run attention and softmax on the NPU. NPU attention passed end-to-end parity for all four absolute-position encoders, but each layer then switches between two xclbins. It is faster than compact host attention only for BGE-large and BGE-base at batch 4. Tokenization, embedding lookup, normalization, activation, and pooling remain on the host for the GEMM route. On the fused route (MiniLM and the three BGE models, all lengths) only tokenization, the embedding gather (0.05 ms at 256 x 1) and pooling (0.03 ms) are host stages. |
 | Speculative decode | Not applicable to an encoder. |
@@ -1139,15 +1139,126 @@ Machine metadata in these reports comes from the 2026-11-28 report of the same h
 The NPU checks are `check-minilm.json`, `check-bge-small-512.json`, `check-bge-base-512.json` and
 `check-bge-large-512.json`.
 
+### Fused encoder for Nomic and GTE to 512 tokens (2026-11-29)
+
+The wide graph of `open_kernels/designs/bert_fused` has two build options for these models (design
+README, "Rotary positions and the gated FFN"). Rotary positions: the cores rotate Q and K from a table of
+cos and sin values that the host sends with the states. Gated FFN: a group is the gate projection (SiLU
+table for Nomic, GELU table for GTE), the up projection times the gate result, and the down projection. A
+layer has 16 projections, the weight stream is 151.2 MB, and the programs are 15,376 to 15,664 bytes of
+16,384. Requirement `OPEN-BERT-FUSED` now covers both models.
+
+No encoder layer of Nomic or GTE runs on the host for inputs to 512 tokens. Phlegm tiers: 128 tokens
+(short), 256 tokens as two slots, 512 tokens as four slots, then the GEMM designs for 2,048 and 8,192
+tokens. The three fused tiers read one pack (Phlegm `321616e`). The worker reads GTE text through the
+XLM-R tokenizer, computes GTE sparse output from the final states, and serves Nomic prompts and the
+reduced dimensions of both models on this route (open-kernels `ee62be5`).
+
+Cosine to the publisher model:
+
+| Model, weight source | NPU check, to 128 tokens | NPU check, to 512 tokens | Phlegm HTTP, fused tiers (64 to 512) | Phlegm HTTP, GEMM tiers (513, 2,048, 8,192) |
+|---|---|---|---|---|
+| Nomic, Q8_0 GGUF | minimum 0.99615, mean 0.99698 (40 texts) | minimum 0.99531, mean 0.99658 (30 texts) | worst 0.99671 | worst 0.99641 |
+| Nomic, F16 GGUF | minimum 0.99727, mean 0.99783 | minimum 0.99658, mean 0.99751 | worst 0.99749 | worst 0.99740 |
+| GTE, Q8_0 GGUF | minimum 0.99869, mean 0.99922 (40 texts) | minimum 0.99869, mean 0.99914 (30 texts) | worst 0.99906 | worst 0.99918 |
+
+Each Phlegm run covered 64, 64 x 4, 128, 129, 256, 257, 384, 512, 513, 2,048 and 8,192 tokens, returned
+HTTP 400 above the limit, and repeated a 64-token request bit for bit after a full-context request. In
+the NPU checks a text's vector is bit-identical alone or in a batch.
+
+Through the worker (F16 pack for Nomic): text input with the prompt gives the vectors of the same token
+IDs bit for bit; Nomic at 256 and 64 dimensions has minimum cosine 0.99727 and 0.99779 to the publisher's
+reduced vectors, GTE at 256 dimensions 0.99872; GTE sparse output has minimum cosine 0.99805 to the
+publisher's sparse vectors at inputs to 128 tokens and 0.99837 to 512 tokens (token sets overlap by 0.978
+or more), and it is the same alone or in a batch.
+
+Weight source. The fused encoder makes int8 rows from the GGUF's weights, so a Q8_0 source quantizes
+twice. For Nomic the F16 GGUF from the publisher (`nomic-ai/nomic-embed-text-v1.5-GGUF`, SHA-256
+`f7af6f66802f4df86eda10fe9bbcfc75c39562bed48ef6ace719a251cf1c2fdb`) raises the minimum at 512 tokens from
+0.99531 to 0.99658, and the GEMM tiers also gain (0.99641 to 0.99740 worst). `pack_gguf.py` accepts F16
+and F32 GGUFs for the fused route and for Nomic's GEMM route. The CPU models show that the loss is in the
+weights, not in the fused activation arithmetic: an fp64 encoder with the same int8 rows gives the same
+cosine (0.99745 against 0.99741). GTE has no F16 GGUF yet (`convert_gte_gguf.py` writes Q8_0 only).
+
+GTE token rows. On a 509-token text, 15 of 509 final token states on the NPU are under cosine 0.99 to the
+publisher. The Q8_0 GGUF's own weights with exact arithmetic give 10 such rows, so 8-bit weights cause
+them, not the kernels. The CLS vector and the sparse output keep their cosine (table and paragraph above).
+
+`phlegm bench embed`, bracketed (GEMM route before and after, geometric mean), three runs, Q8_0 GGUF,
+Arbiter measure hold. The control drifted at most 6.1%. Milliseconds, GEMM route / fused tiers
+(ratio):
+
+| Tokens x batch | Nomic | GTE |
+|---|---|---|
+| 64 x 1 | 30.28 / 9.54 (0.32) | 40.73 / 10.89 (0.27) |
+| 64 x 4 | 36.07 / 20.31 (0.56) | 47.13 / 20.03 (0.43) |
+| 64 x 16 | 109.08 / 70.55 (0.65) | 142.48 / 70.46 (0.49) |
+| 128 x 1 | 115.74 / 10.49 (0.09) | 136.25 / 10.58 (0.08) |
+| 128 x 4 | 259.06 / 35.53 (0.14) | 323.76 / 37.01 (0.11) |
+| 128 x 16 | 863.21 / 136.32 (0.16) | 1,095.04 / 134.86 (0.12) |
+| 256 x 1 | 116.03 / 24.92 (0.21) | 135.90 / 24.97 (0.18) |
+| 256 x 4 | 265.90 / 85.62 (0.32) | 339.34 / 87.78 (0.26) |
+| 256 x 16 | 920.62 / 331.17 (0.36) | 1,146.71 / 334.02 (0.29) |
+| 512 x 1 | 120.18 / 49.77 (0.41) | 142.48 / 50.53 (0.35) |
+| 512 x 4 | 287.86 / 185.46 (0.64) | 363.15 / 187.20 (0.52) |
+| 512 x 16 | 1,005.71 / 728.90 (0.72) | 1,199.09 / 733.64 (0.61) |
+
+The fused tiers are faster in all 24 cases: 1.4 to 11 times for Nomic and 1.6 to 13 times for GTE. The
+GEMM route had tiers of 64, 512, 2,048 and 8,192 tokens, so a 128-token input ran on its 512-token tier
+in 48 dispatches (Nomic: projections 59.5 ms, attention 33.5 ms, conversion and bias 9.6 ms, host
+LayerNorm 3.2 ms, host rotary 0.8 ms; GTE: projections 60.3 ms, attention 33.7 ms, conversion and bias
+28.2 ms, host LayerNorm 3.3 ms, host rotary 1.1 ms).
+
+Host stages of the fused tiers (medians of the same runs):
+
+| Case | Round trip | NPU | Sync | Input preparation (gather, rotary table) | Pooling |
+|---|---:|---:|---:|---:|---:|
+| Nomic 128 x 1 | 10.49 ms | 8.59 | 0.10 | 0.08 | 0.11 |
+| Nomic 256 x 1 | 24.92 ms | 21.97 | 0.12 | 0.13 | 0.20 |
+| Nomic 512 x 1 | 49.77 ms | 45.27 | 0.14 | 0.25 | 0.40 |
+| Nomic 512 x 16 | 728.90 ms | 686.23 | 2.44 | 4.88 | 6.94 |
+| GTE 128 x 1 | 10.58 ms | 8.12 | 0.05 | 0.06 | 0.01 |
+| GTE 256 x 1 | 24.97 ms | 21.60 | 0.11 | 0.13 | 0.01 |
+| GTE 512 x 1 | 50.53 ms | 45.29 | 0.15 | 0.24 | 0.01 |
+| GTE 512 x 16 | 733.64 ms | 680.95 | 2.56 | 5.72 | 0.12 |
+
+One dispatch with fixed inputs through pyxrt (median): Nomic 8.9 to 9.0 ms at 128 tokens and 44.1 to
+44.2 ms at 512, GTE 8.5 ms and 43.9 ms. BGE-base and BGE-large gave bit-identical vectors with the rebuilt designs after the
+kernel change (`regress-bge-*.json`).
+
+Evidence in `.plans/bert/fused/`:
+
+| File | SHA-256 |
+|---|---|
+| `bench/nomic-embed-text-v1.5-20261129-160458-fused.json` | `077991acd4a7febbedd237be7b4cd88a2ae5c3330ba3f76bb190f588d6e878a1` |
+| `bench/nomic-embed-text-v1.5-20261129-160458-prod-before.json` | `c86110c30c825d598392c6352f675c00329c8c4d165b5a67d3b7fd814439b1c0` |
+| `bench/nomic-embed-text-v1.5-20261129-160458-prod-after.json` | `d0c9c92ae62fae58fae82eb0c2d3b12eb84446c9f70cdf83088ab2aeaacb8df7` |
+| `bench/Alibaba-gte-multilingual-base-20261129-160542-fused.json` | `a75137ab85d9e5e553167bcd11414371e0ffc784b0a696f3822a00da2945f25d` |
+| `bench/Alibaba-gte-multilingual-base-20261129-160542-prod-before.json` | `28e02243f17edaeff35c1c3b05a611b9d2b5ba306019ab75fd29a477375f8271` |
+| `bench/Alibaba-gte-multilingual-base-20261129-160542-prod-after.json` | `6576cc11ce4838d556b43ca29f693056e6e515dc83be900d0ae4e4f7f064c2e6` |
+| `e2e-nomic-q8.log` | `7d66fc6bce4e3b85fb2036360808046f8d25115a3a0d3a1db8f7ea469cd27b76` |
+| `e2e-nomic-f16.log` | `96cecfca19c99b52e5a048716451c90ec176b696226eeca0cf4a3d90a9fe6da5` |
+| `e2e-gte.log` | `2f81f9ce11a831a0aaf0e15c7560c4a085ecdc2591ba4285de4ac3151e0db1cb` |
+| `check-nomic-512.json` | `0e8d036ad34d238147f4801c396f60394404ba181ab54ac5edb0f81965784fb2` |
+| `check-nomic-f16-512.json` | `ab0fb022b4c08554663b43c0f0de53478595fcea5a72db792b142a6937e4ca0e` |
+| `check-gte-512.json` | `c9303ad054732dec0cc5ac6e9afabfe52e84405e581132f763bf3d1399809771` |
+| `worker-nomic-512.log` | `a6f3b7e060e717a27fba3d7ff3a68c5d6adde90e034e55e6c8822200816d3d52` |
+| `worker-gte-128.log` | `8c4fcdafe4a61ae101e1564eea01770f1007df55d398eb4e7929c29aab097ebe` |
+| `worker-gte-512.log` | `94ed57ecca0d39085fcd65e780c9d277625bc0ddb789d2dd3235fbd081d35e61` |
+
 ### What is left
 
-- MiniLM and the three BGE models run on the fused encoder at all their lengths (2026-11-29). Their
-  host stages are tokenization, the embedding gather and pooling.
-- Nomic and GTE are on the GEMM route with host LayerNorm, activation and bias. For inputs to 512
-  tokens they need a gated FFN (Nomic: up times SiLU of the gate; GTE: GELU) and rotary positions on Q
-  and K in the wide kernels, the XLM-R tokenizer and the sparse head (GTE) and the prompts and
-  Matryoshka widths (Nomic) in the fused host. Their 2,048 and 8,192 tiers would send the weights 16 to
-  64 times as slots and stay on the GEMM route.
+- MiniLM and the three BGE models run on the fused encoder at all their lengths, and Nomic and GTE for
+  inputs to 512 tokens (2026-11-29). Their host stages are tokenization, the embedding gather, the
+  rotary table copy and pooling.
+- Nomic and GTE inputs over 512 tokens stay on the GEMM route with host LayerNorm, conversion and
+  bias. Sixteen slots for 2,048 tokens need a smaller segment table and control element. An estimate
+  from the slot timings (inferred, not measured) is about 290 ms, against 334 to 415 ms for one
+  2,048-token request on the GEMM tier in the parity runs. The gain would be the host stages more than
+  the time.
+- Weight source: Nomic gains 0.001 of cosine from the F16 GGUF on all tiers. The registry file is a
+  decision for the owner. GTE needs an F16 option in `convert_gte_gguf.py` first.
+- The fused word table is fp32 in the pack (GTE: 768 MB).
 - Batches of short texts gain least on the wide graphs (BGE-base 64 x 16: 0.77): 128 tokens a dispatch
   hold two 64-token texts. The slot graphs send each layer's weights once per slot, so 512 tokens cost
   about 5.3 times 128.
