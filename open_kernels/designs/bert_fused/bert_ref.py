@@ -8,7 +8,6 @@ D, HEADS, DH, FFN = 384, 12, 32, 1536
 TOKENS, CORES, ROWS = 256, 32, 8
 PACKET, ELEMENT = 4096, 8192
 OUT = 12 * 576                 # a core's output packet (bert_design.OSZ)
-SCORE_LOG2 = F32(.1767766952966369 * 1.4426950408889634)
 
 GGUF_TOP = {
     'token_embd.weight': 'word', 'position_embd.weight': 'position', 'token_types.weight': 'type',
@@ -90,8 +89,8 @@ class Linear:
 
     def __call__(self, hi, lo, e):
         """The projection of quant16's codes, [T, N] fp32 (bert_fused.h project)."""
-        w = self.codes.astype(np.int64).T
-        ah, al = hi.astype(np.int64) @ w, lo.astype(np.int64) @ w
+        w = self.codes.astype(np.float64).T        # float64 holds these integer sums exactly
+        ah, al = hi.astype(np.float64) @ w, lo.astype(np.float64) @ w
         assert max(np.abs(ah).max(), np.abs(al).max()) < 1 << 22
         s = np.ldexp(F32(1), e)[:, None].astype(F32)
         u = ((ah * (s * F32(256))).astype(F32) + (al * s).astype(F32)).astype(F32)
@@ -225,8 +224,9 @@ class Model:
         out = np.zeros((tokens, D), F32)
         for h in range(HEADS):
             sl = slice(h * DH, (h + 1) * DH)
-            kh = bf16(SCORE_LOG2)
-            qs = bfp((q[:, sl] * kh).astype(F32) + q[:, sl] * bf16(SCORE_LOG2 - kh))
+            scale = F32(1.4426950408889634 / np.sqrt(DH))   # the score scale and log2(e), as kScoreLog2
+            kh = bf16(scale)
+            qs = bfp((q[:, sl] * kh).astype(F32) + q[:, sl] * bf16(scale - kh))
             kb = bfp(k[:, sl])                                              # blocks: a token's 8 dims
             vb = bfp(v[:, sl].reshape(-1, ROWS, DH).transpose(0, 2, 1))     # blocks: a core's 8 tokens of a dim
             vb = vb.transpose(0, 2, 1).reshape(tokens, DH)
