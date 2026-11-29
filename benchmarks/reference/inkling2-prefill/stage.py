@@ -253,7 +253,7 @@ def instrument_npu_overlap(npu):
     for line, stage, condition in (
         ('        lane.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, slots * a_bytes, 0);', 'activation_sync', 'true'),
         ('            lane.instruction.sync(XCL_BO_SYNC_BO_TO_DEVICE);', 'instruction_sync', 'true'),
-        ('        if (poll_us_) poll_for(flight.run, &lane, std::chrono::steady_clock::now(), false, false);\n'
+        ('        if (poll_us_) poll_for(flight.run, &lane, std::chrono::steady_clock::now(), true, false);\n'
          '        const auto state = flight.run.wait(timeout_);', 'wait', 'lane.expert'),
         ('        const bool finite = lane.int_sums || lane.bfp || all_finite(result, lane.floats);', 'finite_scan', 'lane.expert'),
     ):

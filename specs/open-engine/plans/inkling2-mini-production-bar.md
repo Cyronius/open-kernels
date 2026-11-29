@@ -7315,8 +7315,8 @@ Prefill launches are also met awake, as decode's are (`poll_for`). Two findings 
 and Peano's pipeliner limits raised with `-mllvm -pipeliner-max-mii=100 -mllvm -pipeliner-ii-search-range=20`): the
 compiler's report gives 1,200 bundles a frame for the conversion against 1,315. On the device with a GPU job
 running the expert flight did not move (`gates/min-i2`: 1,811 and 1,808 ms against 1,826 and 1,801; the same bits).
-Not in the tree; the change is `.plans/inkling2-tools/conv-ahead.diff` for a quiet A/B. A restructured multiply
-gave 83 bundles against 87 and was reverted.
+It went into the tree after its quiet run (below). A restructured multiply gave 83 bundles against 87 and was
+reverted.
 
 **Gates for the above** (engine `4a66b21`, `bundle-i1`): with `INKLING2_TEST_Q8_EXPERTS=1` the prefill logits and 24
 decode rows are the bits of the installed engine and `bundle-g7`, on the profiling bridge and on the release bridge
@@ -7359,8 +7359,8 @@ and the full-attention layers up to 1,152 keys.
 **Host threads bound while the machine is quiet.** With every thread bound to a core a quiet 1K prefill had taken
 2,461 ms against 2,585 (one run each, `gates/quiet-g7-aff`; the loop controllers 137 ms against 221), and binding
 under load was the worry. `place_host_threads` now binds the team's threads but the first to a core each when the
-other work on the machine, measured once a second as the processors' busy time less the process's own, is under an
-eighth of the cores, and releases them above that. `INKLING2_TEST_NO_THREAD_SPREAD=1` never binds;
+other work on the machine, measured once a second as the processors' busy time less the process's own, is under a
+quarter of the cores, and releases them above that. `INKLING2_TEST_NO_THREAD_SPREAD=1` never binds;
 `INKLING2_TEST_THREAD_SPREAD=1` always does (with a GPU job running, forced binding measured the same as none:
 3,830 and 3,866 ms a 1K prefill against 3,866 and 3,915, the same bits).
 
@@ -7383,6 +7383,69 @@ This one costs something that can be measured: about 7% more KL on decode rows a
 in 65 that differ from F16's. It is on by default under the user's allowance, and it is the first thing to turn
 off if the quality matters more than the last 3-4% of decode: the switch above, or leaving the stream out of the
 bundle.
+
+**Quiet machine, 17:00** (`bench/dev-19.json`, Phlegm `3125dd2`, engine `b875460`, `bundle-k1`; the GPU held idle
+and the NPU and build reserved, 0.4-1.1 processors of other sessions' CPU work, load average about 3; three samples
+a length; `gates/quiet-19.log`):
+
+| Input tokens | Prefill tok/s (min-max) | Decode tok/s (min-max) | First token ms |
+| ---: | ---: | ---: | ---: |
+| 512 | 340.5 (338.0-343.0) | 11.33 (11.31-11.34) | 1,504 |
+| 1,024 | 424.4 (423.3-424.8) | 11.02 (11.01-11.04) | 2,413 |
+| 2,048 | 460.1 (457.2-460.7) | 10.73 (10.70-10.77) | 4,452 |
+| 4,096 | 479.9 (479.6-479.9) | 10.54 (10.54-10.56) | 8,535 |
+
+At 1K prefill is 89.9% of Artlite's 472 tok/s and decode 95.9% of its 11.5 (85.4% each in `dev-18`). With the gate
+kept Q8_0 (`dev-20.json`, `INKLING2_TEST_Q8_GATE=1`): 420.8 tok/s and 10.68 tok/s at 1K, 92.9% for decode.
+
+Alternating runs in the same slot (profiling bridge, warm 1K prefill and 24 decode rows, two rounds, the lower of
+each; `gates/min-q19`, `min-q19b`):
+
+| Arm | 1K prefill ms | Decode ms a token |
+| --- | ---: | ---: |
+| Engine and bundle of `dev-18` | 2,551 | 100.3 |
+| New engine, `bundle-k1` | 2,332 | 89.2 |
+| Gate kept Q8_0 | 2,351 | 91.8 |
+| Threads never bound | 2,400 | 89.6 |
+| Attention and output in two launches | 2,337 | 92.8 |
+| One prefill launch in flight (one round) | 2,486 | 89.5 |
+| Expert conversion a step ahead (one round) | 2,317 | 89.4 |
+
+So on a quiet machine the merged launch is worth 3.6 ms a token (about 75 us a launch saved, where the loaded
+machine showed 9-10 ms), the IQ4_NL gate 2.6 ms, the late experts, the bias lines and the operand copies about 5 ms
+together; queueing prefill launches 154 ms a 1K prompt, binding the threads 68 ms, the conversion a step ahead 15 ms.
+
+Two things the slot showed that were wrong:
+
+- **The bench did not get the binding.** Its 1K prefill (2,413 ms) is the unbound arm's. `phlegm bench` hashes the
+  model on a core beside the engine, and with the rest of the machine's work the other share sat at the
+  threshold, an eighth of the cores (the report under a GPU job reads 1.7-2.1 processors). The threshold is now a
+  quarter of the cores. `INKLING2_TEST_THREAD_REPORT=1` prints each look.
+- **Polling had made the prefill dense stages slower**: output projections 121 ms against 95 in the engine of
+  `dev-18`, which waited for those launches blocked, and input projections 263 against 253. The estimate of a
+  stream's launch time went up by a margin whenever a launch ran long (a visit's first does) and came back by an
+  eighth of the margin a launch, because a launch found already done was averaged in at the time it was found; in
+  between, every launch was met late. Now a launch found done at the first look takes the next nap a whole margin
+  earlier, a late one moves it a margin later, and the thread polls four margins past the estimate before it falls
+  back to the blocking wait. With a GPU job running (`gates/min-l1b`, `min-l2`): decode 158.6 and 159.1 ms a token
+  before, 149.1 and 152.1 with the estimate, 146.3 and 147.4 with the longer poll as well; the same bits. A margin
+  of 400 us and no nap at all were compared once on a machine that had become busier (load average 13) and showed
+  nothing (`gates/min-l3`).
+
+The expert conversion a step ahead is now in the tree (`grouped_expert_bfp.cc EXPERT_CONV_AHEAD`, the IQ4_NL
+two-frame streams; `bundle-l1`): 15 ms in its one quiet run, the same bits.
+
+**The team awake for prefill launches, while the machine is quiet.** The quiet runs of the morning
+(`gates/phaseH1.log`, the engine of `dev-18`) had one more arm: `OMP_WAIT_POLICY=ACTIVE` took a 1K prefill from
+2,584 to 2,390 ms, more than binding (2,461) or 32 threads (2,520), and `GOMP_SPINCOUNT=30000` gave 2,515. With a
+GPU job running the same settings had made prefill slower (2026-11-28: the launches' waits grow), and an active
+team burns every core for as long as the process lives, so neither is a setting to ship. What they buy on a quiet
+machine is a team whose cores have not gone idle when a launch lands, and the engine can have that for the launches
+alone: while the look that binds the threads finds the machine quiet (`host_quiet`), the team polls along with the
+launching thread, from 400 us before a dense or near-attention launch is due and for the whole wait of an expert
+leg (`poll_for`, `settle`). It was a test switch before and stalled an oversubscribed machine; the guard is what is
+new. With the machine busy (load average 8-13) forcing it on measured the same as the guard's off (`gates/min-l4`:
+3,718 against 3,682 ms, the same bits). Its quiet measurement is still to come.
 
 ## Rebuild the v11 kernel bundle
 

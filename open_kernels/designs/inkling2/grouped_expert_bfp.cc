@@ -72,6 +72,12 @@ alignas(64) int8_t exponent[outputs];
 #ifndef EXPERT_CONV_ABL
 #define EXPERT_CONV_ABL 0
 #endif
+// The IQ4_NL stream fetches a step's codes one step ahead, two sub-tiles a step (compact_decode.py): with the
+// pipeliner's limits raised there, a sub-tile takes 20 bundles where four a step took 23.75 (a frame's conversion
+// 1,200 bundles for 1,315). The Q8_0 stream, whose codes are plain loads, is faster as it was (737 against 898).
+#ifndef EXPERT_CONV_AHEAD
+#define EXPERT_CONV_AHEAD 0
+#endif
 
 __attribute__((noinline)) void convert(const uint8_t* __restrict weights, const int16_t* lut0, const int16_t* lut1,
                                        uint8_t* __restrict into) {
@@ -121,26 +127,49 @@ __attribute__((noinline)) void convert(const uint8_t* __restrict weights, const 
     // EXPERT_CONV_GROUP sub-tiles a step, in the order of the stream (output pair, input octet, side), and each
     // stage for all of them before the next: the lookup, the scale multiply and the transpose use different
     // rounding and unpack modes, and a step changes mode once a stage instead of once a sub-tile.
-    static_assert(EXPERT_CONV_GROUP == 2 || EXPERT_CONV_GROUP == 4 || EXPERT_CONV_GROUP == 8);
+    static_assert(EXPERT_CONV_GROUP == 1 || EXPERT_CONV_GROUP == 2 || EXPERT_CONV_GROUP == 4 || EXPERT_CONV_GROUP == 8);
     constexpr unsigned steps = outputs / 8 * (inputs / 8) / EXPERT_CONV_GROUP;
+    // Sub-tile n of the frame: pair n / 8, input octet (n / 2) % 4, side n % 2.
+    const auto column = [](unsigned n) { return 2 * (n / 8) + n % 2; };
+    const auto fetch = [&](unsigned n) {
+        const unsigned index = column(n) * (inputs / 8) + (n / 2) % 4;
+#if IQ4_WEIGHTS && !(EXPERT_CONV_ABL & 2)
+        return lookup(codes + index * 32);
+#elif IQ4_WEIGHTS
+        return aie::load_v<64>(reinterpret_cast<const int8_t*>(codes) + index * 32);
+#else
+        return aie::load_v<64>(reinterpret_cast<const int8_t*>(codes) + index * 64);
+#endif
+    };
+#if EXPERT_CONV_AHEAD
+    // The codes of step s + 1 are fetched in step s, beside the multiply, transpose and store of step s: the
+    // table reads of a step keep both load ports for most of it, and nothing of the step's own waits on them.
+    // The last step fetches its own codes again.
+    aie::vector<int8_t, 64> ahead[EXPERT_CONV_GROUP];
+#pragma clang loop unroll(full)
+    for (unsigned g = 0; g < EXPERT_CONV_GROUP; ++g) ahead[g] = fetch(g);
+#endif
     AIE_LOOP_MIN_ITERATION_COUNT(6)
     for (unsigned step = 0; step < steps; ++step) {
         aie::vector<int8_t, 64> v[EXPERT_CONV_GROUP];
         unsigned cols[EXPERT_CONV_GROUP];
 #pragma clang loop unroll(full)
         for (unsigned g = 0; g < EXPERT_CONV_GROUP; ++g) {
-            // Sub-tile n of the frame: pair n / 8, input octet (n / 2) % 4, side n % 2.
             const unsigned n = step * EXPERT_CONV_GROUP + g;
-            const unsigned col = 2 * (n / 8) + n % 2, index = col * (inputs / 8) + (n / 2) % 4;
-            cols[g] = col;
-#if IQ4_WEIGHTS && !(EXPERT_CONV_ABL & 2)
-            v[g] = lookup(codes + index * 32);
-#elif IQ4_WEIGHTS
-            v[g] = aie::load_v<64>(reinterpret_cast<const int8_t*>(codes) + index * 32);
+            cols[g] = column(n);
+#if EXPERT_CONV_AHEAD
+            v[g] = ahead[g];
 #else
-            v[g] = aie::load_v<64>(reinterpret_cast<const int8_t*>(codes) + index * 64);
+            v[g] = fetch(n);
 #endif
         }
+#if EXPERT_CONV_AHEAD
+        {
+            const unsigned next = step + 1 < steps ? step + 1 : step;
+#pragma clang loop unroll(full)
+            for (unsigned g = 0; g < EXPERT_CONV_GROUP; ++g) ahead[g] = fetch(next * EXPERT_CONV_GROUP + g);
+        }
+#endif
 #if !(EXPERT_CONV_ABL & 4)
 #pragma clang loop unroll(full)
         for (unsigned g = 0; g < EXPERT_CONV_GROUP; ++g) {

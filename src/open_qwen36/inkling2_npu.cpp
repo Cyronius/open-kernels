@@ -2078,9 +2078,13 @@ std::vector<uint8_t> requantized_q8_rows(const uint8_t* source, size_t rows, siz
 //
 // A bound thread cannot leave a busy core, so the binding follows the machine. Called at the start of a visit,
 // this looks at most once a second: the processors' busy time since the last look, less this process's own, is
-// the other work's share. Below an eighth of the cores the team is bound; above it the threads go back to the
+// the other work's share. Below a quarter of the cores the team is bound; above it the threads go back to the
 // scheduler. A look more than ten seconds after the last one only starts a new interval.
-// Test-only: INKLING2_TEST_NO_THREAD_SPREAD=1 never binds; INKLING2_TEST_THREAD_SPREAD=1 binds whatever the load.
+// Test-only: INKLING2_TEST_NO_THREAD_SPREAD=1 never binds; INKLING2_TEST_THREAD_SPREAD=1 binds whatever the load;
+// INKLING2_TEST_THREAD_REPORT=1 prints each look's share of other work and what it decided.
+// Whether the last look found the machine quiet (the team is then bound). The launch waits read it (poll_for).
+std::atomic<bool> host_quiet{false};
+
 void place_host_threads() {
 #if defined(__linux__) && defined(_OPENMP)
     static const bool never = std::getenv("INKLING2_TEST_NO_THREAD_SPREAD") != nullptr;
@@ -2156,7 +2160,13 @@ void place_host_threads() {
         if (state.sampled && seconds < 10.0 && seconds >= 1.0 && ticks > 0) {
             const double others = (static_cast<double>(busy - state.busy) - static_cast<double>(own - state.own)) /
                                   (ticks * seconds);
-            bind = others < static_cast<double>(state.cores.size()) / 8;
+            // A quarter of the cores: `phlegm bench` hashes the model on one core beside this process, and with
+            // a GPU job's two or three busy processors binding measured the same as not binding.
+            bind = others < static_cast<double>(state.cores.size()) / 4;
+            static const bool report = std::getenv("INKLING2_TEST_THREAD_REPORT") != nullptr;
+            if (report)
+                std::fprintf(stderr, "inkling_threads others=%.2f seconds=%.2f bind=%d bound=%d\n", others, seconds, bind,
+                             state.bound);
         }
         if (seconds >= 1.0 || !state.sampled) {
             state.busy = busy;
@@ -2172,6 +2182,7 @@ void place_host_threads() {
     if (bind == state.bound && team == state.team) return;
     state.bound = bind;
     state.team = team;
+    host_quiet.store(bind, std::memory_order_relaxed);
     const auto* cores = &state.cores;
     const auto* allowed = &state.allowed;
 #pragma omp parallel
@@ -4550,10 +4561,11 @@ private:
     // A stream's usual launch time in microseconds, by its instruction buffer.
     std::vector<std::pair<const void*, float>> usual_us_;
 
-    // `key` names the stream (its usual duration is kept by it). `team`: the host's team of threads polls along
-    // from team_lead_us before the launch is due, so that the loops that follow the launch start on cores that are
-    // awake (prefill blocks; see team_lead_us). `steady` false: the stream's launches differ in length (the expert
-    // legs, whose slots empty through a visit), so there is no nap and the thread polls from the start.
+    // `key` names the stream (its usual duration is kept by it). `team`: while the machine is quiet the host's
+    // team of threads polls along from team_lead_us before the launch is due, so that the loops that follow the
+    // launch start on cores that are awake (prefill blocks; see team_lead_us). `steady` false: the stream's
+    // launches differ in length (the expert legs, whose slots empty through a visit), so there is no nap and the
+    // thread, and the team with it, polls from the start.
     void poll_for(const xrt::run& run, const void* key, std::chrono::steady_clock::time_point started,
                   bool team = false, bool steady = true) {
         auto entry = std::find_if(usual_us_.begin(), usual_us_.end(), [key](const auto& e) { return e.first == key; });
@@ -4566,7 +4578,8 @@ private:
         };
         const float margin = static_cast<float>(poll_us_);
 #ifdef _OPENMP
-        team = team && team_lead_us > 0 && !omp_in_parallel() && omp_get_max_threads() > 1;
+        team = team && team_lead_us > 0 && host_quiet.load(std::memory_order_relaxed) && !omp_in_parallel() &&
+               omp_get_max_threads() > 1;
 #else
         team = false;
 #endif
@@ -4575,27 +4588,33 @@ private:
             const float nap = entry->second - lead - elapsed();
             if (nap > 50.0f) std::this_thread::sleep_for(std::chrono::microseconds(static_cast<long>(nap)));
         }
-        // Poll up to the usual time and the margin again; a launch that takes longer falls back to the wait.
-        const float until = steady ? std::max(entry->second, margin) + margin : unsteady_poll_us;
+        // Poll up to the usual time and four margins more; a launch that takes longer falls back to the wait,
+        // whose wake-up comes after the launch.
+        const float until = steady ? std::max(entry->second, margin) + 4 * margin : unsteady_poll_us;
         const auto poll = [&] {
-            // A launch that had landed before the first look says only that it took no longer than that: it may
-            // shorten the next nap (the nap was too long) and never lengthens it (the host was busy past its end).
+            // A launch seen in flight gives its length. One that had landed before the first look says only that
+            // the nap was too long, or the host busy past its end: the next nap ends a margin sooner, and the
+            // thread polls for longer instead. (Averaging the time of the first look in, as before, took the nap
+            // back by an eighth of the margin a launch: after a visit's first launch of a prefill dense stream,
+            // which is longer and lengthens the estimate, the visit's other launches were each met late, 26 ms of
+            // a quiet 1K prefill's output projections.)
             bool seen_flying = false;
             for (;;) {
                 const auto state = run.state();
                 if (state != ERT_CMD_STATE_NEW && state != ERT_CMD_STATE_QUEUED && state != ERT_CMD_STATE_RUNNING &&
                     state != ERT_CMD_STATE_SUBMITTED) {
                     const float took = elapsed();
-                    if (seen_flying || took < entry->second)
-                        entry->second = entry->second ? 0.875f * entry->second + 0.125f * took : took;
+                    if (!entry->second) entry->second = took;
+                    else if (seen_flying) entry->second = 0.875f * entry->second + 0.125f * took;
+                    else entry->second = std::max(0.0f, std::min(entry->second, took) - margin);
                     return;
                 }
                 seen_flying = true;
                 if (elapsed() > until) break;
                 for (int i = 0; i < 8; ++i) _mm_pause();
             }
-            // Late: the next launches of this stream start polling later.
-            entry->second = std::max(entry->second, elapsed());
+            // Late: the next launches of this stream start polling a margin later.
+            entry->second += margin;
         };
         if (!team) {
             poll();
@@ -4615,16 +4634,18 @@ private:
 #endif
     }
 
-    // Test-only, 0 (off) unless INKLING2_TEST_TEAM_LEAD_US=<microseconds> is set. A prefill block's launch is
-    // followed by loops over its rows on every thread, and with OMP_WAIT_POLICY=PASSIVE (what Phlegm sets) the
-    // team sleeps through the launch: its cores then leave an idle state first (up to 350 us for the deepest one
-    // of a Ryzen AI Max) and the loop starts late. Waking the team this long before the launch is due costs each
-    // thread that long a spin for a launch. The region that keeps the team awake ends only when every thread has
-    // run, so with the machine oversubscribed it stalls the launch thread (a 1K prefill 30 s against 9.5): not a
-    // default without a guard for that.
+    // A prefill launch is followed by loops over its rows on every thread, and with OMP_WAIT_POLICY=PASSIVE (what
+    // Phlegm sets) the team sleeps through the launch: its cores then leave an idle state first (up to 350 us for
+    // the deepest one of a Ryzen AI Max) and the loops start late. While the machine is quiet (host_quiet, the
+    // look that binds the team) the team is woken this long before a launch is due, or for the whole wait of a
+    // launch of no steady length, and polls along until it lands. On a quiet machine OMP_WAIT_POLICY=ACTIVE, which
+    // keeps the team awake everywhere and all the time, took a 1K prefill from 2,584 to 2,390 ms. The region that
+    // keeps the team awake ends only when every thread has run, so with the machine oversubscribed it stalls the
+    // launch thread (a 1K prefill 30 s against 9.5): hence only while quiet.
+    // Test-only: INKLING2_TEST_TEAM_LEAD_US=<microseconds> sets the lead, 0 leaves the team asleep.
     static inline const float team_lead_us = [] {
         const char* text = std::getenv("INKLING2_TEST_TEAM_LEAD_US");
-        return text ? std::max(0.0f, static_cast<float>(std::atof(text))) : 0.0f;
+        return text ? std::max(0.0f, static_cast<float>(std::atof(text))) : 400.0f;
     }();
     // How long a launch of no steady length is polled before the blocking wait.
     static constexpr float unsteady_poll_us = 3000.0f;
@@ -4861,8 +4882,9 @@ private:
         overlap_flights_.pop_front();
         auto& lane = *flight.lane;
         failed_ = true;
-        // An expert leg's launches shorten through a visit, so the thread polls from here.
-        if (poll_us_) poll_for(flight.run, &lane, std::chrono::steady_clock::now(), false, false);
+        // An expert leg's launches shorten through a visit, so the thread polls from here, and the team with it
+        // while the machine is quiet: the leg's rows are finished on every thread when it lands.
+        if (poll_us_) poll_for(flight.run, &lane, std::chrono::steady_clock::now(), true, false);
         const auto state = flight.run.wait(timeout_);
         if (state != ERT_CMD_STATE_COMPLETED) {
             if (state == ERT_CMD_STATE_TIMEOUT) flight.run.abort();

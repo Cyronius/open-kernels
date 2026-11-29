@@ -102,7 +102,14 @@ def compact_decode(w: In, x: In, y: Out, *,
                                                   # The slot's rows end marked in its A tiles (grouped_expert_bfp.cc).
                                                   f"-DEXPERT_ROW_MARK={int(pass_frames > 1 and os.environ.get('INKLING2_EXPERT_ROW_MARK', '1') == '1')}"] +
                                                  ([f"-DEXPERT_BFP_SKIP={os.environ['INKLING2_EXPERT_BFP_SKIP']}"]
-                                                  if os.environ.get("INKLING2_EXPERT_BFP_SKIP") else []))
+                                                  if os.environ.get("INKLING2_EXPERT_BFP_SKIP") else []) +
+                                                 # The IQ4_NL conversion a step ahead (grouped_expert_bfp.cc): the
+                                                 # pipeliner refuses a loop whose floor is above 27 bundles and
+                                                 # looks 10 above the floor; this loop's floor is 30.
+                                                 (["-DEXPERT_CONV_AHEAD=1", "-DEXPERT_CONV_GROUP=2", "-mllvm",
+                                                   "-pipeliner-max-mii=100", "-mllvm", "-pipeliner-ii-search-range=20"]
+                                                  if iq4 and pass_frames > 1 and os.environ.get("INKLING2_EXPERT_CONV_AHEAD", "1") == "1"
+                                                  else []))
     multiply = (Kernel("inkling_expert_bfp_mm", project.object_file_name, [a_ty, c_ty, np.int32])
                 if bfp and pass_frames > 1 else None)
     situ = Kernel("inkling_grouped_situ", project.object_file_name, [c_ty, c_ty, c_ty])

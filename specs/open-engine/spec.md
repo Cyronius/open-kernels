@@ -6506,9 +6506,17 @@ pack the same values as Q8_0 blocks (`requantized_q8_rows`). The bits change whe
 
 The host's team is bound to cores while the machine is quiet (`place_host_threads`, Linux): every thread but the
 first on a core of its own, both hardware threads, when the other work on the machine (the processors' busy time
-less the process's own, looked at once a second at the start of a visit) is under an eighth of the cores, and
+less the process's own, looked at once a second at the start of a visit) is under a quarter of the cores, and
 released to the scheduler above that. `INKLING2_TEST_NO_THREAD_SPREAD=1` never binds;
-`INKLING2_TEST_THREAD_SPREAD=1` always does.
+`INKLING2_TEST_THREAD_SPREAD=1` always does. While the team is bound, a prefill launch's wait also keeps it awake:
+the team polls along with the launching thread from 400 us before a dense or near-attention launch is due, and
+for the whole wait of an expert leg, so that the loops over the launch's rows start on cores that have not gone
+idle (`poll_for`; `INKLING2_TEST_TEAM_LEAD_US=0` leaves the team asleep).
+
+A launch is met awake (`INKLING2_POLL_US`, 100 us on Linux): the thread naps until the stream's usual length less
+the margin and then polls the command's state, for up to four margins past the usual length before it falls back
+to the blocking wait. The usual length is an average of the launches seen in flight; a launch found already done
+at the first look moves the next nap a margin earlier, and one that outlasts the poll moves it a margin later.
 
 **Acceptance criteria:** A contiguous prompt and a prompt split across block boundaries preserve the committed
 visit state and match the reference within the measured route tolerances. Report host stages and device timings
