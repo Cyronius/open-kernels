@@ -7364,6 +7364,26 @@ eighth of the cores, and releases them above that. `INKLING2_TEST_NO_THREAD_SPRE
 `INKLING2_TEST_THREAD_SPREAD=1` always does (with a GPU job running, forced binding measured the same as none:
 3,830 and 3,866 ms a 1K prefill against 3,866 and 3,915, the same bits).
 
+**The attention gate as IQ4_NL.** The cheapest of the dense groups in the table above. A decode row's fused input
+projection has 90 output tiles on eight columns, and a column's four cores are fed in step, so a format is a
+column's: `singleton-fused-gate4.bin` (`shared_decode.py iq4_columns`) puts the gate's 32 tiles on three IQ4_NL
+columns and the other 58 on five Q8_0 columns, 18.9 MB a launch where the stream had 22.9. The image is unchanged
+(its cores already run both formats; the control word says which), so this is one more instruction stream, the
+placement and packing in the engine (`shared_dense::Shape::iq4_columns`), and the same values for the prefill
+routes, which read Q8_0 rows (`requantized_q8_rows`).
+
+| IQ4_NL gate against the Q8_0 gate (`bundle-k1`, bridge `k1`, GPU job running) | |
+| --- | --- |
+| Decode (`gates/min-k1a`) | 125.5 ms a token against 128.8 |
+| KL against llama.cpp F16 (`gates/kl-gate4`) | prefill row 0.01866 against 0.01703; 64 decode rows mean 0.01204 against 0.01120, median 0.00491 against 0.00487; top token 62 of 65 against 65 of 65 (the three flips are 0.03, 0.12 and 0.52 nats apart in F16) |
+| With `INKLING2_TEST_Q8_GATE=1`, `INKLING2_TEST_NO_MERGED_ATTENTION=1` and `INKLING2_TEST_Q8_EXPERTS=1` | prefill logits and 24 decode rows are the installed engine's bits |
+| Partial accept (`gates/accept-k1`) | merge off: 30 of 30 exact; merge on: 15 of 15 against the trial, 56 of 60 top tokens against the verify pass |
+
+This one costs something that can be measured: about 7% more KL on decode rows and two or three more top tokens
+in 65 that differ from F16's. It is on by default under the user's allowance, and it is the first thing to turn
+off if the quality matters more than the last 3-4% of decode: the switch above, or leaving the stream out of the
+bundle.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools

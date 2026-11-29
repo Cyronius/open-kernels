@@ -358,8 +358,11 @@ struct SingletonStream {
         : shape(role) {
         const auto words = read_stream(path);
         shape.one_input = shared_dense::one_input_stream(words);
-        shape.used = shared_dense::check_stream(words, {shape.weight_bytes(), shape.input_bytes(), shape.output_bytes()},
-                                                shape.last_bands, shape.bands, shape.one_input);
+        if (shape.iq4_columns)
+            shared_dense::check_mixed_stream(words, shape);
+        else
+            shape.used = shared_dense::check_stream(words, {shape.weight_bytes(), shape.input_bytes(), shape.output_bytes()},
+                                                    shape.last_bands, shape.bands, shape.one_input);
         count = words.size();
         instruction = xrt::bo(device, count * sizeof(uint32_t), xrt::bo::flags::cacheable, group);
         std::memcpy(instruction.map<void*>(), words.data(), count * sizeof(uint32_t));
@@ -439,14 +442,29 @@ struct SingletonDecode {
             }
             contract["dense_last_bands"] = *last;
         }
+        // The fused input with the attention gate's rows as IQ4_NL on its last columns (Shape::iq4_columns).
+        // Test-only: INKLING2_TEST_Q8_GATE=1 keeps the Q8_0 stream and the file's gate.
+        size_t gate_columns = 0;
+        if (const auto found = manifest.find("fused_iq4_gate"); found != manifest.end()) {
+            gate_columns = found->value("columns", size_t{0});
+            if (!found->is_object() || found->size() != 2 || !gate_columns || gate_columns >= shared_dense::columns)
+                fail("invalid IQ4_NL gate stream");
+            contract["fused_iq4_gate"] = {{"stream", "singleton-fused-gate4.bin"}, {"columns", gate_columns}};
+        }
         if (contract != manifest) fail("invalid Inkling 2 singleton decode manifest");
+        iq4_gate = gate_columns && !std::getenv("INKLING2_TEST_Q8_GATE");
 
         const xrt::xclbin image((root / "singleton-decode.xclbin").string());
         context = xrt::hw_context(device, device.register_xclbin(image));
         kernel = xrt::kernel(context, "MLIR_AIE");
         const auto group = kernel.group_id(1);
         dense.reserve(2);
-        dense.emplace_back(device, group, root / "singleton-fused.bin", fused_shape);
+        if (iq4_gate) {
+            fused_shape.iq4_columns = gate_columns;
+            dense.emplace_back(device, group, root / "singleton-fused-gate4.bin", fused_shape);
+        } else {
+            dense.emplace_back(device, group, root / "singleton-fused.bin", fused_shape);
+        }
         dense.emplace_back(device, group, root / "singleton-output.bin", output_shape);
         if (moe) {
             fused.reserve(2);
@@ -469,6 +487,8 @@ struct SingletonDecode {
     size_t head_count = 0;
     // The chunk counts of the lined attention tiers, and of those that go on to the output projection.
     std::vector<size_t> lined_attention, merged_attention;
+    // The attention gate runs as IQ4_NL (manifest fused_iq4_gate): dense[0] is the stream with IQ4_NL columns.
+    bool iq4_gate = false;
 };
 
 namespace singleton_head {
@@ -2015,6 +2035,39 @@ struct RequantIq4 {
     }
 };
 
+// One table for the process.
+inline const RequantIq4& requant_iq4() {
+    static const RequantIq4 table;
+    return table;
+}
+
+void requant_q8_row(const uint8_t* q8, size_t blocks, uint8_t* iq4) { requant_iq4().row(q8, blocks, iq4); }
+
+// A Q8_0 tensor's rows with the values that its IQ4_NL requantization has, for a route that reads Q8_0 rows of a
+// tensor that decode runs as IQ4_NL: a block's 32 codes become the table values of its 4-bit codes and its scale
+// the requantized one.
+std::vector<uint8_t> requantized_q8_rows(const uint8_t* source, size_t rows, size_t blocks) {
+    std::vector<uint8_t> out(rows * blocks * 34);
+#pragma omp parallel
+    {
+        std::vector<uint8_t> coded(blocks * 18);
+#pragma omp for schedule(static)
+        for (long long r = 0; r < static_cast<long long>(rows); ++r) {
+            requant_q8_row(source + static_cast<size_t>(r) * blocks * 34, blocks, coded.data());
+            auto* row = out.data() + static_cast<size_t>(r) * blocks * 34;
+            for (size_t b = 0; b < blocks; ++b) {
+                std::memcpy(row + b * 34, coded.data() + b * 18, 2);
+                for (size_t i = 0; i < 16; ++i) {
+                    const uint8_t pair = coded[b * 18 + 2 + i];
+                    row[b * 34 + 2 + i] = static_cast<uint8_t>(RequantIq4::values[pair & 15]);
+                    row[b * 34 + 18 + i] = static_cast<uint8_t>(RequantIq4::values[pair >> 4]);
+                }
+            }
+        }
+    }
+    return out;
+}
+
 // Each thread of the host's team but the first on a processor core of its own (both of the core's hardware
 // threads) while the rest of the machine is quiet. A team that sleeps between loops (OMP_WAIT_POLICY=PASSIVE) is
 // otherwise put back wherever there is room when it wakes, and a thread that moves finds none of its rows or of
@@ -2830,6 +2883,21 @@ public:
         if (near_) near_->clear_encoded();
     }
 
+    // The attention gate runs as IQ4_NL: decode and verify rows read it on the fused stream's IQ4_NL columns
+    // (manifest singleton_decode fused_iq4_gate), and the prefill routes, which read Q8_0 rows, take the same
+    // values (requantized_q8_rows). 3.5 MB less of the 22.9 MB a decode row's input projection moves; llama.cpp
+    // with the gate requantized the same way is 0.0017 nats from itself. INKLING2_TEST_Q8_GATE=1 keeps Q8_0.
+    bool iq4_gate() const { return singleton_ && singleton_->iq4_gate; }
+
+    // The Q8_0 rows that a prefill route packs for `tensor`: the file's, or `swapped` filled with the gate's
+    // requantized values.
+    const uint8_t* dense_rows(const char* tensor, const uint8_t* source, size_t rows, size_t inputs,
+                              std::vector<uint8_t>& swapped) const {
+        if (!iq4_gate() || std::string_view(tensor) != "attn_gate") return source;
+        swapped = requantized_q8_rows(source, rows, inputs / 32);
+        return swapped.data();
+    }
+
     bool project_attention_inputs(const GgufFile& file, size_t layer, size_t rows,
                                   const std::array<const float*, 3>& inputs,
                                   const Inkling2AttentionProjections& out) override {
@@ -2841,9 +2909,10 @@ public:
         const Part gate{"attn_gate", q_width, out.gate}, rel{"attn_rel", heads * relative_dim, out.relative};
         const Part sink{"attn_sink_proj", heads, out.sinks};
         if (singleton_ && rows == 1) {
+            // The gate's rows are on the stream's IQ4_NL columns when the bundle has that stream (iq4_gate()).
             project_singleton(file, layer, 0, inputs, {
                 {q.tensor, q.outputs, 0, q.dst}, {k.tensor, k.outputs, 1, k.dst}, {v.tensor, v.outputs, 2, v.dst},
-                {gate.tensor, gate.outputs, 0, gate.dst}, {rel.tensor, rel.outputs, 0, rel.dst},
+                {gate.tensor, gate.outputs, 0, gate.dst, iq4_gate()}, {rel.tensor, rel.outputs, 0, rel.dst},
                 {sink.tensor, sink.outputs, 0, sink.dst},
             });
             return true;
@@ -2887,7 +2956,7 @@ public:
         using namespace attention_layout;
         project_singleton_rows(file, layer, 0, rows, input, {
             {"attn_q", q_width, 0, out.query}, {"attn_k", kv_width, 1, out.key}, {"attn_v", kv_width, 2, out.value},
-            {"attn_gate", q_width, 0, out.gate}, {"attn_rel", heads * relative_dim, 0, out.relative},
+            {"attn_gate", q_width, 0, out.gate, iq4_gate()}, {"attn_rel", heads * relative_dim, 0, out.relative},
             {"attn_sink_proj", heads, 0, out.sinks},
         });
         return true;
@@ -3540,7 +3609,7 @@ private:
         if (!weights) {
             const auto shape = singleton_->dense.at(role).shape;
             auto packed = xrt::ext::bo(device_, padded_bo(shape.weight_bytes()));
-            shared_dense::pack_dense(file, layer, shape, parts, packed.map<uint8_t*>());
+            shared_dense::pack_dense(file, layer, shape, parts, packed.map<uint8_t*>(), requant_q8_row);
             packed.sync(XCL_BO_SYNC_BO_TO_DEVICE, shape.weight_bytes(), 0);
             weights = std::move(packed);
         }
@@ -3568,16 +3637,10 @@ private:
     // independent (per-row activation scales and integer dots), so each token matches its one-row launch.
     void project_singleton_rows(const GgufFile& file, size_t layer, size_t role, size_t rows, const float* input,
                                 std::initializer_list<shared_dense::Part> parts) {
-        auto& weights = singleton_->weights.at(layer).at(role);
         const auto& stream = singleton_->dense.at(role);
         const auto shape = stream.shape;
         if (failed_) fail("the previous dispatch failed; recreate the projector");
-        if (!weights) {
-            auto packed = xrt::ext::bo(device_, padded_bo(shape.weight_bytes()));
-            shared_dense::pack_dense(file, layer, shape, parts, packed.map<uint8_t*>());
-            packed.sync(XCL_BO_SYNC_BO_TO_DEVICE, shape.weight_bytes(), 0);
-            weights = std::move(packed);
-        }
+        auto& weights = singleton_weights(file, layer, role, parts);
         shared_dense::pack_token_rows(shape, input, rows, input_.map<uint8_t*>());
         input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, shape.input_bytes(), 0);
         const auto* result = dispatch(singleton_->kernel, stream.instruction, stream.count, weights,
@@ -3621,6 +3684,8 @@ private:
                     tensor.dims != std::vector<uint64_t>{shape.inputs, part.outputs} ||
                     raw_bytes != part.outputs * row_bytes || part.outputs > shape.outputs - first)
                     fail("unsupported dense weight tensor " + name);
+                std::vector<uint8_t> swapped;
+                source = dense_rows(part.tensor, source, part.outputs, shape.inputs, swapped);
 #pragma omp parallel for schedule(static)
                 for (long long r = 0; r < static_cast<long long>(part.outputs); ++r) {
                     std::array<float, attention_layout::q_width> values;
@@ -3767,6 +3832,8 @@ private:
                     tensor.dims != std::vector<uint64_t>{shape.inputs, part.outputs} ||
                     bytes != part.outputs * row_bytes || part.outputs > shape.outputs - row)
                     fail("unsupported dense weight tensor " + name);
+                std::vector<uint8_t> swapped;
+                source = dense_rows(part.tensor, source, part.outputs, shape.inputs, swapped);
                 std::memcpy(raw.data() + row * row_bytes, source, bytes);
                 row += part.outputs;
             }
@@ -3896,7 +3963,7 @@ private:
         const uint8_t* plane = src + expert * stored_bytes;
         std::vector<uint8_t> requantized;
         if (iq4 && !stored_iq4) {
-            static const RequantIq4 requant;
+            const auto& requant = requant_iq4();
             const size_t blocks = cols / block_layout::tile_k;
             requantized.resize(block_layout::weight_bytes(true, width, cols));
 #pragma omp parallel for schedule(static)

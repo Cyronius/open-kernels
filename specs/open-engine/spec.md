@@ -6493,6 +6493,17 @@ verify rows are the same bits again; `INKLING2_TEST_MERGED_CHECK=1` runs both an
 worker's control word is unpacked with masks (a remainder was a call into the runtime's division, 160 bytes of an
 image that has 116 bytes of program memory left with the gate in it).
 
+`singleton_decode.fused_iq4_gate` (`{"stream": "singleton-fused-gate4.bin", "columns": 3}`) names a fused input
+stream whose last columns read IQ4_NL records (`shared_decode.py` `iq4_columns`): the cores of those columns get the
+IQ4_NL flag in their control word, their stripes hold half the records, and the weight buffer is the Q8_0 columns'
+stripes followed by the IQ4_NL columns'. The reader then runs the attention gate as IQ4_NL: the gate's 32 output
+tiles go on the three IQ4_NL columns (the last with two bands, as in the Q8_0 stream) and the other parts' 58 tiles
+on the first five, band-major within each format (`shared_dense::Shape::iq4_columns`, `Part::iq4`), with the gate's
+rows requantized when a layer's weights are first packed (`RequantIq4`, as for the experts). A decode or verify
+row's input projection moves 18.9 MB where it moved 22.9. The prefill routes read Q8_0 rows, so for the gate they
+pack the same values as Q8_0 blocks (`requantized_q8_rows`). The bits change wherever the gate is read.
+`INKLING2_TEST_Q8_GATE=1` keeps the Q8_0 stream and the file's gate.
+
 The host's team is bound to cores while the machine is quiet (`place_host_threads`, Linux): every thread but the
 first on a core of its own, both hardware threads, when the other work on the machine (the processors' busy time
 less the process's own, looked at once a second at the start of a visit) is under an eighth of the cores, and

@@ -43,7 +43,7 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                   static: CompileTime[bool] = False, slots: CompileTime[int] = SLOTS,
                   last_bands: CompileTime[int] = 0, one_input: CompileTime[bool] = False,
                   lined: CompileTime[bool] = False, merged: CompileTime[int] = 0,
-                  source_hash: CompileTime[int] = 0):
+                  iq4_columns: CompileTime[int] = 0, source_hash: CompileTime[int] = 0):
     # `one_input`: a dense projection's columns all read the same activations (one token's, or the same rows of a
     # verify block), so they read one copy at offset 0 and the host packs and syncs it once.
     if one_input and (not singleton or not k or moe):
@@ -68,6 +68,12 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
     # `merged`: a lined attention tier that goes on, in the same launch, to the output projection of `merged`
     # inputs on `slots` columns. The head cores write the row's gated output as the projection's activation tiles
     # (gated_output.h), one frame of four tiles a head; the stream drains them and reads them back from DDR.
+    # `iq4_columns`: a Q8_0 dense projection whose last columns read IQ4_NL records (a part of its outputs
+    # requantized, shared_dense::Shape::iq4_columns): those columns' cores get the IQ4_NL flag, their stripes hold
+    # half the records, and the weight buffer has the Q8_0 columns' stripes first.
+    if iq4_columns and (not singleton or not k or moe or iq4 or slots != SLOTS or not 0 < iq4_columns < SLOTS
+                        or (k // TK) % 2):
+        raise ValueError("only a singleton Q8_0 dense projection on every column can have IQ4_NL columns")
     if merged and (not lined or not KV_KEY_BITS or chunks > GATED_CHUNKS or merged != SLOTS * GROUP * ACT_GROUP * TK):
         raise ValueError("a merged stream is a lined attention tier and the projection of every head's output")
     # A dense projection with fewer output tiles than the array has cores reads and drains `slots` columns: the
@@ -319,12 +325,22 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
     def column_bands(col):
         return last_bands if col == SLOTS - 1 else bands
 
+    # Column formats of a dense stream with IQ4_NL columns.
+    stripe4 = bands * (tiles // 2) * b_frame
+
+    def column_iq4(col):
+        return iq4 or col >= SLOTS - iq4_columns
+
+    def column_base(col):
+        first = SLOTS - iq4_columns
+        return col * b_bytes if col <= first else first * b_bytes + (col - first) * ROWS * stripe4
+
     def set_modes():
         for index, mode in enumerate(controls):
             count = tiles // ACT_GROUP if k else chunks
             if singleton:
                 mode[0] = pack_mode(int(not k), count, column_bands(index // ROWS) if k else read_bytes // a_frame,
-                                    2 * int(iq4), int(moe))
+                                    2 * int(column_iq4(index // ROWS)), int(moe))
             else:
                 mode[0] = int(not k)
                 mode[1] = count
@@ -361,7 +377,13 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                 a_tap = TensorAccessPattern((SLOTS, a_bytes), col * a_bytes, [1, blocks // inner, inner, 256],
                                             [0, inner * 256, 256, 1])
             a_prods[col].fill(second, tap=a_tap, group=group)
-            if k and col_bands != bands:
+            if iq4_columns:
+                # The column's stripes at its own base, with the records of its format.
+                col_records = tiles // 2 if column_iq4(col) else records
+                b_prods[col].fill(first, tap=TensorAccessPattern(
+                    (column_base(SLOTS),), column_base(col), [1, col_bands * col_records, ROWS, b_frame],
+                    [0, b_frame, bands * col_records * b_frame, 1]), group=group)
+            elif k and col_bands != bands:
                 # The column's first col_bands bands of each core row's stripe.
                 b_prods[col].fill(first, tap=TensorAccessPattern(
                     (SLOTS, b_bytes), col * b_bytes, [1, col_bands * records, ROWS, b_frame], [0, b_frame, stripe, 1]),
@@ -445,7 +467,8 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
         runtime = Runtime(fused_sequence, [byte_type(SLOTS * ROWS * up_stripe), byte_type(x_bytes),
                                            byte_type(SLOTS * b_bytes), float_type(out_elems), ap, bp, cp])
     else:
-        runtime = Runtime(sequence, [byte_type(SLOTS * b_bytes), byte_type((1 if one_input else SLOTS) * a_bytes),
+        runtime = Runtime(sequence, [byte_type(column_base(SLOTS) if iq4_columns else SLOTS * b_bytes),
+                                     byte_type((1 if one_input else SLOTS) * a_bytes),
                                      float_type(SLOTS * c_elems), ap, bp, cp])
     return Program(iron.get_current_device(), runtime, workers=workers).resolve_program()
 
@@ -464,6 +487,7 @@ SPECIALIZE = {
     "one_input": bool(int(os.environ.get("INKLING2_SHARED_ONE_INPUT", "0"))),
     "lined": bool(int(os.environ.get("INKLING2_SHARED_LINED", "0"))),
     "merged": int(os.environ.get("INKLING2_SHARED_MERGED", "0")),
+    "iq4_columns": int(os.environ.get("INKLING2_SHARED_IQ4_COLUMNS", "0")),
     "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + IQ4_NL_PAIRS.tobytes()
                                       + os.environ.get("INKLING2_SHARED_PAIR_LUT", "1").encode()
                                       + os.environ.get("INKLING2_SHARED_NULL", "").encode()

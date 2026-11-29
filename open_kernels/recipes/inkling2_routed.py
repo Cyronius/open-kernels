@@ -339,6 +339,9 @@ def main():
             names = (*STREAMS, *(FUSED_EXPERTS if args.fused_experts else ()), "fused", "output")
             singleton = {name: args.singleton_decode / f"singleton-{name}" for name in names}
             singleton.update({f"attention-{n}": root for n, root in tiers.items()})
+            # The fused input with the gate's rows as IQ4_NL (shared_decode.py iq4_columns), when the export built it.
+            if (args.singleton_decode / "singleton-fused-gate4" / "insts.bin").is_file():
+                singleton["fused-gate4"] = args.singleton_decode / "singleton-fused-gate4"
             if args.kv_format != "bf16":
                 singleton["static-attention"] = args.singleton_decode / "singleton-static-attention"
                 # Tiers for one decode row with its bias in the query records, when the export built them.
@@ -534,6 +537,8 @@ def main():
             "attention": {str(n): streams[f"attention-{n}"] for n in shared["iq4"]},
             "dense": {name: streams[name] for name in ("fused", "output")},
         }
+        if "fused-gate4" in singleton:
+            manifest["singleton_decode"]["fused_iq4_gate"] = {"stream": streams["fused-gate4"], "columns": 3}
         if args.fused_experts:
             manifest["singleton_decode"]["gate_up_order"] = GATE_UP_ORDER
             if not bfp_experts:
