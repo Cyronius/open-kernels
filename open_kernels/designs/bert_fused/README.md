@@ -8,9 +8,10 @@ four times the width and erf GELU; a core holds eight token rows. Width 384 take
 on 32 cores, widths 768 and 1024 take 128 tokens on 16 cores (see Wide). Longer inputs run as slots (see
 Slots).
 
-Two width-768 models with rotary positions and a gated FFN also run on the wide graph, for inputs to 512
-tokens (see Rotary positions and the gated FFN): nomic-embed-text-v1.5 (SiLU gate, mean pooling) and
-gte-multilingual-base (GELU gate, CLS pooling, sparse output). Their longer tiers stay on the GEMM route.
+Two width-768 models with rotary positions and a gated FFN also run on the wide graph (see Rotary
+positions and the gated FFN): gte-multilingual-base (GELU gate, CLS pooling, sparse output) for inputs to
+2,048 tokens, and nomic-embed-text-v1.5 (SiLU gate, mean pooling) for inputs to 512 tokens from its Q8_0
+GGUF or 1,024 from its F16 GGUF. Their longer tiers stay on the GEMM route.
 
 The host does tokenization, the embedding gather (word + position + type), pooling and the unit norm.
 Everything between runs on the cores: the input LayerNorm, all projections, the rotary rotation,
@@ -39,8 +40,8 @@ python open_kernels/designs/bert_fused/build.py --layers 12 --export DESIGN12   
 python open_kernels/designs/bert_fused/build.py --layers 12 --slots 2 --export DESIGN512   # to 512 tokens
 python open_kernels/designs/bert_fused/build.py --wide --layers 12 [--slots 2|4] --export DESIGN   # BGE-base
 python open_kernels/designs/bert_fused/build.py --wide --width 1024 --layers 24 [--slots 2|4] --export DESIGN   # BGE-large
-python open_kernels/designs/bert_fused/build.py --wide --rope --gate silu --layers 12 [--slots 2|4] --export DESIGN   # Nomic
-python open_kernels/designs/bert_fused/build.py --wide --rope --gate gelu --layers 12 [--slots 2|4] --export DESIGN   # GTE
+python open_kernels/designs/bert_fused/build.py --wide --rope --gate silu --layers 12 [--slots 2|4|8] --export DESIGN   # Nomic
+python open_kernels/designs/bert_fused/build.py --wide --rope --gate gelu --layers 12 [--slots 2|4|8|16] --export DESIGN   # GTE
 python open_kernels/designs/bert_fused/pack.py model.gguf PACKED            # needs gguf
 python open_kernels/designs/bert_fused/check.py --packed PACKED --cases cases.npz
 ```
@@ -49,8 +50,9 @@ The embedding worker selects this route when its design folder has `bert_fused/d
 `utilities/bert-embeddings/pack_gguf.py` then writes one `.npue` with the weight stream, the embedding
 tables and the vocabulary. Phlegm needs no option beyond `--embed-design DESIGN`. BGE-small uses the
 512-token graph as its full design and the 256-token graph as its short tier (`--embed-short-design`);
-both read one pack. Nomic and GTE use the 128-token graph as the short tier and the two slot graphs and
-the 2,048-token GEMM design as mid tiers (`--embed-mid-design A;B;C`); the fused tiers share one pack.
+both read one pack. Nomic and GTE use the 128-token graph as the short tier and the slot graphs as mid
+tiers (`--embed-mid-design A;B;C`): GTE to 16 slots, Nomic to 4 slots (8 from the F16 GGUF) and then the
+2,048-token GEMM design. The fused tiers share one pack.
 For GTE, `pack_gguf.py` gets the XLM-R tokenizer table from the packer tool (`pack-npue xlmr-table`).
 
 ## Dataflow
@@ -108,8 +110,14 @@ chunks, and differ from the width-384 kernels in these points:
 - The layer plan is a list of segments, not a table of steps (1,202 steps a layer).
 - The final states leave in the cores' own layout in two packets.
 
-`bert_wide_slots.py` runs two or four 128-token slots like `bert_slots.py`; both phases start with the
-input LayerNorm's pair, which acts in the first layer only. The weight stream is 113.5 MB for BGE-base.
+`bert_wide_slots.py` runs 2, 4, 8 or 16 slots of 128 tokens like `bert_slots.py`; both phases start with
+the input LayerNorm's pair, which acts in the first layer only. A core keeps only its own eight segment
+IDs, from the slot's control element. The keys' IDs come with the keys: a K/V place is 2,048 bytes, a
+head fills 1,152, and the host writes the place's eight segment IDs at byte 1,152 of every head's place
+once a dispatch. The K/V drains write only the heads, so the IDs stay for all layers. A table of all
+segment IDs (8 KB for 16 slots) does not fit beside the states. A K/V transfer is at most 256 element
+pairs. The weight stream is 113.5 MB for BGE-base. A slot graph sends each layer's weights once per slot
+and the K/V of all slots once per slot: 16 slots of Nomic or GTE move 7.3 GB a dispatch.
 
 Width 1024 (16 heads, 128 chunks) is the same graph with build options. Its weight packet fills the
 element pair, so each projection starts with a pair of all its biases (fp32) and scales (bf16). The core
@@ -141,7 +149,7 @@ stream is 151.2 MB. Nomic has no biases (zeros in the packets); GTE has none in 
 
 The rotary table, the parked chunks and the gate buffer are one `aux` buffer of 17,408 bytes in the north
 neighbour's memory, with the width-1024 cache first when that applies. Program size: 15,376 bytes
-(128 tokens), 15,664 (two slots), 15,648 (four slots) of 16,384.
+(128 tokens) and 15,520 (the slot graphs) of 16,384.
 
 ## Layouts and formats
 
@@ -192,6 +200,12 @@ Cosine of NPU vectors to the publisher FP32 model, weights from the Q8_0 GGUF:
 | nomic-embed-text-v1.5, F16 GGUF, four slots | 30 (19 to 502 tokens) | 0.99658 | 0.99751 | 44.1 ms |
 | gte-multilingual-base | 40 (13 to 128 tokens) | 0.99869 | 0.99922 | 8.5 ms |
 | gte-multilingual-base, four slots | 30 (13 to 509 tokens) | 0.99869 | 0.99914 | 43.9 ms |
+| gte-multilingual-base, eight slots | 12 (64 to 1,012 tokens) | 0.99889 | 0.99919 | 105.9 ms |
+| gte-multilingual-base, sixteen slots | 12 (64 to 2,016 tokens) | 0.99892 | 0.99914 | 286.7 ms |
+| nomic-embed-text-v1.5, eight slots | 14 (61 to 1,021 tokens) | 0.99497 | 0.99626 | 105.4 ms |
+| nomic-embed-text-v1.5, F16 GGUF, eight slots | 14 (61 to 1,021 tokens) | 0.99637 | 0.99725 | 106.1 ms |
+| nomic-embed-text-v1.5, sixteen slots | 12 (61 to 1,955 tokens) | 0.99355 | 0.99572 | 287.4 ms |
+| nomic-embed-text-v1.5, F16 GGUF, sixteen slots | 12 (61 to 1,955 tokens) | 0.99526 | 0.99688 | 287.0 ms |
 
 The NPU agrees with the CPU model at cosine 0.99996. The numerical model gave these mean cosines for
 MiniLM, one step at a time on 60 texts: int8 row weights 0.99946, int8 activations 0.99701, 16-bit
@@ -231,9 +245,10 @@ broadcast buffers 16,384, tables 4,788). The two-slot graph: program 14,304 byte
 
 ## Open
 
-- Nomic and GTE inputs over 512 tokens stay on the GEMM route. Sixteen slots (2,048 tokens) need a
-  smaller segment table (8 KB of int32 does not fit the neighbour memory) and a control element for more
-  than 1,008 segment IDs.
+- The 8,192-token tier of Nomic and GTE stays on the GEMM route: 64 slots would move about 58 GB a
+  dispatch (from the byte counts), which is slower than the GEMM tier.
+- Nomic's 2,048-token tier stays on the GEMM route: its int8 rows lose more at long inputs (table above),
+  and sixteen slots are only 1.2 times faster there.
 - An F16 GGUF of GTE: `convert_gte_gguf.py` writes Q8_0 only.
 - Weight rounding that uses calibration activations, for the models that are sensitive to int8 rows.
 - The stream holds 640 unused bytes a weight packet, and the K/V come back to all cores (2.4 MB a

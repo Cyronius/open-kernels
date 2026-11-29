@@ -10803,7 +10803,8 @@ A checkpoint with a supported family recipe can be derived, validated, built and
 A BERT embedding GGUF of width 384, 768 or 1024 (heads of 32 or 64, FFN of four times the width, Q8_0)
 runs all its layers in one NPU dispatch: 256 tokens a dispatch at width 384 and 128 at the larger widths,
 and longer inputs to 512 tokens as slots. The host does tokenization, the embedding gather, pooling and the unit norm.
-The width-768 graph also runs nomic-embed-text-v1.5 and gte-multilingual-base for inputs to 512 tokens:
+The width-768 graph also runs gte-multilingual-base for inputs to 2,048 tokens (16 slots) and
+nomic-embed-text-v1.5 for inputs to 512 tokens, or 1,024 from its F16 GGUF:
 rotary positions on Q and K from a table the host sends, and a gated FFN (SiLU or GELU gate). Their
 prompts, reduced dimensions and GTE's sparse output work as on the GEMM route, which keeps their longer
 tiers. The pack script accepts a Q8_0, F16 or F32 GGUF for this route. Design, formats and measurements: [bert_fused](../../open_kernels/designs/bert_fused/README.md).
@@ -10818,12 +10819,15 @@ Evidence: [the BERT audit](bert-embeddings-production-bar.md).
   `[token][8]`; high plus low is within 2^-15 of the value. A row's position is its index in its text, and
   spare rows use position 0.
 - A gated FFN group's weight pairs are in the order gate, up, down.
+- In the wide slot graphs a control element holds its slot's segment IDs, and each K/V place holds its
+  eight keys' segment IDs at the byte after its head.
 
 **Verification (manual, NPU):**
 - `check.py --packed PACKED --cases CASES` reports cosine to the publisher vectors of at least 0.995
   (MiniLM measured 0.99899 minimum, BGE-small 0.99966) and `packed_vs_single_max_abs_difference` of 0.
   Nomic (`--pooling nomic`) measured 0.99531 from the Q8_0 GGUF and 0.99658 from the F16 GGUF at inputs
-  to 512 tokens; GTE (`--pooling cls`) measured 0.99869.
+  to 512 tokens; GTE (`--pooling cls`) measured 0.99869. On 8 and 16 slots GTE measured 0.99889 and
+  0.99892; Nomic measured 0.99637 on 8 slots from the F16 GGUF and is not served on 16 slots.
 - Through the worker, for Nomic and GTE: text input with the prompt gives the vectors of the same token
   IDs bit for bit; a reduced `dimensions` request has cosine of at least 0.995 to the publisher's reduced
   vector; GTE `return_sparse` has cosine of at least 0.99 to the publisher's sparse vector (measured

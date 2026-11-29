@@ -167,3 +167,19 @@ def test_gated_ffn_group_is_gate_then_up_then_down_in_the_weight_stream():
     order = [float((np.uint32(scales[ffn + g * 96]) << 16).view(np.float32)) * 127 for g in range(12)]
     # A flat row's codes stop at the sum bound, so compare the scales by ratio.
     assert np.allclose(np.array(order) / order[0], [marks[n] for _ in range(4) for n in ('gate', 'up', 'down')], rtol=0.01)
+
+
+def test_wide_slot_control_holds_the_slot_ids_and_the_kv_places_hold_their_keys():
+    seg = np.zeros(4 * 128, np.int32)
+    seg[:300], seg[300:304], seg[384:400] = 1, 2, 3
+    control = R.wide_slot_control(seg, R.WIDE)
+    assert control.shape == (2, 4, 1024)
+    for first in range(2):
+        for slot in range(4):
+            assert tuple(control[first, slot, :2]) == (slot, first)
+            assert np.array_equal(control[first, slot, 16:144], seg[slot * 128:(slot + 1) * 128])
+            assert not control[first, slot, 144:].any()
+    places = R.key_segments(seg, R.WIDE).reshape(12, 4, 16, 512)      # [head][slot][core][2048 bytes as int32]
+    assert np.array_equal(places[:, :, :, 288:296], np.broadcast_to(seg.reshape(1, 4, 16, 8), (12, 4, 16, 8)))
+    places[:, :, :, 288:296] = 0
+    assert not places.any()

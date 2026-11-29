@@ -27,3 +27,15 @@ tiers of both models.
 
 `open_kernels/designs/bert_fused/README.md` (Rotary positions and the gated FFN, Measured) and the
 2026-11-29 Nomic and GTE section of `specs/open-engine/bert-embeddings-production-bar.md`.
+
+## Addition: slots for 1,024 and 2,048 tokens (completed 2026-11-29)
+
+`OPEN-BERT-FUSED` modified again: GTE runs on the fused encoder to 2,048 tokens and Nomic to 1,024 from
+its F16 GGUF. One acceptance criterion is new (the slot's segment IDs in the control element, the keys'
+IDs in the K/V places).
+
+- A core cannot hold the segment IDs of 16 slots. The K/V places have 896 unused bytes each, and the
+  drains write only the heads, so the host puts the IDs there once a dispatch.
+- Nomic stops at 1,024 tokens (512 from the Q8_0 GGUF): its int8 rows lose cosine with length, and at
+  2,048 tokens the GEMM tier is more accurate for about the same time.
+- 64 slots for 8,192 tokens are slower than the GEMM tier by the byte counts.

@@ -8,8 +8,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT.parent.parent / 'harness'))
-from bert_ref import (ELEMENT, Model, layout, pack_slot_states, pack_states, pool, rope_table, slot_control,  # noqa: E402
-                      unpack_out, unpack_slot_states, unpack_wide_out)
+from bert_ref import (ELEMENT, Model, key_segments, layout, pack_slot_states, pack_states, pool, rope_table,  # noqa: E402
+                      slot_control, unpack_out, unpack_slot_states, unpack_wide_out, wide_slot_control)
 
 
 class BertNpu:
@@ -50,7 +50,12 @@ class BertNpu:
             self.x.write(pack_states(x))
             buffers = [self.weights.bo, self.mask.bo, self.x.bo, self.kv.bo, self.out.bo]
         else:
-            self.mask.write(slot_control(np.asarray(seg, np.int32), self.model.g))
+            seg = np.asarray(seg, np.int32)
+            if self.model.g.wide:
+                self.mask.write(wide_slot_control(seg, self.model.g))
+                self.kv.write(key_segments(seg, self.model.g))
+            else:
+                self.mask.write(slot_control(seg, self.model.g))
             if self.meta.get('rope'):
                 self.mask.write(rope_table(np.asarray(seg), self.model.rope), self.control)
             self.x.write(pack_slot_states(x, self.model.g))

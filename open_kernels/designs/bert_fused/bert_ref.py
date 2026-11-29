@@ -457,6 +457,25 @@ def unpack_slot_states(raw, g=NARROW):
     return np.ascontiguousarray(cores).view(F32).reshape(-1, g.d // 8, ROWS, 8).transpose(0, 2, 1, 3).reshape(-1, g.d)
 
 
+def wide_slot_control(seg, g=WIDE):
+    """bert_wide_slots.py control elements [first layer or not][slot]: slot, flag, the slot's segment IDs at byte 64."""
+    slots = len(seg) // g.tokens
+    out = np.zeros((2, slots, PACKET // 4), np.int32)
+    for first in range(2):
+        for slot in range(slots):
+            out[first, slot, :2] = slot, first
+            out[first, slot, 16:16 + g.tokens] = seg[slot * g.tokens:(slot + 1) * g.tokens]
+    return out
+
+
+def key_segments(seg, g=WIDE):
+    """bert_wide_slots.py K/V buffer [head][slot][core][2048] with each place's 8 segment IDs after its head."""
+    slots = len(seg) // g.tokens
+    out = np.zeros((g.heads, slots, g.cores, 512), np.int32)
+    out[:, :, :, g.head_bytes // 4:g.head_bytes // 4 + ROWS] = np.asarray(seg, np.int32).reshape(1, slots, g.cores, ROWS)
+    return out
+
+
 def slot_control(seg, g=NARROW):
     """The control elements [first layer or not][slot]: slot, flag, then the segment IDs at byte 64."""
     slots = len(seg) // g.tokens

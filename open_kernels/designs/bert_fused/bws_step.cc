@@ -2,7 +2,7 @@
 // A slot phase, one element pair a call (README.md, Wide): phase 0 is K and V, phase 1 the rest of the layer.
 enum : uint8 { kProject=0,kAttend=1,kNorm=2,kFirstNorm=3, kQuantX=1,kQuantQ=2,kFromQ=4 };
 struct Seg { uint16 start; uint8 op,kind,flags; };
-static constexpr int kP=kChunks+kParams,kAtt=BW_HEADS*4*BW_SLOTS,kHeadShift=BW_SLOTS==4 ? 4 : 3;
+static constexpr int kP=kChunks+kParams,kAtt=BW_HEADS*4*BW_SLOTS,kHeadShift=BW_SLOTS==16 ? 6 : BW_SLOTS==8 ? 5 : BW_SLOTS==4 ? 4 : 3;
 // Both phases start with the input LayerNorm's pair, which acts in the first layer only.
 static constexpr Seg kSegs0[]={{0,kFirstNorm,0,0},{1,kProject,1,kQuantX},{1+kP,kProject,2,0},{1+2*kP,kNorm,0,0}};
 // Phase 1: Q, attention, O, LayerNorm, the FFN groups (a gated group is gate, up, down), LayerNorm.
@@ -25,7 +25,7 @@ struct Plan {
 static constexpr Plan kPlan1;
 static constexpr const Seg *kSegs1=kPlan1.v;
 
-// tag = 2 * core + phase; st[0] counts the phase's steps (bws_load resets it), st[2] is the slot, st[3] the first-layer flag.
+// tag = 2 * core + phase; st[0] counts the phase's steps (bws_load resets it), st[3] is the first-layer flag; seg: the core's rows.
 extern "C" void bws_step(const uint8 *a,const uint8 *b,float *x,bfloat16 *q,float *w,float *ml,
                          const int32 *seg,bfloat16 *bt,int8 *aq,int32 *pat,uint8 *kv,int32 *st,uint8 *pc,int tag) {
 #ifdef BF_STUB
@@ -47,10 +47,9 @@ extern "C" void bws_step(const uint8 *a,const uint8 *b,float *x,bfloat16 *q,floa
     else project((const int8*)a,(const int8*)b,src,g.flags&kFromQ ? pat+128 : pat,x,q,kv,pc,r-kParams,g.kind);
   } else if(g.op==kAttend) {
     const int el=2*(r&(4*BW_SLOTS-1));
-    const int32 *rs=seg+st[2]*128+8*(tag>>1);
-    bias_element(seg+el*16,rs,bt);
+    bias_element((const int32*)(a+kKeySeg),(const int32*)(a+kPlace+kKeySeg),seg,bt);
     attend(q,a,w,ml,bt,r>>kHeadShift,el,0);
-    bias_element(seg+el*16+16,rs,bt);
+    bias_element((const int32*)(b+kKeySeg),(const int32*)(b+kPlace+kKeySeg),seg,bt);
     attend(q,b,w,ml,bt,r>>kHeadShift,el+1,el==8*BW_SLOTS-2);
   } else if(g.op==kNorm || st[3]) {
     norm(x,(const bfloat16 *)a,(const float *)b);

@@ -313,8 +313,10 @@ inline __attribute__((noinline)) void norm(float *x,const bfloat16 *g,const floa
   norm_out(x,g,p,mean,var);
 }
 
-// Score bias of one element's 16 keys for 8 rows: 0 inside the row segment, else -1000 (finite for padding rows).
-inline __attribute__((noinline)) void bias_element(const int32 *keys,const int32 *rs,bfloat16 *bias) {
+// A K/V place has room after its head: in the slot graphs the host puts the 8 keys' segment IDs there.
+static constexpr int kKeySeg=kHeadBytes;
+// Score bias of one element's keys (8 at k0, 8 at k1) for 8 rows: 0 inside the row segment, else -1000.
+inline __attribute__((noinline)) void bias_element(const int32 *k0,const int32 *k1,const int32 *rs,bfloat16 *bias) {
   // Lanes [row][key] for rows 0-3 (r0) and 4-7 (r1): each row's segment ID repeated over the 8 keys.
   aie::vector<int32,32> r0,r1;
   for(int r=0;r<4;++r) {
@@ -324,7 +326,7 @@ inline __attribute__((noinline)) void bias_element(const int32 *keys,const int32
   const aie::vector<bfloat16,32> zero=aie::zeros<bfloat16,32>(),off=aie::broadcast<bfloat16,32>((bfloat16)-1000.f);
 #pragma clang loop unroll(disable)
   for(int kb=0;kb<2;++kb) {
-    const aie::vector<int32,8> k8=aie::load_v<8>(keys+kb*8);
+    const aie::vector<int32,8> k8=aie::load_v<8>(kb ? k1 : k0);
     const aie::vector<int32,32> kv=aie::concat(k8,k8,k8,k8);
     const auto real=aie::neq(kv,(int32)0);
     aie::store_v(bias+kb*64,aie::select(off,zero,aie::eq(kv,r0) & real));

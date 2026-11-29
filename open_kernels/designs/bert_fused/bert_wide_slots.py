@@ -37,9 +37,10 @@ PROJECTION = D // 8 + (D == 1024)                 # element pairs of a projectio
 ELEMS = (16 if GATE else 12) * PROJECTION + 2   # weight pairs a layer (bert_ref.weight_stream)
 LOAD = 2 + D // 16 + 8 * ROPE       # stream A elements of a state load: control, states, rotary tables, a spare (bws_load)
 ATTENTION = HEADS * 4 * SLOTS       # element pairs of the K/V of all slots
+KV_FILL = 256                       # element pairs of one K/V transfer
 STEPS0 = 1 + 2 * PROJECTION                       # phase 0: the input LayerNorm's pair, K and V
 STEPS1 = 1 + ELEMS - 2 * PROJECTION + ATTENTION   # phase 1: that pair, the other weight pairs and the K/V pairs
-assert SLOTS in (2, 4)
+assert SLOTS in (2, 4, 8, 16)
 
 
 @iron.jit(aiecc_flags=['--dynamic-objFifos', '--alloc-scheme=basic-sequential'])
@@ -52,7 +53,7 @@ def encoder(wts: In, control: In, x: InOut, kv: InOut, *, depth: CompileTime[int
     AQ = np.ndarray[(D * 16,), np.dtype[np.int8]]
     PAT = np.ndarray[(256,), np.dtype[np.int32]]
     ML = np.ndarray[(32,), np.dtype[np.float32]]
-    SEG = np.ndarray[(128 * SLOTS,), np.dtype[np.int32]]
+    SEG = np.ndarray[(16,), np.dtype[np.int32]]      # the core's own rows; the keys' IDs come in the K/V places
     BT = np.ndarray[(128,), np.dtype[bfloat16]]
     ST = np.ndarray[(16,), np.dtype[np.int32]]
     # bert_wide.h aux: the width-1024 cache, the rotary table and parked chunks, the gate's activations.
@@ -158,7 +159,8 @@ def encoder(wts: In, control: In, x: InOut, kv: InOut, *, depth: CompileTime[int
                 weights(base + 2 * PROJECTION * ESZ, PROJECTION)
                 for s in range(2):
                     for h, ep in enumerate(eps[s]):
-                        pipe.fill(ep, scratch, halves(KV, 0, ATTENTION, h))
+                        for start in range(0, ATTENTION, KV_FILL):
+                            pipe.fill(ep, scratch, halves(KV, start * ESZ, min(KV_FILL, ATTENTION - start), h))
                 weights(base + 3 * PROJECTION * ESZ, ELEMS - 3 * PROJECTION)
                 to = TaskGroup()
                 for n in range(CORES):

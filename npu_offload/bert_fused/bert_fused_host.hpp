@@ -33,7 +33,7 @@
 
 namespace npue::fused {
 
-inline constexpr int kRows = 8, kMaxWidth = 1024, kMaxTokens = 512;
+inline constexpr int kRows = 8, kMaxWidth = 1024, kMaxTokens = 2048;
 inline constexpr size_t kElement = 8192;
 // A core's rotary table: 4096 bytes. A position's part of it: [chunk 4][part 6][8] bf16 (README.md, Rotary).
 inline constexpr size_t kRopeCore = 4096, kRopeRow = 4 * 6 * 8;
@@ -207,19 +207,32 @@ class Encoder {
         if (slots_ == 1) {
             std::copy(segment.begin(), segment.begin() + slot_, mask);
         } else {
-            // Control elements [first layer or not][slot]: slot, flag, then the segment IDs at word 16 (bs_load).
+            // Control elements [first layer or not][slot]: slot, flag, then segment IDs at word 16.
+            // Width 384 takes the IDs of all slots (bs_load); the wide graphs take the slot's own (bws_load).
+            const bool wide = width_ != 384;
             for (int first = 0; first < 2; ++first)
                 for (int slot = 0; slot < slots_; ++slot) {
                     auto* element = mask + (first * slots_ + slot) * (kElement / 2 / sizeof(int32_t));
                     element[0] = slot;
                     element[1] = first;
-                    std::copy(segment.begin(), segment.begin() + capacity_, element + 16);
+                    const int32_t* from = segment.data() + (wide ? slot * slot_ : 0);
+                    std::copy(from, from + (wide ? slot_ : capacity_), element + 16);
                 }
+            if (wide) {
+                // Each K/V place [head][slot][core][2048] carries its 8 keys' segment IDs after the head.
+                auto* kv = set.kv.map<uint8_t*>();
+                const size_t head = out_ / heads_;
+                for (int h = 0; h < heads_; ++h)
+                    for (int place = 0; place < slots_ * cores_; ++place)
+                        std::memcpy(kv + (size_t(h) * slots_ * cores_ + place) * 2048 + head,
+                                    segment.data() + place * kRows, kRows * sizeof(int32_t));
+            }
         }
         set.texts = texts;
         set.cores = rows / kRows;
         const auto synced = now_s();
         set.mask.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        if (slots_ > 1 && width_ != 384) set.kv.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         set.x.sync(XCL_BO_SYNC_BO_TO_DEVICE, set.cores * core_floats_ * sizeof(float), 0);
         set.run.start();
         timing.prepare_s += synced - begin;
@@ -318,7 +331,7 @@ public:
         repo_ = pack_.config_string("source_repo");
         if (pack_.config_string("arch") != "bert_fused_int8" || pack_.config_int("hidden") != width_ ||
             (width_ != 384 && width_ != 768 && width_ != 1024) || heads_ * 64 != (width_ == 384 ? 768 : width_) ||
-            (slots_ != 1 && slots_ != 2 && slots_ != 4) ||
+            (slots_ != 1 && slots_ != 2 && slots_ != 4 && slots_ != 8 && slots_ != 16) ||
             capacity_ > kMaxTokens || meta.at("tokens") != capacity_ || meta.at("layers") != layers)
             throw std::runtime_error("the embedding pack disagrees with the fused BERT design");
         context_ = static_cast<int>((std::min<int64_t>)(capacity_, pack_.config_int("max_seq_len")));

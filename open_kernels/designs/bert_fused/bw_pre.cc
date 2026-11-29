@@ -8,7 +8,7 @@ extern "C" void bw_pre(const uint8 *a,const uint8 *b,float *x,bfloat16 *bias,int
   st[1]=i==kPreamble-1 ? 0 : i+1;
   if(i==0) {
     st[0]=0;
-    for(int el=0;el<8;++el) bias_element((const int32 *)a+el*16,(const int32 *)a+8*core,bias+el*128);
+    for(int el=0;el<8;++el) bias_element((const int32 *)a+el*16,(const int32 *)a+el*16+8,(const int32 *)a+8*core,bias+el*128);
   } else if(i==kPreamble-1) {
     norm(x,(const bfloat16 *)a,(const float *)b);
   } else if(i>kStatePairs) {
