@@ -13,6 +13,11 @@
 // frame. With two frames a pass each frame is converted on arrival (inkling_expert_bfp_convert) while the pass's
 // A object, two tiles, comes in; inkling_expert_bfp_mm then multiplies both. The accumulators keep the order
 // frame by frame, so the sums are the same bits.
+//
+// EXPERT_ROW_MARK: a slot whose rows end before its last 16-row block says so in its A tiles. The last row's first
+// bfp16 block is then 0xFF 0x5A n (an exponent no finite row has), n the 16-row blocks that hold rows, and the
+// multiply leaves the blocks past them out: their sums are not written, and the host reads no row there. A slot
+// with every row in use, or with rows in its last block, has no mark. The rows multiplied are multiplied as before.
 #include "aie_kernel_utils.h"
 #include <aie_api/aie.hpp>
 #include <stdint.h>
@@ -31,6 +36,9 @@
 #endif
 #ifndef EXPERT_PASS_FRAMES
 #define EXPERT_PASS_FRAMES 1
+#endif
+#ifndef EXPERT_ROW_MARK
+#define EXPERT_ROW_MARK 0
 #endif
 #define DIM_M BLOCK_ROWS
 #define DIM_K 32
@@ -162,9 +170,9 @@ __attribute__((noinline)) void convert(const uint8_t* __restrict weights, const 
 // mm_paired of mm_bfp_acc.cc over the pass's frames: a 16 x 16 block of sums is loaded once, takes each frame's
 // K blocks in turn (frame t's A tile follows frame t - 1's in the A object) and is stored once.
 template <bool FIRST>
-__attribute__((always_inline)) inline void mm_pass(const bfp16ebs8* __restrict pA, float* pC) {
-    AIE_LOOP_MIN_ITERATION_COUNT(2)
-    for (unsigned z = 0; z < rowA; z += 2) {
+__attribute__((always_inline)) inline void mm_pass(const bfp16ebs8* __restrict pA, float* pC, unsigned active) {
+    AIE_LOOP_MIN_ITERATION_COUNT(1)
+    for (unsigned z = 0; z < active; z += 2) {
         float* c1 = pC + (z * colB) * 64;
         float* c2 = pC + ((z + 1) * colB) * 64;
         for (unsigned j = 0; j < colB; j += 2) {
@@ -227,8 +235,17 @@ extern "C" void inkling_expert_bfp_mm(const uint8_t* __restrict activations, flo
     aie::set_rounding(aie::rounding_mode::conv_even);
 #if !(EXPERT_BFP_SKIP & 2)
     const auto* a = reinterpret_cast<const bfp16ebs8*>(activations);
-    if (first) mm_pass<true>(a, y);
-    else mm_pass<false>(a, y);
+    unsigned active = rowA;  // in 8-row units, an even count
+#if EXPERT_ROW_MARK
+    // The last row's first block in the first tile: sub-tile (row / 16, block 0, half (row / 8) % 2), row row % 8.
+    constexpr unsigned last = rows - 1, mark = ((last / 16) * 8 + (last / 8) % 2) * 72 + (last % 8) * 9;
+    if (activations[mark] == 0xFF && activations[mark + 1] == 0x5A && 2u * activations[mark + 2] < rowA)
+        active = 2u * activations[mark + 2];
+    if (!active)
+        return;
+#endif
+    if (first) mm_pass<true>(a, y, active);
+    else mm_pass<false>(a, y, active);
 #endif
 }
 #else

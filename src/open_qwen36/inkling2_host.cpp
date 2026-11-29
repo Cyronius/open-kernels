@@ -318,10 +318,83 @@ void touch(const Projection& matrix) {
     sink = sum;
 }
 
+#ifdef __AVX2__
+// dot_wide with b given as BF16 bits: the same four accumulators, in the same order, over the same products when b's
+// values are BF16 values (widening one is exact).
+inline float dot_wide_bf16(const float* a, const uint16_t* b, size_t n) {
+    const auto load = [](const uint16_t* at) {
+        return _mm256_castsi256_ps(
+            _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(at))), 16));
+    };
+    __m256 s0 = _mm256_setzero_ps(), s1 = s0, s2 = s0, s3 = s0;
+    size_t j = 0;
+    for (; j + 32 <= n; j += 32) {
+        s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), load(b + j), s0);
+        s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j + 8), load(b + j + 8), s1);
+        s2 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j + 16), load(b + j + 16), s2);
+        s3 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j + 24), load(b + j + 24), s3);
+    }
+    for (; j + 8 <= n; j += 8) s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), load(b + j), s0);
+    const __m256 sum = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    const __m128 half = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+    float lanes[4];
+    _mm_storeu_ps(lanes, half);
+    float total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (; j < n; ++j) {
+        const uint32_t bits = static_cast<uint32_t>(b[j]) << 16;
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        total += a[j] * value;
+    }
+    return total;
+}
+#endif
+
+// The matrix's values as BF16 bits, when every one of them is a BF16 value (else empty).
+std::vector<uint16_t> bf16_copy(const Projection& matrix) {
+    if (!matrix.f32) return {};
+    const size_t count = matrix.inputs * matrix.outputs;
+    std::vector<uint16_t> bits(count);
+    for (size_t j = 0; j < count; ++j) {
+        uint32_t word;
+        std::memcpy(&word, matrix.f32 + j, sizeof(word));
+        if (word & 0xFFFFu) return {};
+        bits[j] = static_cast<uint16_t>(word >> 16);
+    }
+    return bits;
+}
+
+void touch(const std::vector<uint16_t>& bits) {
+    uint32_t sum = 0;
+    for (size_t j = 0; j < bits.size(); j += 32) sum += bits[j];
+    [[maybe_unused]] static volatile uint32_t sink;
+    sink = sum;
+}
+
 struct Controller {
     Projection down, gain, forget;
+    // The three matrices as BF16 bits (all of Inkling 2 Mini's controller weights are BF16 values stored as F32):
+    // half the bytes a token reads, the same products. Empty when a matrix has a value BF16 cannot hold.
+    std::vector<uint16_t> down16, gain16, forget16;
+
+    void make_bf16_copies() {
+        // Test-only: INKLING2_TEST_F32_CONTROLLER=1 reads the F32 weights.
+        if (std::getenv("INKLING2_TEST_F32_CONTROLLER")) return;
+        down16 = bf16_copy(down);
+        gain16 = bf16_copy(gain);
+        forget16 = bf16_copy(forget);
+        if (down16.empty() || gain16.empty() || forget16.empty()) down16.clear(), gain16.clear(), forget16.clear();
+    }
+
+    bool half() const { return !down16.empty(); }
 
     void touch_weights() const {
+        if (half()) {
+            touch(down16);
+            touch(gain16);
+            touch(forget16);
+            return;
+        }
         touch(down);
         touch(gain);
         touch(forget);
@@ -335,14 +408,14 @@ struct Controller {
         // rows, not for every row. Each (row, weight row) dot is the one a single row computes. (Groups of 32
         // measured the same.)
         constexpr size_t group = 8;
-        const size_t count = x.count();
+        const size_t begin = 0, end = x.count(), count = end;
         const long long groups = static_cast<long long>((count + group - 1) / group);
 #pragma omp parallel if (count >= 64)
         {
             std::vector<float> joined(group * 2 * hidden), z(group * rank);
 #pragma omp for schedule(static)
             for (long long index = 0; index < groups; ++index) {
-                const size_t first = static_cast<size_t>(index) * group, rows = std::min(group, count - first);
+                const size_t first = begin + static_cast<size_t>(index) * group, rows = std::min(group, end - first);
                 for (size_t t = 0; t < rows; ++t) {
                     const float* parts[2] = {x[first + t], message[first + t]};
                     for (size_t part = 0; part < 2; ++part) {
@@ -354,19 +427,21 @@ struct Controller {
                             _mm256_storeu_ps(into + j, _mm256_mul_ps(_mm256_loadu_ps(source + j), scale));
                     }
                 }
+                const bool bf16 = half();
                 for (size_t r = 0; r < rank; ++r) {
-                    const float* weight = down.f32 + r * 2 * hidden;
                     for (size_t t = 0; t < rows; ++t)
-                        z[t * rank + r] = dot_wide(joined.data() + t * 2 * hidden, weight, 2 * hidden);
+                        z[t * rank + r] = bf16 ? dot_wide_bf16(joined.data() + t * 2 * hidden, down16.data() + r * 2 * hidden,
+                                                               2 * hidden)
+                                               : dot_wide(joined.data() + t * 2 * hidden, down.f32 + r * 2 * hidden, 2 * hidden);
                 }
                 for (size_t j = 0; j < hidden; j += 8) {
                     alignas(32) float g[group][8], f[group][8];
                     for (size_t lane = 0; lane < 8; ++lane) {
-                        const float* gain_row = gain.f32 + (j + lane) * rank;
-                        const float* forget_row = forget.f32 + (j + lane) * rank;
+                        const size_t at = (j + lane) * rank;
                         for (size_t t = 0; t < rows; ++t) {
-                            g[t][lane] = dot_wide(z.data() + t * rank, gain_row, rank);
-                            f[t][lane] = dot_wide(z.data() + t * rank, forget_row, rank);
+                            const float* zt = z.data() + t * rank;
+                            g[t][lane] = bf16 ? dot_wide_bf16(zt, gain16.data() + at, rank) : dot_wide(zt, gain.f32 + at, rank);
+                            f[t][lane] = bf16 ? dot_wide_bf16(zt, forget16.data() + at, rank) : dot_wide(zt, forget.f32 + at, rank);
                         }
                     }
                     for (size_t t = 0; t < rows; ++t) {
@@ -381,12 +456,21 @@ struct Controller {
     }
 #endif
 
-    void apply(Rows& x, const Rows& message, float eps) const {
+    // The wide route takes these weights.
+    bool wide() const {
 #ifdef __AVX2__
         // Test-only: INKLING2_TEST_SCALAR_CONTROLLER=1 keeps the scalar-order controller.
         static const bool scalar = std::getenv("INKLING2_TEST_SCALAR_CONTROLLER") != nullptr;
-        if (!scalar && down.f32 && gain.f32 && forget.f32 && down.inputs == 2 * hidden && down.outputs == rank &&
-            gain.inputs == rank && forget.inputs == rank && gain.outputs == hidden && forget.outputs == hidden) {
+        return !scalar && down.f32 && gain.f32 && forget.f32 && down.inputs == 2 * hidden && down.outputs == rank &&
+               gain.inputs == rank && forget.inputs == rank && gain.outputs == hidden && forget.outputs == hidden;
+#else
+        return false;
+#endif
+    }
+
+    void apply(Rows& x, const Rows& message, float eps) const {
+#ifdef __AVX2__
+        if (wide()) {
             apply_wide(x, message, eps);
             return;
         }
@@ -591,6 +675,7 @@ struct Layer {
                 const std::string name = "loop_" + (i < kinds.size() ? kinds[i] : "ffn") + "_ctrl_";
                 controller[i] = {mat(name + "down", 2 * hidden, rank),
                                  mat(name + "gain", rank, hidden), mat(name + "forget", rank, hidden)};
+                controller[i].make_bf16_copies();
             }
         }
     }
@@ -698,25 +783,33 @@ struct Layer {
                 std::array<const Routed*, top> routes{};
                 size_t slots = 0;
             };
-            // The same slices, in the same expert order, as the synchronous loop below.
+            // The slices of the synchronous loop below (each expert's rows in runs of block_rows). A launch takes as
+            // long as its fullest slot, and the expert kernel leaves out a slot's empty 16-row blocks, so the slices
+            // go into launches by size, largest first (ties in expert order): launches of small slices are then
+            // short. A token's expert outputs are then added in that order, not in expert order.
+            // Test-only: INKLING2_TEST_EXPERT_ORDER=1 keeps the expert order of the synchronous loop.
+            struct Slice {
+                size_t expert, count;
+                const Routed* routes;
+            };
+            std::vector<Slice> slices;
+            for (size_t expert = 0; expert < experts; ++expert)
+                for (size_t at = 0; at < by_expert[expert].size(); at += block_rows)
+                    slices.push_back({expert, std::min(block_rows, by_expert[expert].size() - at),
+                                      by_expert[expert].data() + at});
+            static const bool expert_order = std::getenv("INKLING2_TEST_EXPERT_ORDER") != nullptr;
+            if (!expert_order)
+                std::stable_sort(slices.begin(), slices.end(),
+                                 [](const Slice& a, const Slice& b) { return a.count > b.count; });
             std::vector<Group> groups;
-            for (size_t expert = 0, at = 0; expert < experts;) {
+            for (size_t first = 0; first < slices.size(); first += top) {
                 Group group;
-                while (group.slots < top && expert < experts) {
-                    const auto& routed = by_expert[expert];
-                    if (at == routed.size()) {
-                        ++expert;
-                        at = 0;
-                        continue;
-                    }
-                    const size_t count = std::min(block_rows, routed.size() - at);
-                    group.ids[group.slots] = expert;
-                    group.counts[group.slots] = count;
-                    group.routes[group.slots] = routed.data() + at;
-                    at += count;
-                    ++group.slots;
+                for (; group.slots < top && first + group.slots < slices.size(); ++group.slots) {
+                    const auto& slice = slices[first + group.slots];
+                    group.ids[group.slots] = slice.expert;
+                    group.counts[group.slots] = slice.count;
+                    group.routes[group.slots] = slice.routes;
                 }
-                if (!group.slots) break;
                 groups.push_back(group);
             }
             const size_t group_count = groups.size();
@@ -1215,8 +1308,11 @@ struct Inkling2Host::Impl {
         bool rows_finished = false;
         if (dense) {
             const size_t count = x.count();
-            const Rows k_input = shared_input ? Rows{} : normalized_input(1);
-            const Rows v_input = shared_input ? Rows{} : normalized_input(2);
+            Rows k_input, v_input;
+            if (!shared_input) {
+                k_input = normalized_input(1);
+                v_input = normalized_input(2);
+            }
             // The projections write every value.
             q = Rows(count, q_width, Rows::Raw{});
             k = Rows(count, kv_width, Rows::Raw{});

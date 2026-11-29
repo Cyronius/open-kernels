@@ -212,9 +212,9 @@ def instrument_npu(src):
                  '        perf::Measure unpack{perf::group_unpack};\n        if (sums)\n'
                  '            block_layout::unpack_grouped_sums(')
     npu = insert(npu, '        const float* result = fetch(lane);', '        perf::Measure unpack{perf::group_unpack};')
-    npu = change(npu, '        xrt::run run = route ? ElfSets::take(*route) : xrt::run(kernel);',
+    npu = change(npu, '        xrt::run run = route ? ElfSets::take(*route) : classic_run(kernel, instruction);',
                  '        auto stage = perf::Clock::now();\n'
-                 '        xrt::run run = route ? ElfSets::take(*route) : xrt::run(kernel);')
+                 '        xrt::run run = route ? ElfSets::take(*route) : classic_run(kernel, instruction);')
     npu = insert(npu, '        failed_ = true;\n        run.start();',
                  '        perf::add(perf::dispatch_configure, stage);\n'
                  '        if (perf::grouped) perf::add(perf::configure, stage);\n        stage = perf::Clock::now();')

@@ -7125,6 +7125,51 @@ counters seen from another process, recovery after a timeout), the ELF route is 
 is the only NPU user; `INKLING2_TEST_NO_PREFILL_ELF=1` selects the xclbin contexts. On other platforms the
 route is unmeasured.
 
+### Speed program: toward 85% of Artlite (2026-11-28 evening)
+
+The user's next goal: 85% of Artlite's reported Strix Halo figures at 1K, prefill at least 401 tok/s (from 372.0)
+and decode at least 9.78 tok/s, 102.3 ms a token over the bench's 128 tokens (from 110.1). The machine was shared
+the whole evening (GPU jobs at 93-100%, load average 4-20): the NPU's streams ran about 1.5x slower and run-to-run
+spread was 5-30%, so the comparisons below alternate arms and quote the least disturbed run.
+
+**Where a decode token goes** (diagnostic bridge, launch-to-launch timing; under load): about 193 launches, each a
+round trip of about 0.1 ms on top of its stream (19 ms on a quiet machine), the weight streams at about 45 GB/s
+(75 ms for 3.3 GB), and about 16 ms of host work between launches on a quiet machine. By the launch that follows
+them (under load): before the dense projections 18 ms (190 us a gap), before attention 15-16 ms (310-340 us: the
+new token's K/V record, the relative bias of every live chunk rewritten and the records synced, the query), before
+the experts 5 ms. Host thread count (1, 4, 16) does not change decode.
+
+**Changes, all the same bits as before (prefill logits and 40-64 decode rows), but the last:**
+
+- The prefill ELF's configure kernel is issued when a stage starts and not waited for: the context runs its commands
+  in order, and the host packs the launch's operands meanwhile. The configure stage went from about 100 to 50-67 ms
+  per 1K prompt under load.
+- The loop controllers read exact BF16 copies of their F32 weights (all 28.3M are BF16 values), with dot_wide's
+  order: decode's host controller 7.4 to 4.1-5.4 ms under load.
+- Runs of the xclbin contexts are kept and started again; decode outputs are checked for finite values after the
+  unpack, not over every drained activation row (3.5M floats a token).
+- The bfp16 expert kernel leaves out a slot's empty 16-row blocks when the slot marks them (`EXPERT_ROW_MARK`, the
+  last row's first block 0xFF 0x5A n; a kernel without it multiplies the marked row into a row nobody reads, so the
+  bits hold either way). Standalone under load, the down leg goes from 0.61 to about 0.50 ms with four blocks or
+  fewer, and the gate/up leg does not move: it is held by the weight stream there.
+- **Expert slices go into launches by row count, largest first** (this changes the order in which a token's eight
+  expert outputs are added). A launch takes as long as its fullest slot, and in expert order almost every launch
+  had one: over a 1K prefill, 98% of the 16-row blocks were multiplied; in size order 61%. Six alternating warm 1K
+  prefills under load (`gates/min-sort`): least disturbed 4,332 against 4,675 ms (-7.3%), medians -4.4%; decode
+  unchanged. Against llama.cpp's F16 logits for the same 1,024-token prefix (`gates/sort`): decode KL 0.0115
+  against 0.0120 in expert order, 63 and 61 of 64 top tokens the same, the prefill row 0.0176 against 0.0161;
+  KL between the two orders 0.009, the size of the K4/V4 cache's own sensitivity. Deterministic from run to run.
+  Partial accept 30 of 30 (bundle `bundle-b7`).
+
+**Tried and dropped:** the key and value inputs' controllers computed behind the query projection's launches (the
+same bits): the controller stage went from 275 to 160 ms per 1K prompt and the input projection from 500 to 630, a
+query launch being shorter than the rows' work put behind it.
+
+Left for decode, each estimated for a quiet machine: the relative bias read from a per-head line in the query record
+instead of being rewritten into every live K/V record each token (the rewrite and the record syncs are about 2-3 ms);
+Q8_0 frames with the file's 2-byte scale (2.3 ms; the decode and prefill Q8 legs share one pool format); the fused
+input's 616 padding rows (1.7 ms; needs a band count per core). Beyond those, only fewer launches a token.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools

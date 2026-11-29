@@ -98,7 +98,9 @@ def compact_decode(w: In, x: In, y: Out, *,
                                    compile_flags=[os.environ.get("INKLING2_EXPERT_OPT", "-O2"),
                                                   f"-DIQ4_WEIGHTS={int(iq4)}", f"-DBLOCK_ROWS={token_rows}",
                                                   "-DIQ4_PAIR_LUT=1", f"-DSPLIT_SCALE={int(split_scale)}",
-                                                  f"-DEXPERT_PASS_FRAMES={pass_frames}"] +
+                                                  f"-DEXPERT_PASS_FRAMES={pass_frames}",
+                                                  # The slot's rows end marked in its A tiles (grouped_expert_bfp.cc).
+                                                  f"-DEXPERT_ROW_MARK={int(pass_frames > 1 and os.environ.get('INKLING2_EXPERT_ROW_MARK', '1') == '1')}"] +
                                                  ([f"-DEXPERT_BFP_SKIP={os.environ['INKLING2_EXPERT_BFP_SKIP']}"]
                                                   if os.environ.get("INKLING2_EXPERT_BFP_SKIP") else []))
     multiply = (Kernel("inkling_expert_bfp_mm", project.object_file_name, [a_ty, c_ty, np.int32])

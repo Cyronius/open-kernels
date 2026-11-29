@@ -186,13 +186,20 @@ struct ElfSets {
         run = xrt::run{};
     }
 
+    // Issues the set's configure kernel when another set (or nothing of this context) ran last. It does not wait:
+    // the context runs its commands in order, so the set's next launch starts after it, and the host packs that
+    // launch's operands meanwhile. A configure run is restarted two set changes later, after its wait.
+    // Test-only: INKLING2_TEST_SYNC_CONFIGURE=1 waits for every configure kernel.
     void enter(const std::string& set, std::chrono::milliseconds timeout) {
         if (set == current) return;
+        static const bool sync = std::getenv("INKLING2_TEST_SYNC_CONFIGURE") != nullptr;
         current.clear();
         auto& [kernel, run] = configure.at(set)[turn & 1];
         if (!run) run = xrt::run(kernel);
+        else if (!sync && run.wait(timeout) != ERT_CMD_STATE_COMPLETED)
+            throw std::runtime_error("Inkling 2 NPU: could not configure the prefill set " + set);
         run.start();
-        if (run.wait(timeout) != ERT_CMD_STATE_COMPLETED)
+        if (sync && run.wait(timeout) != ERT_CMD_STATE_COMPLETED)
             throw std::runtime_error("Inkling 2 NPU: could not configure the prefill set " + set);
         ++turn;
         current = set;
@@ -2029,6 +2036,12 @@ public:
         auto& stream = format->streams[down];
         auto& lane = lane_at((down ? 2 : 0) + index);
         if (&lane == overlap_flight_ || lane.done) fail("an overlapped expert lane is still in use");
+        ElfSets::Route* const route =
+            elf_ && prefill_bfp_
+                ? elf_->find(std::string("prefill-") + (iq4 ? "iq4" : "q8") + (down ? "-down.bin" : "-up.bin"))
+                : nullptr;
+        // The set's configure kernel runs on the device while the host packs the lane.
+        if (route) elf_->enter(route->set, timeout_);
         const size_t tile_m = std::max(grouped_rows_, block_layout::decode_tile_m);
         const size_t a_bytes = prefill_bfp_ ? grouped_rows_ * cols / 8 * BFP16_BLOCK_BYTES
                                             : block_layout::input_bytes(tile_m, cols);
@@ -2082,6 +2095,26 @@ public:
                 failed_ = true;
                 fail("non-finite output from a bfp16 expert group");
             }
+            // A slot whose rows end before its last 16-row block says so in the last row of each K tile, and the
+            // multiply leaves the empty blocks out (grouped_expert_bfp.cc, EXPERT_ROW_MARK); the host reads no row
+            // there. A kernel without the mark multiplies the marked row like any other, into a row nobody reads.
+            // Test-only: INKLING2_TEST_NO_ROW_MARK=1 leaves the mark out.
+            static const bool row_mark = std::getenv("INKLING2_TEST_NO_ROW_MARK") == nullptr;
+            if (row_mark) {
+                const size_t last = grouped_rows_ - 1;
+                const size_t tile_bytes = grouped_rows_ * (block_layout::tile_k / 8) * BFP16_BLOCK_BYTES;
+                const size_t at_row = ((last / 16) * 8 + (last / 8) % 2) * 72 + (last % 8) * BFP16_BLOCK_BYTES;
+                for (size_t slot = 0; slot < slots; ++slot) {
+                    const size_t used = (counts[slot] + 15) / 16;
+                    if (used * 16 > last) continue;
+                    for (size_t k = 0; k < cols / block_layout::tile_k; ++k) {
+                        auto* mark = activation + slot * a_bytes + k * tile_bytes + at_row;
+                        mark[0] = 0xFF;
+                        mark[1] = 0x5A;
+                        mark[2] = static_cast<uint8_t>(used);
+                    }
+                }
+            }
         } else if (prefill_int_sums_) {
             for (size_t slot = 0; slot < slots; ++slot) {
                 lane.weight_shifts[slot] = pool.shift[ids[slot]];
@@ -2099,9 +2132,7 @@ public:
         lane.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, slots * a_bytes, 0);
         // The stream takes these expert addresses in launch(), between launches.
         lane.patch = &stream;
-        lane.route = elf_ && prefill_bfp_
-                         ? elf_->find(std::string("prefill-") + (iq4 ? "iq4" : "q8") + (down ? "-down.bin" : "-up.bin"))
-                         : nullptr;
+        lane.route = route;
         lane.fused = nullptr;
         lane.down_weights = nullptr;
         lane.ids = ids;
@@ -2890,10 +2921,13 @@ private:
         }
         shared_dense::pack_inputs(shape, input, singleton_->activation, input_.map<uint8_t*>());
         input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, shape.input_bytes(), 0);
+        // The launch drains every activation row; only the parts' values are checked, after the unpack.
         const auto* result = dispatch(singleton_->kernel, stream.instruction, stream.count, weights,
-                                      shape.drained_floats(), "singleton dense");
+                                      shape.drained_floats(), "singleton dense", false);
         const bool separate = input[0] != input[1] || input[0] != input[2];
         shared_dense::unpack_parts(shape, result, separate, parts);
+        for (const auto& part : parts)
+            if (!all_finite(part.destination, part.outputs)) fail("non-finite output from singleton dense");
     }
 
     // `rows` tokens of one shared input in the activation rows of one singleton launch. The kernel's rows are
@@ -2913,8 +2947,10 @@ private:
         shared_dense::pack_token_rows(shape, input, rows, input_.map<uint8_t*>());
         input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, shape.input_bytes(), 0);
         const auto* result = dispatch(singleton_->kernel, stream.instruction, stream.count, weights,
-                                      shape.drained_floats(), "singleton dense");
+                                      shape.drained_floats(), "singleton dense", false);
         for (size_t token = 0; token < rows; ++token) shared_dense::unpack_token_row(shape, result, token, parts);
+        for (const auto& part : parts)
+            if (!all_finite(part.destination, rows * part.outputs)) fail("non-finite output from singleton dense");
     }
 
     // Prefill blocks only: a verify pass (a few rows) has to stay bit-equal to decode.
@@ -2994,6 +3030,8 @@ private:
             into.sync(XCL_BO_SYNC_BO_TO_DEVICE, rows * blocks * BFP16_BLOCK_BYTES, 0);
         };
         ElfSets::Route* route = elf_ ? elf_->find(std::string(shape.name) + ".bin") : nullptr;
+        // The set's configure kernel runs on the device while the host encodes the first launch's rows.
+        if (route) elf_->enter(route->set, timeout_);
         const auto begin = [&](xrt::bo& from, xrt::bo& into) {
             failed_ = true;
             if (route) {
@@ -3240,11 +3278,13 @@ private:
         block_layout::pack_input(input, 1, block_layout::decode_tile_m, width, input_.map<uint8_t*>());
         input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, block_layout::input_bytes(block_layout::decode_tile_m, width), 0);
         stream.patch(ids);
+        // Checked after the unpack: the launch drains four activation rows a slot, and the token is one of them.
         const auto* result = dispatch(singleton_->kernel, stream.instruction, stream.count, up_pool.bo, input_,
                                       &down_pool.bo, output_, slots * block_layout::decode_tile_m * width,
-                                      "fused experts " + down);
+                                      "fused experts " + down, false);
         constexpr ExpertRows counts{1, 1, 1, 1, 1, 1, 1, 1};
         block_layout::unpack_grouped_output(result, counts.data(), slots, 1, decode_core_rows_, width, output);
+        if (!all_finite(output, slots * width)) fail("non-finite output from fused experts " + down);
         return true;
     }
 
@@ -3428,6 +3468,8 @@ private:
         xrt::run run;
         xrt::bo flying_output;
         ElfSets::Route* const route = near_route();
+        // The set's configure kernel runs on the device while the host packs the first block.
+        if (route) elf_->enter(route->set, timeout_);
         // Waits for the launch in flight and returns its tile; the caller merges it after starting the next one.
         const auto land = [&]() -> const float* {
             const auto landed_state = run.wait(timeout_);
@@ -3649,7 +3691,7 @@ private:
                           ElfSets::Route* route = nullptr) {
         if (route) elf_->enter(route->set, timeout_);
         else leave_elf();
-        xrt::run run = route ? ElfSets::take(*route) : xrt::run(kernel);
+        xrt::run run = route ? ElfSets::take(*route) : classic_run(kernel, instruction);
         const int base = route ? 0 : 3;
         if (!route) {
             run.set_arg(0, 3);
@@ -3675,6 +3717,7 @@ private:
             fail("dispatch failed for " + tensor + " (state " + std::to_string(state) + ")");
         }
         if (route) ElfSets::give(*route, run);
+        else keep_classic_run(instruction, run);
         output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, rows * sizeof(float), 0);
         NpuExperts::read_fence();
         const auto* result = output.map<const float*>();
@@ -3684,6 +3727,34 @@ private:
         failed_ = false;
         return result;
     }
+
+    // A stream's run in an xclbin context is made once and started again with its arguments bound again: a decode
+    // token makes about 190 launches, and a new run allocates its command buffer each time.
+    // Test-only: INKLING2_TEST_NEW_RUNS=1 makes a run for every launch.
+    xrt::run classic_run(const xrt::kernel& kernel, const xrt::bo& instruction) {
+        static const bool fresh = std::getenv("INKLING2_TEST_NEW_RUNS") != nullptr;
+        if (!fresh) {
+            const void* key = instruction.map<const void*>();
+            for (auto& [at, run] : classic_runs_)
+                if (at == key && run) return std::move(run);
+        }
+        return xrt::run(kernel);
+    }
+
+    // After the run's wait has returned.
+    void keep_classic_run(const xrt::bo& instruction, xrt::run& run) {
+        static const bool fresh = std::getenv("INKLING2_TEST_NEW_RUNS") != nullptr;
+        if (fresh) return;
+        const void* key = instruction.map<const void*>();
+        for (auto& [at, kept] : classic_runs_)
+            if (at == key) {
+                kept = std::move(run);
+                return;
+            }
+        classic_runs_.emplace_back(key, std::move(run));
+    }
+
+    std::vector<std::pair<const void*, xrt::run>> classic_runs_;
 
     // Host work for the next launch's time on the device (while_waiting).
     std::function<void()> waiting_work_;
