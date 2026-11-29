@@ -50,10 +50,15 @@ if KV_KEY_BITS:
     # scales start, 32 FP32 a chunk, and the chunk records are read up to their scales (relative_attention.cc).
     LINE_AT = 128 + 2 * 16 * 32 * 2 + 64
     LINE_CHUNKS = (QUERY_BYTES - LINE_AT) // (4 * TK)
+    # A gated stream (a lined one that goes on to the output projection, designs/inkling2/gated_output.h): the row's
+    # gate factors for the head are the record's last 512 bytes, 16 BF16 for each eight, so it has fewer lines.
+    GATE_AT = QUERY_BYTES - HD // 8 * 16 * 2
+    GATED_CHUNKS = (GATE_AT - LINE_AT) // (4 * TK)
 else:
     QUERY_BYTES = 128 + 4 * (HD + RD) * TQ
     KV_BYTES = 4 * (TK * HD + RD * STRIP)
     KV_STATIC_BYTES = KV_STATIC_CHUNKS = 0
+    GATED_CHUNKS = 0
     LINE_AT = LINE_CHUNKS = 0
 OUT_FLOATS = TQ * (HD + 2)
 SHARED_ROWS, SHARED_FRAME_FLOATS = 4, 4 * TN

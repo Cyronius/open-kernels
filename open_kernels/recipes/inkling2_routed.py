@@ -349,6 +349,14 @@ def main():
                         raise ValueError("a lined attention tier needs the plain tier of its chunk count")
                     lined[n] = root
                 singleton.update({f"lined-attention-{n}": root for n, root in sorted(lined.items())})
+                # Lined tiers that go on to the output projection in the same launch, when the export built them.
+                merged = {}
+                for root in args.singleton_decode.glob("singleton-merged-attention-*"):
+                    n = int(root.name.removeprefix("singleton-merged-attention-"))
+                    if n not in lined or root.name != f"singleton-merged-attention-{n}":
+                        raise ValueError("a merged attention tier needs the lined tier of its chunk count")
+                    merged[n] = root
+                singleton.update({f"merged-attention-{n}": root for n, root in sorted(merged.items())})
             # The screening head in the decode image, when the bundle has the screening head.
             head_root = args.singleton_decode / "singleton-head"
             if args.head_screen and (head_root / "insts.bin").is_file():
@@ -543,6 +551,10 @@ def main():
                      if name.startswith("lined-attention-")}
             if lined:
                 manifest["singleton_decode"]["lined_attention"] = lined
+            merged = {name.removeprefix("merged-attention-"): streams[name] for name in singleton
+                      if name.startswith("merged-attention-")}
+            if merged:
+                manifest["singleton_decode"]["merged_attention"] = merged
         if "head" in singleton:
             manifest["singleton_decode"]["head"] = streams["head"]
         # A dense stream whose last column computes fewer bands (the engine places its output tiles around them).

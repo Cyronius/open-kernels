@@ -171,11 +171,15 @@ def instrument_npu(src):
                    '            if (used == tier.chunks) attn.kv.sync(XCL_BO_SYNC_BO_TO_DEVICE, kv_heads * used * bytes, 0);\n'):
         indent = anchor[:len(anchor) - len(anchor.lstrip())]
         npu = change(npu, anchor, f'{indent}perf::Measure kv_sync{{perf::attention_kv_sync}};\n' + anchor)
-    npu = insert(npu, 'const auto attend_tile = [&](size_t token, size_t rows, size_t first, size_t last, bool sink, const Tier& tier,\n                                     const xrt::bo& kv, bool fixed = false, const Tier* in_query = nullptr) {',
+    npu = insert(npu, 'const auto attend_tile = [&](size_t token, size_t rows, size_t first, size_t last, bool sink, const Tier& tier,\n                                     const xrt::bo& kv, bool fixed = false, const Tier* in_query = nullptr,\n                                     const MergedTier* merged = nullptr) {',
                  '            const auto query_start = perf::Clock::now();')
     npu = insert(npu, '            attn.query.sync(XCL_BO_SYNC_BO_TO_DEVICE, query_size, 0);',
                  '            perf::add(perf::attention_query, query_start);\n'
                  '            const auto dispatch_start = perf::Clock::now();')
+    # A merged launch (the attention and the output projection) counts as the attention's dispatch.
+    npu = insert(npu, '                gated_->done = true;',
+                 '                perf::add(view.window ? perf::attention_sliding_dispatch : perf::attention_full_dispatch,\n'
+                 '                          dispatch_start);')
     npu = insert(npu, '                                           kv_heads * mode.output_column, "relative attention");',
                  '            perf::add(view.window ? perf::attention_sliding_dispatch : perf::attention_full_dispatch,\n'
                  '                      dispatch_start);\n'

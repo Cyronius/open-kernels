@@ -15,9 +15,11 @@
 // A lined launch (header word 9 set; one row, at most line_chunks chunks) has the row's bias for this core's head
 // in its query record, 32 FP32 a chunk from line_at: its chunk records are read up to their scales only, so a
 // decode step does not write the bias into every chunk of the window again.
-// Query record: header (word 5 head in group, word 6 rows, word 8 static chunks, word 9 lined), FP32 sinks at
-// +64, int16 Q [row tile 2][d step 16][4 rows x 8 d] at +128, then one FP32 power-of-two scale per row, then the
-// bias lines of a lined launch.
+// A gated launch (header word 10 set; one row) hands the output projection its input: gated_output.h. This
+// kernel does not read the word.
+// Query record: header (word 5 head in group, word 6 rows, word 8 static chunks, word 9 lined, word 10 gated),
+// FP32 sinks at +64, int16 Q [row tile 2][d step 16][4 rows x 8 d] at +128, then one FP32 power-of-two scale per
+// row, then the bias lines of a lined launch, and in the record's last 2,048 bytes the factors of a gated one.
 // Result: FP32 sums [row tile 2][d tile 16][4 rows x 8 d], then peak and mass per row at the BF16 layout's offsets.
 namespace {
 #ifndef INKLING2_KV_KEY_BITS

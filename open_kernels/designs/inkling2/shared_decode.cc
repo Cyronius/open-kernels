@@ -1,4 +1,5 @@
 #ifdef INKLING2_SINGLETON
+#include "gated_output.h"
 #include "iq4_lut.h"
 #include "situ.h"
 
@@ -131,6 +132,75 @@ extern "C" void inkling_shared_kv(const uint8_t* __restrict src, uint8_t* __rest
     constexpr unsigned bytes = activation_group * activation_bytes;
     copy_bytes(src, kv + frame * bytes, bytes);
 }
+
+#ifdef INKLING2_SINGLETON
+// A gated launch's result (gated_output.h; `query`: the launch's query record, whose word 10 says that it is
+// gated) before its frames go out: the start of the result becomes the head's four activation tiles, which the
+// first frame then carries. Any other launch's result is left as it is. The query record's codes, which the
+// launch has finished with, are the scratch.
+// Optimized for size: the image has under 100 bytes of program memory left.
+extern "C" __attribute__((minsize)) void inkling_shared_gate(float* __restrict result, uint8_t* __restrict query) {
+    if (!reinterpret_cast<const int32_t*>(query)[10]) return;
+    aie::set_rounding(aie::rounding_mode::conv_even);
+    const auto* factors = reinterpret_cast<const bfloat16*>(query + inkling_gated::factors_at);
+    auto* slots = reinterpret_cast<float*>(query + inkling_gated::scratch_at);
+    // 1 / mass as a BF16: a bit-pattern seed (5% off at most) and two Newton steps r (2 - mass r), each with the
+    // step's r rounded to BF16.
+    const v16f mass = aie::broadcast<float, 16>(result[inkling_gated::mass_at]);
+    v16b mh, ml, rb;
+    split16(mass, mh, ml);
+    accf16 r;
+    r.from_vector(aie::sub(aie::broadcast<int32_t, 16>(0x7ef311c7), mass.cast_to<int32_t>()).cast_to<float>());
+#pragma clang loop unroll(disable)
+    for (unsigned i = 0; i < 2; ++i) {
+        rb = r.to_vector<bfloat16>();
+        accf16 t = aie::mul(mh, rb);
+        t = aie::mac(t, ml, rb);
+        accf16 two;
+        two.from_vector(aie::broadcast<float, 16>(2.0f));
+        t = aie::sub(two, t);
+        const v16b th = t.to_vector<bfloat16>();
+        r = aie::mul(th, rb);
+        r = aie::mac(r, aie::sub(t, th).to_vector<bfloat16>(), rb);
+    }
+    rb = r.to_vector<bfloat16>();
+    // sums * factor, laid out as the group's codes will be: a slot of 64 bytes, a tile's header slot before its
+    // four groups. A group's first eight lanes are the row's; the others are zero in the sums.
+    auto bits = aie::zeros<int32_t, 16>();
+#pragma clang loop unroll(disable)
+    for (unsigned g = 0; g < 16; ++g) {
+        accf16 s;
+        s.from_vector(aie::load_v<16>(result + 32 * g));
+        const auto f = aie::load_v<16>(factors + 16 * g);
+        const v16b sh = s.to_vector<bfloat16>();
+        accf16 p = aie::mul(sh, f);
+        p = aie::mac(p, aie::sub(s, sh).to_vector<bfloat16>(), f);
+        const v16f x = p.to_vector<float>();
+        aie::store_v(slots + 16 * (g + g / 4 + 1), x);
+        bits = aie::max(bits, aie::bit_and(x.cast_to<int32_t>(), aie::broadcast<int32_t, 16>(0x7f800000)));
+    }
+    // One power of two for the head's tiles. Codes below 2^14: the float to int16 conversion wraps at 2^15.
+    // At most 2^100, so that the header's exponent stays above zero.
+    const int32_t top = aie::reduce_max(bits) >> 23;
+    const int32_t shift = 140 - top < 100 ? 140 - top : 100;
+    // Every slot to codes over the start of the result; the header slots hold nothing yet.
+    auto* tile = reinterpret_cast<int16_t*>(result);
+#pragma clang loop unroll(disable)
+    for (unsigned slot = 0; slot < 20; ++slot) {
+        auto lane = aie::zeros<int16_t, 32>();
+        lane.insert(0, aie::to_fixed<int16_t>(aie::load_v<16>(slots + 16 * slot), shift));
+        aie::store_v(tile + 32 * slot, lane);
+    }
+    // The header's scale is 2^-shift / mass. For a non-finite sum, or a mass that is zero or not finite (its
+    // reciprocal then is not), a NaN scale makes the projection's output non-finite, which the host rejects.
+    const int32_t rbits = rb.cast_to<int16_t>().get(0);
+    const bool bad = top == 255 || (rbits & 0x7f80) == 0x7f80;
+    auto header = aie::broadcast<int16_t, 32>(128);
+    header.insert(0, aie::broadcast<int16_t, 8>(bad ? 0x7fc0 : static_cast<int16_t>(rbits - (shift << 7))));
+#pragma clang loop unroll(full)
+    for (unsigned t = 0; t < 4; ++t) aie::store_v(tile + 160 * t, header);
+}
+#endif
 
 extern "C" void inkling_shared_output(const float* __restrict result, float* __restrict out, int32_t frame) {
     const unsigned at = frame * frame_values;

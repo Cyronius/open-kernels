@@ -1594,6 +1594,27 @@ struct Inkling2Host::Impl {
         }
         if (!projected_inputs) sinks = host_projection(l.sink, q_input);
         Rows a;
+        // A decode row whose projections are on the device: the projector may run the attention and the gated
+        // output projection in one launch (project_attention_gated), from the gate factors.
+        const bool gated_row = expert_projector && dense && projected_inputs && x.count() == 1 && !match_singleton &&
+                               expert_projector->gated_attention();
+        bool gated_done = false;
+        Rows attention_output;
+        std::vector<float> factors;
+        if (gated_row) {
+            // Eight at a time: the route rounds the factors to BF16, and a scalar exp for each was 15-30 us a visit.
+            factors.resize(gate.data.size());
+            size_t j = 0;
+#ifdef __AVX2__
+            const __m256 one = _mm256_set1_ps(1.0f), sign = _mm256_set1_ps(-0.0f);
+            for (; j + 8 <= factors.size(); j += 8) {
+                const __m256 e = exp8(_mm256_xor_ps(_mm256_loadu_ps(gate.data.data() + j), sign));
+                _mm256_storeu_ps(factors.data() + j, _mm256_div_ps(one, _mm256_add_ps(one, e)));
+            }
+#endif
+            for (; j < factors.size(); ++j) factors[j] = sigmoid(gate.data[j]);
+            attention_output = Rows(1, hidden, Rows::Raw{});
+        }
         if (expert_projector) {
             // A prefill chunk longer than an attention block attends a block at a time. The K and V rows of the
             // chunk's earlier blocks go into this visit's cache first, so each block is the view a separate
@@ -1628,7 +1649,20 @@ struct Inkling2Host::Impl {
             }
             for (size_t t = 0; t < x.count() && !blocks_done; t += step) {
                 const size_t rows = std::min(step, x.count() - t);
-                auto part = expert_projector->project_attention(view_at(t));
+                std::vector<float> part;
+                if (gated_row) {
+                    // A decode row: the router and this visit's last controller are next on the host.
+                    if (warm_weights)
+                        expert_projector->while_waiting([&l, looped = !messages.empty()] {
+                            if (looped) l.controller[3].touch_weights();
+                            touch(l.router);
+                        });
+                    gated_done = expert_projector->project_attention_gated(view_at(t), factors.data(), file, i,
+                                                                           attention_output.data.data(), part);
+                    if (gated_done) break;
+                } else {
+                    part = expert_projector->project_attention(view_at(t));
+                }
                 if (step == x.count()) {
                     a.data = std::move(part);
                     break;
@@ -1637,7 +1671,9 @@ struct Inkling2Host::Impl {
                 a.data.insert(a.data.end(), part.begin(), part.end());
             }
         }
-        if (a.data.empty()) {
+        if (gated_done) {
+            // attention_output holds the projection.
+        } else if (a.data.empty()) {
             if (state.key.keys_retired()) fail("the NPU owns archived attention keys");
             a = attend(l, q, r, sinks, pos, state, next);
         } else {
@@ -1646,10 +1682,15 @@ struct Inkling2Host::Impl {
         }
         if (!projected_inputs) gate = host_projection(l.gate, q_input);
         const long long gated = static_cast<long long>(a.data.size());
+        if (gated_row) {
+            for (long long j = 0; j < gated; ++j) a.data[j] *= factors[static_cast<size_t>(j)];
+        } else {
 #pragma omp parallel for schedule(static) if (gated >= 65536)
-        for (long long j = 0; j < gated; ++j) a.data[j] *= sigmoid(gate.data[j]);
-        Rows attention_output;
-        if (dense) {
+            for (long long j = 0; j < gated; ++j) a.data[j] *= sigmoid(gate.data[j]);
+        }
+        if (gated_done) {
+            // One launch did both.
+        } else if (dense) {
             attention_output = Rows(x.count(), hidden, Rows::Raw{});
             const size_t batch = match_singleton ? expert_projector->singleton_rows() : 0;
             if (batch > 1) {
@@ -1663,8 +1704,9 @@ struct Inkling2Host::Impl {
                         fail("singleton verification output projection is unavailable");
             } else {
                 if ((bfp_act_mask() & 8) && x.count() >= 16) bfp_round(a.data.data(), a.data.size());
-                // A decode row: the router and this visit's last controller are next on the host.
-                if (x.count() == 1 && warm_weights)
+                // A decode row: the router and this visit's last controller are next on the host (a gated row
+                // has touched them behind its attention launch).
+                if (x.count() == 1 && warm_weights && !gated_row)
                     expert_projector->while_waiting([&l, looped = !messages.empty()] {
                         if (looped) l.controller[3].touch_weights();
                         touch(l.router);

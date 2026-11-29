@@ -79,6 +79,12 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
                 yield f"singleton-lined-attention-{chunks}", "inkling2/shared_decode.py", dict(
                     INKLING2_SHARED_SINGLETON=1, INKLING2_SHARED_FORMAT="q8", INKLING2_SHARED_K=0,
                     INKLING2_SHARED_CHUNKS=chunks, INKLING2_SHARED_LINED=1)
+                # The same tier going on to the output projection in one launch (shared_decode.py `merged`), on the
+                # six columns of the output stream below.
+                yield f"singleton-merged-attention-{chunks}", "inkling2/shared_decode.py", dict(
+                    INKLING2_SHARED_SINGLETON=1, INKLING2_SHARED_FORMAT="q8", INKLING2_SHARED_K=0,
+                    INKLING2_SHARED_CHUNKS=chunks, INKLING2_SHARED_LINED=1, INKLING2_SHARED_MERGED=3072,
+                    INKLING2_SHARED_SLOTS=6)
         # The screening head in this image (half the padded vocabulary a launch), so that decode stays in its context.
         if head_screen:
             yield "singleton-head", "inkling2/shared_decode.py", dict(

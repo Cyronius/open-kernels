@@ -6470,6 +6470,35 @@ next launch through a plain tier (a verify pass, or a tile outside the resident 
 again, as it always has. The values are those the record would have held, so the sums are the same bits.
 `INKLING2_TEST_NO_LINED_ATTENTION=1` keeps the plain tiers.
 
+`singleton_decode.merged_attention` (a chunk count to `singleton-merged-attention-<n>.bin`, each beside the lined
+tier of that count) names lined tiers that go on to the attention output projection in the same launch
+(`designs/inkling2/shared_decode.py` `merged`, `gated_output.h`). The stream's buffers are the query records, the
+chunk records, the output projection's weights in the layout of `singleton-output.bin`, and one output: the
+projection's sums as that stream drains them, then the attention's result frames. Its first leg is the lined
+tier's; then it writes every core's control word again and runs the projection on the output stream's six columns,
+each reading the 24 heads' first result frames back from DDR as its activations. For that, query header word 10
+marks the launch as gated and the record's last 512 bytes hold the row's gate factors for the head (the sigmoid of
+the gate: 16 groups of eight BF16 and eight zeros, so a record then has lines for 51 chunks). After the last chunk a
+head core turns the start of its result into the head's four activation tiles (`inkling_shared_gate`): sums times
+factor as int16 codes below 2^14 with one power of two for the head, and 2^-shift / mass, from two Newton steps, as
+the BF16 scale of every tile. The image calls it after every attention launch and it returns at once unless word 10
+is set, so every query header writes the word. The reader takes a merged tier when a decode row's visit is one
+lined launch (`project_attention_gated`): a token then makes 146 launches where it made 194, and the host neither
+divides by the mass, gates nor packs. The factors, 1 / mass and the projection's product of a tile's scale with a
+weight scale are rounded to BF16 on this route, which the two-launch route does not do, so a decode row is no
+longer the bits of the same row in a verify pass (which keeps two launches): the projection's output is 0.36%
+(median relative rms) from the two-launch route's, and the rows are as far from llama.cpp's F16 logits as before
+(mean KL 0.0112 against 0.0118). `INKLING2_TEST_NO_MERGED_ATTENTION=1` keeps two launches, and with it decode and
+verify rows are the same bits again; `INKLING2_TEST_MERGED_CHECK=1` runs both and prints their distance. The
+worker's control word is unpacked with masks (a remainder was a call into the runtime's division, 160 bytes of an
+image that has 116 bytes of program memory left with the gate in it).
+
+The host's team is bound to cores while the machine is quiet (`place_host_threads`, Linux): every thread but the
+first on a core of its own, both hardware threads, when the other work on the machine (the processors' busy time
+less the process's own, looked at once a second at the start of a visit) is under an eighth of the cores, and
+released to the scheduler above that. `INKLING2_TEST_NO_THREAD_SPREAD=1` never binds;
+`INKLING2_TEST_THREAD_SPREAD=1` always does.
+
 **Acceptance criteria:** A contiguous prompt and a prompt split across block boundaries preserve the committed
 visit state and match the reference within the measured route tolerances. Report host stages and device timings
 separately during prefill and single-token decode. Verify long prefixes, the sliding boundary and incomplete tails.

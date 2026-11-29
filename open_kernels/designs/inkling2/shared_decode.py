@@ -19,8 +19,8 @@ sys.path.insert(0, str(HERE.parents[1]))
 from gguf_pool import IQ4_NL_PAIRS, IQ4_NL_VALUES  # noqa: E402
 from ironutil import include_dirs  # noqa: E402
 from recipes.inkling2_attention import (  # noqa: E402
-    GROUP, KV_BYTES, KV_FORMAT, KV_KEY_BITS, KV_STATIC_BYTES, KV_STATIC_CHUNKS, KV_VALUE_BITS, LINE_CHUNKS, OUT_FLOATS,
-    QUERY_BYTES,
+    GATED_CHUNKS, GROUP, KV_BYTES, KV_FORMAT, KV_KEY_BITS, KV_STATIC_BYTES, KV_STATIC_CHUNKS, KV_VALUE_BITS, LINE_CHUNKS,
+    OUT_FLOATS, QUERY_BYTES,
     SHARED_FRAME_FLOATS as FRAME_VALUES,
     SHARED_FRAMES as OUT_FRAMES, SHARED_ROWS as ROWS, TK, TQ, shared_query_frames, shared_weight_bytes,
 )
@@ -42,7 +42,8 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                   bands: CompileTime[int] = BANDS, moe: CompileTime[bool] = False,
                   static: CompileTime[bool] = False, slots: CompileTime[int] = SLOTS,
                   last_bands: CompileTime[int] = 0, one_input: CompileTime[bool] = False,
-                  lined: CompileTime[bool] = False, source_hash: CompileTime[int] = 0):
+                  lined: CompileTime[bool] = False, merged: CompileTime[int] = 0,
+                  source_hash: CompileTime[int] = 0):
     # `one_input`: a dense projection's columns all read the same activations (one token's, or the same rows of a
     # verify block), so they read one copy at offset 0 and the host packs and syncs it once.
     if one_input and (not singleton or not k or moe):
@@ -64,9 +65,14 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
     # the stream reads each chunk record up to its scales and leaves the record's own bias in DDR.
     if lined and (k or static or not singleton or not KV_STATIC_BYTES or not 1 <= chunks <= LINE_CHUNKS):
         raise ValueError("a lined attention tier needs the singleton image of a quantized K/V cache and few chunks")
+    # `merged`: a lined attention tier that goes on, in the same launch, to the output projection of `merged`
+    # inputs on `slots` columns. The head cores write the row's gated output as the projection's activation tiles
+    # (gated_output.h), one frame of four tiles a head; the stream drains them and reads them back from DDR.
+    if merged and (not lined or not KV_KEY_BITS or chunks > GATED_CHUNKS or merged != SLOTS * GROUP * ACT_GROUP * TK):
+        raise ValueError("a merged stream is a lined attention tier and the projection of every head's output")
     # A dense projection with fewer output tiles than the array has cores reads and drains `slots` columns: the
     # engine packs its tiles a column at a time. The other columns' cores wait for the next launch's first record.
-    if slots != SLOTS and (not 1 <= slots < SLOTS or not singleton or not k or moe):
+    if slots != SLOTS and (not 1 <= slots < SLOTS or not singleton or not (k or merged) or moe):
         raise ValueError("only a singleton dense projection can leave columns out")
     if k == 0:
         if not 1 <= chunks <= (KV_STATIC_CHUNKS if static else 128) or bands != OUT_FRAMES:
@@ -128,6 +134,8 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
     copy_query = Kernel("inkling_shared_query", eo, [bty, q_ty, np.int32])
     copy_kv = Kernel("inkling_shared_kv", eo, [aty, kv_ty, np.int32])
     emit = Kernel("inkling_shared_output", eo, [o_ty, cty, np.int32])
+    # Quantized K/V only: the header of a BF16 query record has no word for it.
+    gate = Kernel("inkling_shared_gate", eo, [o_ty, q_ty]) if singleton and KV_KEY_BITS else None
     emit_zero = Kernel("inkling_shared_zero", eo, [cty])
     external = ExternalFunction("inkling_attn_init", source_file=str(HERE / "relative_attention.cc"),
                                 arg_types=[q_ty, o_ty], include_dirs=include_dirs(),
@@ -187,7 +195,8 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
     def make_worker(is_query_head):
         def work(a, b, c, mode, lut0, lut1, query, kv, result, scores, probs, *rest):
             gate, halves, held, held_a, kernels = rest if singleton else (None, None, None, None, rest[0])
-            expert_fn, situ_fn, copy_q, copy_k, init_fn, step_fn, emit_fn, zero_fn, hold_w_fn, hold_a_fn = kernels
+            (expert_fn, situ_fn, copy_q, copy_k, init_fn, step_fn, emit_fn, zero_fn, hold_w_fn, hold_a_fn,
+             gate_fn) = kernels
             hold = (hold_w_fn, hold_a_fn)
             first = b.acquire(1)
             # The first B record always arrives after the RTP writes. This orders
@@ -198,10 +207,11 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                 hold_w_fn(first, held)
                 b.release(1)
                 first = held
-                kind = word % 2
-                fused = (word // 2) % 2
-                flags = ((word // 4) % 4) * 2
-                band_count = (word // 16) % 64
+                # Fields by mask: a remainder was a call into the runtime's division, 160 bytes of the image.
+                kind = word & 1
+                fused = (word // 2) & 1
+                flags = ((word // 4) & 3) * 2
+                band_count = (word // 16) & 63
                 count = word // 1024
                 records = 4 - flags  # 4 Q8_0 records or 2 IQ4_NL records per activation frame
                 for _ in range_(fused):
@@ -257,6 +267,9 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                         a.release(1)
                     if is_query_head:
                         step_fn(query, kv, result, scores, probs, chunk)
+                if is_query_head and gate_fn is not None:
+                    # A gated launch's first frame is the output projection's input (gated_output.h).
+                    gate_fn(result, query)
                 for i in range_(OUT_FRAMES):
                     frame = c.acquire(1)
                     if is_query_head:
@@ -291,7 +304,7 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                 a_core.cons(depth=1) if singleton else a_core.cons(), b_core[row].cons(), c_core[row].prod(), mode,
                 Buffer(table_ty, initial_value=lookup, address=0xBC00 if pair_lut else 0xBFC0),
                 Buffer(table_ty, initial_value=lookup, address=0xFC00 if pair_lut else 0xFFC0), *scratch,
-                (expert, situ, copy_query, copy_kv, init, step, emit, emit_zero, hold_w, hold_a),
+                (expert, situ, copy_query, copy_kv, init, step, emit, emit_zero, hold_w, hold_a, gate),
             ]))
         ap.append(a.prod(tile=shim))
         bp.append(b.prod(tile=shim))
@@ -388,7 +401,47 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
             b_prods[col].fill(down_weights, tap=weight_tap(SLOTS * b_bytes, col, b_bytes, stripe), group=group)
         group.finish()
 
-    if moe:
+    # Merged stream buffers: the query records, the chunk records, the projection's weights (the layout of the
+    # singleton output stream: one band of Q8_0 records a core), then [y of all slots | the attention's frames].
+    m_tiles = merged // TK
+    m_stripe = m_tiles * b_frame
+    m_b_bytes = ROWS * m_stripe
+    m_c_elems = ROWS * FRAME_VALUES
+    m_out = SLOTS * (m_c_elems + c_elems)
+
+    def merged_sequence(queries, records, weights, out, a_prods, b_prods, c_conss):
+        for mode in controls:
+            mode[0] = pack_mode(1, chunks, read_bytes // a_frame, 0, 0)
+        group = TaskGroup()
+        for col in range(SLOTS):
+            c_conss[col].drain(out, tap=TensorAccessPattern(
+                (m_out,), SLOTS * m_c_elems + col * c_elems, [1, 1, c_elems // 256, 256], [0, 0, 256, 1]),
+                wait=True, group=group)
+            a_prods[col].fill(records, tap=TensorAccessPattern(
+                (SLOTS, a_bytes), col * a_bytes, [1, chunks, read_bytes // 256, 256], [0, record_bytes, 256, 1]),
+                group=group)
+            b_prods[col].fill(queries, tap=weight_tap(SLOTS * b_bytes, col, b_bytes, stripe), group=group)
+        group.finish()
+        # The projection: every core's control word again, then its records. Each column reads the heads' first
+        # frames in head order (a head's frame is its core's first of the column's first joined object).
+        for mode in controls:
+            mode[0] = pack_mode(0, m_tiles // ACT_GROUP, 1, 0, 0)
+        group = TaskGroup()
+        for col in range(slots):
+            c_conss[col].drain(out, tap=TensorAccessPattern(
+                (m_out,), col * m_c_elems, [1, 1, m_c_elems // 256, 256], [0, 0, 256, 1]), wait=True, group=group)
+            a_prods[col].fill(out, tap=TensorAccessPattern(
+                (m_out,), SLOTS * m_c_elems, [1, SLOTS, GROUP, ACT_GROUP * ACT_BYTES // 4],
+                [0, c_elems, FRAME_VALUES, 1]), group=group)
+            b_prods[col].fill(weights, tap=TensorAccessPattern(
+                (SLOTS, m_b_bytes), col * m_b_bytes, [1, m_stripe // b_frame, ROWS, b_frame],
+                [0, b_frame, m_stripe, 1]), group=group)
+        group.finish()
+
+    if merged:
+        runtime = Runtime(merged_sequence, [byte_type(SLOTS * b_bytes), byte_type(SLOTS * a_bytes),
+                                            byte_type(SLOTS * m_b_bytes), float_type(m_out), ap, bp, cp])
+    elif moe:
         runtime = Runtime(fused_sequence, [byte_type(SLOTS * ROWS * up_stripe), byte_type(x_bytes),
                                            byte_type(SLOTS * b_bytes), float_type(out_elems), ap, bp, cp])
     else:
@@ -410,6 +463,7 @@ SPECIALIZE = {
     "last_bands": int(os.environ.get("INKLING2_SHARED_LAST_BANDS", "0")),
     "one_input": bool(int(os.environ.get("INKLING2_SHARED_ONE_INPUT", "0"))),
     "lined": bool(int(os.environ.get("INKLING2_SHARED_LINED", "0"))),
+    "merged": int(os.environ.get("INKLING2_SHARED_MERGED", "0")),
     "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + IQ4_NL_PAIRS.tobytes()
                                       + os.environ.get("INKLING2_SHARED_PAIR_LUT", "1").encode()
                                       + os.environ.get("INKLING2_SHARED_NULL", "").encode()
@@ -417,5 +471,6 @@ SPECIALIZE = {
                                       + b"".join(p.read_bytes() for p in (
         HERE / "shared_decode.cc", HERE / "block_expert.cc", HERE / "iq4_lut.h", HERE / "relative_attention.cc",
         HERE.parents[1] / "include/vecmath.h", HERE.parents[1] / "recipes/inkling2_attention.py", HERE / "situ.h",
+        HERE / "gated_output.h",
     ))).hexdigest()[:8], 16),
 }

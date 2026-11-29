@@ -43,6 +43,8 @@
 #ifdef __linux__
 #include <sched.h>
 #include <sys/prctl.h>
+#include <sys/times.h>
+#include <unistd.h>
 #endif
 #include <atomic>
 
@@ -410,6 +412,19 @@ struct SingletonDecode {
             }
             std::sort(lined_attention.begin(), lined_attention.end());
         }
+        // Lined tiers that go on to the output projection in the same launch (attention_layout::MergedTier).
+        if (const auto found = manifest.find("merged_attention"); found != manifest.end()) {
+            if (!found->is_object() || found->empty()) fail("invalid merged attention tiers");
+            for (const auto& [name, file] : found->items()) {
+                const size_t chunks = std::stoul(name);
+                if (std::to_string(chunks) != name ||
+                    std::find(lined_attention.begin(), lined_attention.end(), chunks) == lined_attention.end())
+                    fail("a merged attention tier needs the lined tier of its chunk count");
+                contract["merged_attention"][name] = "singleton-merged-attention-" + name + ".bin";
+                merged_attention.push_back(chunks);
+            }
+            std::sort(merged_attention.begin(), merged_attention.end());
+        }
         // The screening head in this image (manifest singleton_decode head, singleton_head below).
         if (manifest.contains("head")) contract["head"] = "singleton-head.bin";
         // A dense stream whose last column computes fewer bands (shared_dense::Shape::last_bands).
@@ -452,8 +467,8 @@ struct SingletonDecode {
     // vocabulary a launch, from an IQ4_NL plane of the Q8_0 head; the decode context never changes for the head.
     xrt::bo head;
     size_t head_count = 0;
-    // The chunk counts of the lined attention tiers.
-    std::vector<size_t> lined_attention;
+    // The chunk counts of the lined attention tiers, and of those that go on to the output projection.
+    std::vector<size_t> lined_attention, merged_attention;
 };
 
 namespace singleton_head {
@@ -523,6 +538,11 @@ constexpr size_t q8_rows = 8;
 // query record (relative_attention.cc line_at); a record holds the lines of line_chunks chunks.
 constexpr size_t q8_line_at = q8_query_scale_at + 64;
 constexpr size_t line_chunks = (query_bytes - q8_line_at) / (key_rows * sizeof(float));
+// A gated launch (a lined one that goes on to the output projection; designs/inkling2/gated_output.h): the row's
+// gate factors for the record's head are the record's last bytes, 16 BF16 for each eight of the head's dims with
+// the eight first, so the record has fewer lines.
+constexpr size_t q8_gate_group = 16, q8_gate_at = query_bytes - dim / 8 * q8_gate_group * sizeof(uint16_t);
+constexpr size_t gated_chunks = (q8_gate_at - q8_line_at) / (key_rows * sizeof(float));
 
 struct KvRecord {
     int key_bits = 0, value_bits = 0;   // 0: BF16 words
@@ -586,25 +606,28 @@ void pack_query(const Inkling2AttentionView& view, size_t token, size_t rows, co
 // The header of every head's query record: the tile's key range, the head in its group and whether the
 // tile's chunks are static records.
 void pack_query_header_q8(const QueryHeader& header, bool fixed, uint8_t* dst, size_t stride, size_t rows_per_column,
-                          bool lined = false) {
+                          bool lined = false, bool gated = false) {
     for (size_t head = 0; head < heads; ++head) {
         auto* record = query_record(dst, head, stride, rows_per_column);
         QueryHeader own = header;
         own[5] = static_cast<int32_t>(head % group);
         std::memcpy(record, own.data(), sizeof(own));
-        // Words 8 and 9: static chunks, and the bias in the record's lines.
-        const std::array<int32_t, 2> flags{fixed, lined};
+        // Words 8 to 10: static chunks, the bias in the record's lines, and a gated launch. The image's head cores
+        // read word 10 after every attention launch, so every header writes it.
+        const std::array<int32_t, 3> flags{fixed, lined, gated};
         std::memcpy(record + sizeof(own), flags.data(), sizeof(flags));
     }
 }
 
 void pack_query_q8(const Inkling2AttentionView& view, size_t token, size_t rows, const QueryHeader& header,
-                   bool fixed, uint8_t* dst, size_t stride, size_t rows_per_column, bool lined = false) {
+                   bool fixed, uint8_t* dst, size_t stride, size_t rows_per_column, bool lined = false,
+                   bool gated = false) {
     constexpr float scale = 0.08838834764831844f; // 1/sqrt(128)
     // A record's header, sinks, codes and row scales. The kernel reads nothing else of it but the lines of a lined
-    // launch, which the caller writes, and the buffer's other bytes (the fourth core's stripe) are never read.
+    // launch and the factors of a gated one, which the caller writes, and the buffer's other bytes (the fourth
+    // core's stripe) are never read.
     for (size_t head = 0; head < heads; ++head) std::memset(query_record(dst, head, stride, rows_per_column), 0, q8_line_at);
-    pack_query_header_q8(header, fixed, dst, stride, rows_per_column, lined);
+    pack_query_header_q8(header, fixed, dst, stride, rows_per_column, lined, gated);
     for (size_t head = 0; head < heads; ++head) {
         auto* record = query_record(dst, head, stride, rows_per_column);
         auto* sinks = reinterpret_cast<float*>(record + 64);
@@ -1114,6 +1137,57 @@ struct Tier {
     }
 };
 
+// A lined tier that goes on to the output projection in the same launch (designs/inkling2/shared_decode.py
+// `merged`): its buffers are the query records, the chunk records, the projection's weights, and the projection's
+// sums followed by the attention's result frames, which the stream reads back as the projection's input.
+struct MergedTier {
+    size_t chunks, count;
+    xrt::bo insts;
+
+    static size_t sums_bytes(const shared_dense::Shape& shape) { return shape.output_bytes(); }
+    static size_t output_bytes(const shared_dense::Shape& shape, size_t output_column) {
+        return sums_bytes(shape) + kv_heads * output_column * sizeof(float);
+    }
+
+    MergedTier(xrt::device& device, uint32_t dma_group, const std::filesystem::path& path, size_t capacity,
+               size_t query_column, size_t output_column, size_t record_bytes, size_t record_read,
+               const shared_dense::Shape& shape)
+        : chunks(capacity) {
+        const auto words = read_stream(path);
+        const size_t weight_column = shape.weight_bytes() / shared_dense::columns;
+        const size_t sum_column = sums_bytes(shape) / shared_dense::columns;
+        const size_t frames_at = sums_bytes(shape), frames_column = output_column * sizeof(float);
+        const size_t input_bytes = block_layout::input_bytes(shared_dense::activations, shape.inputs);
+        size_t queries = 0, records = 0, weights = 0, frames = 0, sums = 0, inputs = 0, bd = 0;
+        for (size_t i = 4; i < words.size(); i += stream_patch::op_len(words[i])) {
+            if (stream_patch::op_len(words[i]) > words.size() - i) fail("truncated merged attention stream");
+            if (words[i] == 1) bd = i;
+            if (words[i] != 0x81) continue;
+            if (i + 11 >= words.size() || !bd || words[bd + 2] + 4 != words[i + 6] || words[i + 11])
+                fail("invalid merged attention DMA patch");
+            const size_t arg = words[i + 8], offset = words[i + 10];
+            const size_t length = static_cast<size_t>(words[bd + 4]) * 4;
+            bool valid = false;
+            if (arg == 0) valid = offset == queries++ * query_column && length == query_column;
+            else if (arg == 1) valid = offset == records++ * chunks * record_bytes && length == chunks * record_read;
+            else if (arg == 2) valid = offset == weights++ * weight_column && length == weight_column;
+            else if (arg == 3 && length == frames_column) valid = offset == frames_at + frames++ * frames_column;
+            // Every column of the projection reads the heads' first frames, from the start of the frames.
+            else if (arg == 3 && length == input_bytes) valid = offset == frames_at && ++inputs;
+            else if (arg == 3) valid = offset == sums++ * sum_column && length == sum_column;
+            if (!valid) fail("merged attention DMA does not match the tier and the output projection");
+        }
+        if (queries != kv_heads || records != kv_heads || frames != kv_heads || weights != shape.used ||
+            sums != weights || inputs != weights || shape.last_bands || !shape.one_input ||
+            input_bytes != heads * q8_frame || shape.inputs != q_width)
+            fail("incomplete merged attention stream");
+        count = words.size();
+        insts = xrt::bo(device, count * sizeof(uint32_t), xrt::bo::flags::cacheable, dma_group);
+        std::memcpy(insts.map<void*>(), words.data(), count * sizeof(uint32_t));
+        insts.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    }
+};
+
 struct Attention {
     struct Mode {
         xrt::kernel kernel;
@@ -1177,6 +1251,9 @@ struct Attention {
     std::unique_ptr<Tier> static_tier;
     // Tiers for one decode row with its bias in the query records (manifest singleton_decode lined_attention).
     std::vector<Tier> lined;
+    // Those that go on to the output projection (manifest singleton_decode merged_attention), and their output.
+    std::vector<MergedTier> merged;
+    xrt::bo merged_result;
 
     const Tier* lined_for(size_t tier_chunks) const {
         for (const auto& tier : lined)
@@ -1184,9 +1261,16 @@ struct Attention {
         return nullptr;
     }
 
+    const MergedTier* merged_for(size_t tier_chunks) const {
+        for (const auto& tier : merged)
+            if (tier.chunks == tier_chunks) return &tier;
+        return nullptr;
+    }
+
     Attention(xrt::device& device, const std::filesystem::path& root, const std::vector<size_t>& chunks,
               const DecodeFormats* decode, bool unified, KvRecord format, size_t static_chunks,
-              const std::vector<size_t>& lined_chunks = {})
+              const std::vector<size_t>& lined_chunks = {}, const std::vector<size_t>& merged_chunks = {},
+              const shared_dense::Shape* output = nullptr)
         : shared(decode != nullptr), singleton(unified), record(format) {
         if (!shared) {
             const xrt::xclbin image((root / "relative-attention.xclbin").string());
@@ -1223,6 +1307,15 @@ struct Attention {
                                    root / ("singleton-lined-attention-" + std::to_string(n) + ".bin"), n, query_column,
                                    mode.output_column, record.bytes(), record.static_bytes());
             }
+            merged.reserve(merged_chunks.size());
+            for (size_t n : merged_chunks) {
+                if (!output || n > gated_chunks) fail("a merged attention tier needs the output stream and fewer chunks");
+                merged.emplace_back(device, mode.kernel.group_id(1),
+                                    root / ("singleton-merged-attention-" + std::to_string(n) + ".bin"), n,
+                                    query_column, mode.output_column, record.bytes(), record.static_bytes(), *output);
+            }
+            if (!merged.empty())
+                merged_result = xrt::ext::bo(device, padded_bo(MergedTier::output_bytes(*output, mode.output_column)));
             q_bytes = std::max(q_bytes, kv_heads * query_column);
             out_values = std::max(out_values, kv_heads * mode.output_column);
         }
@@ -1922,65 +2015,119 @@ struct RequantIq4 {
     }
 };
 
-// Test-only, off unless INKLING2_TEST_THREAD_SPREAD is set: each thread of the host's team but the first on a
-// processor core of its own (both of the core's hardware threads). A team that sleeps between loops
-// (OMP_WAIT_POLICY=PASSIVE) is otherwise put back wherever there is room when it wakes, and a thread that moves
-// finds none of its rows or of the weights in its core's cache. The first thread, which also launches and makes
-// other threads, stays free. Linux; cores from the topology in sysfs, within the process's allowed set. A team
-// larger than the cores shares them in turn. On a quiet machine a 1K prefill with every thread bound
-// (GOMP_CPU_AFFINITY) took 2,461 ms against 2,585 (one run each), the loop controllers 137 ms against 221; with
-// the machine oversubscribed a bound thread cannot leave a busy core, so it is not the default.
-void spread_host_threads() {
+// Each thread of the host's team but the first on a processor core of its own (both of the core's hardware
+// threads) while the rest of the machine is quiet. A team that sleeps between loops (OMP_WAIT_POLICY=PASSIVE) is
+// otherwise put back wherever there is room when it wakes, and a thread that moves finds none of its rows or of
+// the weights in its core's cache. The first thread, which also launches and makes other threads, stays free.
+// Linux; cores from the topology in sysfs, within the process's allowed set. A team larger than the cores shares
+// them in turn. On a quiet machine a 1K prefill with every thread bound (GOMP_CPU_AFFINITY) took 2,461 ms against
+// 2,585 (one run each), the loop controllers 137 ms against 221.
+//
+// A bound thread cannot leave a busy core, so the binding follows the machine. Called at the start of a visit,
+// this looks at most once a second: the processors' busy time since the last look, less this process's own, is
+// the other work's share. Below an eighth of the cores the team is bound; above it the threads go back to the
+// scheduler. A look more than ten seconds after the last one only starts a new interval.
+// Test-only: INKLING2_TEST_NO_THREAD_SPREAD=1 never binds; INKLING2_TEST_THREAD_SPREAD=1 binds whatever the load.
+void place_host_threads() {
 #if defined(__linux__) && defined(_OPENMP)
-    static bool done = false;
-    if (done || !std::getenv("INKLING2_TEST_THREAD_SPREAD")) return;
-    done = true;
-    cpu_set_t allowed;
-    CPU_ZERO(&allowed);
-    if (sched_getaffinity(0, sizeof(allowed), &allowed)) return;
-    std::vector<cpu_set_t> cores;
-    cpu_set_t seen;
-    CPU_ZERO(&seen);
-    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-        if (!CPU_ISSET(cpu, &allowed) || CPU_ISSET(cpu, &seen)) continue;
-        cpu_set_t core;
-        CPU_ZERO(&core);
-        CPU_SET(cpu, &core);
-        // "0,16" or "0-1": the hardware threads of this core.
-        std::ifstream list("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list");
-        std::string text;
-        if (list && std::getline(list, text)) {
-            size_t at = 0;
-            while (at < text.size()) {
-                size_t used = 0;
-                int first = 0, last = 0;
-                try {
-                    first = last = std::stoi(text.substr(at), &used);
-                    at += used;
-                    if (at < text.size() && text[at] == '-') {
-                        last = std::stoi(text.substr(at + 1), &used);
-                        at += used + 1;
+    static const bool never = std::getenv("INKLING2_TEST_NO_THREAD_SPREAD") != nullptr;
+    static const bool always = std::getenv("INKLING2_TEST_THREAD_SPREAD") != nullptr;
+    if (never || omp_in_parallel()) return;
+    struct State {
+        cpu_set_t allowed;
+        std::vector<cpu_set_t> cores;
+        std::chrono::steady_clock::time_point last;
+        unsigned long long busy = 0, own = 0;
+        bool sampled = false, bound = false;
+        int team = 0;
+    };
+    static State state = [] {
+        State made;
+        CPU_ZERO(&made.allowed);
+        if (sched_getaffinity(0, sizeof(made.allowed), &made.allowed)) return made;
+        cpu_set_t seen;
+        CPU_ZERO(&seen);
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (!CPU_ISSET(cpu, &made.allowed) || CPU_ISSET(cpu, &seen)) continue;
+            cpu_set_t core;
+            CPU_ZERO(&core);
+            CPU_SET(cpu, &core);
+            // "0,16" or "0-1": the hardware threads of this core.
+            std::ifstream list("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list");
+            std::string text;
+            if (list && std::getline(list, text)) {
+                size_t at = 0;
+                while (at < text.size()) {
+                    size_t used = 0;
+                    int first = 0, last = 0;
+                    try {
+                        first = last = std::stoi(text.substr(at), &used);
+                        at += used;
+                        if (at < text.size() && text[at] == '-') {
+                            last = std::stoi(text.substr(at + 1), &used);
+                            at += used + 1;
+                        }
+                    } catch (const std::exception&) {
+                        break;
                     }
-                } catch (const std::exception&) {
-                    break;
+                    for (int sibling = first; sibling <= last && sibling < CPU_SETSIZE; ++sibling)
+                        if (sibling >= 0 && CPU_ISSET(sibling, &made.allowed)) CPU_SET(sibling, &core);
+                    if (at < text.size() && text[at] == ',') ++at;
+                    else break;
                 }
-                for (int sibling = first; sibling <= last && sibling < CPU_SETSIZE; ++sibling)
-                    if (sibling >= 0 && CPU_ISSET(sibling, &allowed)) CPU_SET(sibling, &core);
-                if (at < text.size() && text[at] == ',') ++at;
-                else break;
             }
+            CPU_OR(&seen, &seen, &core);
+            made.cores.push_back(core);
         }
-        CPU_OR(&seen, &seen, &core);
-        cores.push_back(core);
+        return made;
+    }();
+    if (state.cores.size() < 2) return;
+    const auto now = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(now - state.last).count();
+    const int team = omp_get_max_threads();
+    if (state.sampled && seconds < 1.0 && team == state.team) return;
+    bool bind = state.bound;
+    if (always) {
+        bind = true;
+    } else {
+        // The first line of /proc/stat: the clock ticks of all processors by state.
+        std::ifstream stat("/proc/stat");
+        std::string label;
+        unsigned long long user = 0, nice = 0, system = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+        if (!(stat >> label >> user >> nice >> system >> idle >> iowait >> irq >> softirq >> steal)) return;
+        const unsigned long long busy = user + nice + system + irq + softirq + steal;
+        struct tms mine;
+        times(&mine);
+        const unsigned long long own = static_cast<unsigned long long>(mine.tms_utime + mine.tms_stime);
+        const double ticks = static_cast<double>(sysconf(_SC_CLK_TCK));
+        if (state.sampled && seconds < 10.0 && seconds >= 1.0 && ticks > 0) {
+            const double others = (static_cast<double>(busy - state.busy) - static_cast<double>(own - state.own)) /
+                                  (ticks * seconds);
+            bind = others < static_cast<double>(state.cores.size()) / 8;
+        }
+        if (seconds >= 1.0 || !state.sampled) {
+            state.busy = busy;
+            state.own = own;
+            state.last = now;
+        }
+        state.sampled = true;
     }
-    if (cores.size() < 2) return;
+    if (always && !state.sampled) {
+        state.sampled = true;
+        state.last = now;
+    }
+    if (bind == state.bound && team == state.team) return;
+    state.bound = bind;
+    state.team = team;
+    const auto* cores = &state.cores;
+    const auto* allowed = &state.allowed;
 #pragma omp parallel
     {
         const int thread = omp_get_thread_num();
         // Core 0 is left to the first thread when the team leaves room for it.
-        const size_t team = static_cast<size_t>(omp_get_num_threads());
-        const size_t core = team <= cores.size() ? static_cast<size_t>(thread) : static_cast<size_t>(thread) % cores.size();
-        if (thread) sched_setaffinity(0, sizeof(cpu_set_t), &cores[core % cores.size()]);
+        const size_t count = static_cast<size_t>(omp_get_num_threads());
+        const size_t core = count <= cores->size() ? static_cast<size_t>(thread) : static_cast<size_t>(thread) % cores->size();
+        if (thread) sched_setaffinity(0, sizeof(cpu_set_t), bind ? &(*cores)[core % cores->size()] : allowed);
     }
 #endif
 }
@@ -1990,7 +2137,7 @@ public:
     NpuExperts(const std::filesystem::path& root, unsigned timeout_ms)
         : device_(0u), root_(root), timeout_(timeout_ms) {
         if (!timeout_ms) fail("dispatch timeout must be positive");
-        spread_host_threads();
+        place_host_threads();
         std::ifstream manifest(root / "manifest.json");
         if (!manifest) fail("could not open the routed bundle manifest");
         const auto info = nlohmann::json::parse(manifest);
@@ -2213,7 +2360,10 @@ public:
                                                                     shared_attention ? &decode_formats_ : nullptr, singleton_ != nullptr,
                                                                     kv_record_, kv_static_chunks_,
                                                                     singleton_ ? singleton_->lined_attention
-                                                                               : std::vector<size_t>{});
+                                                                               : std::vector<size_t>{},
+                                                                    singleton_ ? singleton_->merged_attention
+                                                                               : std::vector<size_t>{},
+                                                                    singleton_ ? &singleton_->dense.at(1).shape : nullptr);
         }
         if (head) head_ = std::make_unique<Head>(device_, root, "head", 1);
         if (dense) dense_ = std::make_unique<dense_layout::Dense>(device_, root);
@@ -2684,6 +2834,7 @@ public:
                                   const std::array<const float*, 3>& inputs,
                                   const Inkling2AttentionProjections& out) override {
         if (!dense_) return false;
+        place_host_threads();
         using namespace attention_layout;
         using namespace dense_layout;
         const Part q{"attn_q", q_width, out.query}, k{"attn_k", kv_width, out.key}, v{"attn_v", kv_width, out.value};
@@ -2791,6 +2942,49 @@ public:
         return true;
     }
 
+    // A decode row whose visit is one lined launch takes the tier's merged stream when the bundle has one: the
+    // head cores scale the row's output by `factors` and hand it to the output projection in the same launch
+    // (designs/inkling2/gated_output.h), so the token saves a launch and the host's gating and packing a visit.
+    // The factors, the row's 1 / mass and the projection's row scales are rounded to BF16 on that route, which
+    // the two-launch route does not do: its rows differ from a verify pass's by parts in a thousand.
+    bool gated_attention() const override {
+        return attention_ && singleton_ && dense_ && !merged_off_ && !attention_->merged.empty();
+    }
+
+    bool project_attention_gated(const Inkling2AttentionView& view, const float* factors, const GgufFile& file,
+                                 size_t layer, float* output, std::vector<float>& attention) override {
+        GatedOutput request{factors, &file, layer, output};
+        if (gated_attention() && view.rows == 1) gated_ = &request;
+        try {
+            attention = project_attention(view);
+        } catch (...) {
+            gated_ = nullptr;
+            throw;
+        }
+        gated_ = nullptr;
+        // Test-only: INKLING2_TEST_MERGED_CHECK=1 runs the two launches as well and prints how far the row is
+        // from theirs.
+        static const bool check = std::getenv("INKLING2_TEST_MERGED_CHECK") != nullptr;
+        if (check && request.done) {
+            auto two = project_attention(view);
+            for (size_t j = 0; j < two.size(); ++j) two[j] *= factors[j];
+            std::vector<float> reference(width);
+            project_singleton(file, layer, 1, {two.data(), two.data(), two.data()},
+                              {{"attn_output", width, 0, reference.data()}});
+            double worst = 0, peak = 0, squares = 0, norm = 0;
+            for (size_t j = 0; j < width; ++j) {
+                const double miss = static_cast<double>(output[j]) - reference[j];
+                worst = std::max(worst, std::fabs(miss));
+                peak = std::max(peak, std::fabs(static_cast<double>(reference[j])));
+                squares += miss * miss;
+                norm += static_cast<double>(reference[j]) * reference[j];
+            }
+            std::fprintf(stderr, "inkling_merged_check layer=%zu position=%zu max=%.3e peak=%.3e rel_rms=%.3e\n",
+                         layer, view.position, worst, peak, std::sqrt(squares / (norm + 1e-30)));
+        }
+        return request.done;
+    }
+
     std::vector<float> project_attention(const Inkling2AttentionView& view) override {
         if (!attention_) return {};
         if (failed_) fail("the previous dispatch failed; recreate the projector");
@@ -2865,19 +3059,24 @@ public:
                 attn.kv.sync(XCL_BO_SYNC_BO_TO_DEVICE, used * bytes, head * tier.chunks * bytes);
             return attn.kv;
         };
-        // `in_query`: the tier's lined stream runs, with the row's bias in the query records.
+        // `in_query`: the tier's lined stream runs, with the row's bias in the query records. `merged`: its merged
+        // stream runs instead, and the launch's result is the output projection's (project_attention_gated).
+        size_t launches = 0;
         const auto attend_tile = [&](size_t token, size_t rows, size_t first, size_t last, bool sink, const Tier& tier,
-                                     const xrt::bo& kv, bool fixed = false, const Tier* in_query = nullptr) {
+                                     const xrt::bo& kv, bool fixed = false, const Tier* in_query = nullptr,
+                                     const MergedTier* merged = nullptr) {
+            ++launches;
             const QueryHeader header{static_cast<int32_t>(view.position + token), static_cast<int32_t>(first),
                                      static_cast<int32_t>(last), static_cast<int32_t>(view.window), sink,
                                      0, row_mode ? static_cast<int32_t>(rows) : 0, aligned_chunks_};
             if (q8) {
                 // The codes of a row group are packed once; later tiles of the group rewrite the headers.
                 if (resident_query == token && resident_rows == rows)
-                    pack_query_header_q8(header, fixed, query, mode.stride, mode.rows_per_column, in_query != nullptr);
+                    pack_query_header_q8(header, fixed, query, mode.stride, mode.rows_per_column, in_query != nullptr,
+                                         merged != nullptr);
                 else
                     pack_query_q8(view, token, rows, header, fixed, query, mode.stride, mode.rows_per_column,
-                                  in_query != nullptr);
+                                  in_query != nullptr, merged != nullptr);
                 resident_rows = rows;
                 if (in_query) {
                     // The row's bias of each head for the tile's chunks, as pack_row_bias writes it into a record.
@@ -2888,6 +3087,16 @@ public:
                         for (size_t chunk = 0; chunk < used; ++chunk)
                             line_bias(lined, view.position + token, token, head, first + chunk * key_rows, last,
                                       lines + chunk * key_rows);
+                    }
+                }
+                if (merged) {
+                    // The row's gate factors of each head: eight BF16 and eight zeros for each eight dims.
+                    for (size_t head = 0; head < heads; ++head) {
+                        auto* packed = reinterpret_cast<uint16_t*>(
+                            query_record(query, head, mode.stride, mode.rows_per_column) + q8_gate_at);
+                        const float* factors = gated_->factors + (token * heads + head) * dim;
+                        std::memset(packed, 0, dim / 8 * q8_gate_group * sizeof(uint16_t));
+                        for (size_t d = 0; d < dim; ++d) packed[d / 8 * q8_gate_group + d % 8] = f32_to_bf16(factors[d]);
                     }
                 }
             } else if (resident_query != token && !shared_end) {
@@ -2904,6 +3113,20 @@ public:
                     reinterpret_cast<int32_t*>(query_record(query, head, mode.stride, mode.rows_per_column))[5] =
                         static_cast<int32_t>(head % group);
             attn.query.sync(XCL_BO_SYNC_BO_TO_DEVICE, query_size, 0);
+            if (merged) {
+                const auto& shape = singleton_->dense.at(1).shape;
+                const std::initializer_list<shared_dense::Part> parts{{"attn_output", width, 0, gated_->output}};
+                const auto& weights = singleton_weights(*gated_->file, gated_->layer, 1, parts);
+                // The launch drains every activation row of the sums; only the row's values are checked. A zero
+                // mass or a non-finite sum gives the tiles a NaN scale, and so a non-finite row.
+                const auto* sums = dispatch(mode.kernel, merged->insts, merged->count, attn.query, kv, &weights,
+                                            attn.merged_result, shape.drained_floats(), "gated attention output",
+                                            false);
+                shared_dense::unpack_parts(shape, sums, false, parts);
+                if (!all_finite(gated_->output, width)) fail("non-finite output from the gated attention launch");
+                gated_->done = true;
+                return;
+            }
             const Tier& stream = in_query ? *in_query : tier;
             const auto* partial = dispatch(mode.kernel, stream.insts, stream.count, attn.query, kv, attn.result,
                                            kv_heads * mode.output_column, "relative attention");
@@ -2962,7 +3185,12 @@ public:
                 const Tier* lined_tier = q8 && rows == 1 && !lined_off_ ? attn.lined_for(tier.chunks) : nullptr;
                 bool in_query = lined_tier != nullptr;
                 const auto& kv = upload_keys(position, rows, first, last, tier, &in_query);
-                attend_tile(token, rows, first, last, first == first_key, tier, kv, false, in_query ? lined_tier : nullptr);
+                // The visit's only launch can go on to the output projection.
+                const MergedTier* merged_tier = gated_ && in_query && !launches && !wide_end && last == end
+                                                    ? attn.merged_for(tier.chunks) : nullptr;
+                attend_tile(token, rows, first, last, first == first_key, tier, kv, false, in_query ? lined_tier : nullptr,
+                            merged_tier);
+                if (merged_tier) return {};
                 first = last;
             }
         }
@@ -3305,18 +3533,26 @@ private:
         return dispatch(head.kernel, head.instruction, head.count, head_weights_, rows * head_rows, tensor);
     }
 
-    void project_singleton(const GgufFile& file, size_t layer, size_t role, const std::array<const float*, 3>& input,
-                           std::initializer_list<shared_dense::Part> parts) {
+    // A layer's weights for a singleton dense stream, packed on first use.
+    xrt::bo& singleton_weights(const GgufFile& file, size_t layer, size_t role,
+                               std::initializer_list<shared_dense::Part> parts) {
         auto& weights = singleton_->weights.at(layer).at(role);
-        const auto& stream = singleton_->dense.at(role);
-        const auto shape = stream.shape;
-        if (failed_) fail("the previous dispatch failed; recreate the projector");
         if (!weights) {
+            const auto shape = singleton_->dense.at(role).shape;
             auto packed = xrt::ext::bo(device_, padded_bo(shape.weight_bytes()));
             shared_dense::pack_dense(file, layer, shape, parts, packed.map<uint8_t*>());
             packed.sync(XCL_BO_SYNC_BO_TO_DEVICE, shape.weight_bytes(), 0);
             weights = std::move(packed);
         }
+        return weights;
+    }
+
+    void project_singleton(const GgufFile& file, size_t layer, size_t role, const std::array<const float*, 3>& input,
+                           std::initializer_list<shared_dense::Part> parts) {
+        const auto& stream = singleton_->dense.at(role);
+        const auto shape = stream.shape;
+        if (failed_) fail("the previous dispatch failed; recreate the projector");
+        auto& weights = singleton_weights(file, layer, role, parts);
         shared_dense::pack_inputs(shape, input, singleton_->activation, input_.map<uint8_t*>());
         input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, shape.input_bytes(), 0);
         // The launch drains every activation row; only the parts' values are checked, after the unpack.
@@ -4406,6 +4642,17 @@ private:
     const bool static_kv_off_ = std::getenv("INKLING2_TEST_NO_STATIC_KV") != nullptr;
     // Test-only: INKLING2_TEST_NO_LINED_ATTENTION=1 keeps a decode row's bias in the chunk records.
     const bool lined_off_ = std::getenv("INKLING2_TEST_NO_LINED_ATTENTION") != nullptr;
+    // A decode row's request for its gated output from the attention launch (project_attention_gated).
+    struct GatedOutput {
+        const float* factors;
+        const GgufFile* file;
+        size_t layer;
+        float* output;
+        bool done = false;
+    };
+    GatedOutput* gated_ = nullptr;
+    // Test-only: INKLING2_TEST_NO_MERGED_ATTENTION=1 keeps the attention and the output projection in two launches.
+    const bool merged_off_ = std::getenv("INKLING2_TEST_NO_MERGED_ATTENTION") != nullptr;
     const size_t resident_kv_budget_ = [] {
         const char* value = std::getenv("INKLING2_RESIDENT_KV_MIB");
         return (value ? std::strtoull(value, nullptr, 10) : 8192ull) << 20;

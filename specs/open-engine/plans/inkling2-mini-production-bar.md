@@ -7243,6 +7243,127 @@ instead of being rewritten into every live K/V record each token (the rewrite an
 Q8_0 frames with the file's 2-byte scale (2.3 ms; the decode and prefill Q8 legs share one pool format); the fused
 input's 616 padding rows (1.7 ms; needs a band count per core). Beyond those, only fewer launches a token.
 
+### Speed program: past Artlite (goal set 2026-11-29)
+
+The user's goal: exceed Artlite's reported Strix Halo figures at 1K (472 tok/s prefill, 11.5 tok/s decode), or come
+as close as possible, from 85.4% of each (`dev-18`). During the day the user added that Artlite tolerates a little
+more numerical error than this port has, and that a little more is acceptable here when it buys speed. The machine
+was shared all day (GPU jobs at 90-100%, CPU jobs up to load average 37, two desktop crashes caused by another
+session): the comparisons below alternate arms and quote the least disturbed run, and a figure is called quiet only
+when it came from a whole-machine reservation.
+
+**The decode streams are at the port.** The hypothesis going in was that a core's depth-1 weight fifo serialised
+transfer and compute, a fifth of each stream on paper. Standalone timings of the installed streams on a quiet
+machine (`gates/quiet-g7*`) say otherwise: 131 MB in 2.49 ms and 72 MB in 1.37 ms, 53 GB/s, against the 57 GB/s
+(32 bytes an array cycle over all channels) that Artlite's probe gives for the NPU's port to DDR. The decode worker
+now copies each record out of its fifo buffer and frees the buffer early (`shared_decode.py fetch`,
+`inkling_shared_hold_w`, `inkling_shared_hold_a`; the copy loop took 9 bundles a line until its loads went ahead of
+its stores, about 90 cycles a weight record). On a quiet machine that changes a launch by 2% or less; with a GPU job
+on the memory bus the launches are 5-15% shorter (`gates/min-h8`). It was kept. What is left of a quiet decode token
+(100.5 ms) is then bytes, 194 launches at about 0.107 ms each, and 14.5 ms of host work between launches (59 us
+before each dense projection, 118 us before attention, 59 us before the experts).
+
+**Fewer bytes: the last four layers' experts as IQ4_NL.** The GGUF stores the experts of four layers as Q8_0. The
+engine now requantizes a Q8_0 expert plane to IQ4_NL when it first packs it (`RequantIq4`: for each block of 32 the
+best of ten scales, five factors from 0.86 to 1.26 around peak / 120 with either sign, by least squares; the scale
+kept as a BF16 value), in prefill and in decode, so those visits read half the bytes: 287 MB less of the 3,750 MB a
+decode token moves. `INKLING2_TEST_Q8_EXPERTS=1` keeps Q8_0.
+
+| Requantized to IQ4_NL | Mean KL, llama.cpp against itself with the file's values (nats) |
+| --- | ---: |
+| Experts of the four Q8_0 layers | 0.0004 |
+| Attention gate | 0.0017 |
+| Q, K and V projections | 0.0046 |
+| Attention output projection | 0.0056 |
+| All four dense groups | 0.009 |
+
+On the NPU route (a 1,024-token prefix and 64 decode rows against llama.cpp's F16 logits, `gates/kl-requant`):
+prefill row 0.01741 before and 0.01703 after, decode mean 0.01154 before and 0.01175 after, the top token the same
+as llama.cpp's on 64 of 65 rows either way. The dense projections stay Q8_0: together they would save about 10 ms a
+token for a KL of 0.009, most of the model's present distance from F16. The engine, exporter and recipe code written
+for them was removed. The gate alone (3.8 ms a token for 0.0017) is the cheapest of them and is not taken yet: it
+needs a fused input stream with a format for each column.
+
+A low-rank screen of the head (project to a few hundred dimensions, recompute the top rows exactly) was tried on
+saved hidden states (`head_rank.py`): 0.7-3 nats at any rank that would pay. Dropped.
+
+**A decode row's bias in the query records.** A decode step used to write the row's relative bias into every live
+chunk record of the window and sync them all. Lined tiers (`singleton-lined-attention-<n>.bin`, 1 to 36 chunks) read
+a chunk record up to its scales and take the bias from the query record (header word 9, 32 FP32 a chunk from byte
+2,240), so the step packs one new key and 24 lines. With a GPU job running, K/V packing went from 4.05 to 1.42 ms a
+token and the record syncs from 1.71 to 0.29 ms (`gates/min-i5`). The same bits.
+
+**Two prefill kernels in flight.** The prefill ELF context runs its commands in order, so the engine now starts an
+expert leg, a dense block or a near-attention block as soon as its operands are packed, behind the launch in flight
+(`overlap_flights_`, at most two, ELF kernels only; `grouped_queue()` reorders the expert loop: stage and start the
+next up leg, then wait for the oldest). The device goes from one launch to the next without the host's wake-up. The
+launches and their order are unchanged, and the logits are the same bits run after run. Under load the expert stage
+of a 1K prompt went from 2,229 ms to 1,941-2,047 (`gates/min-i3`, `min-i4`); in one quieter pair a whole 1K prefill
+took 2,522 ms against 2,763. `INKLING2_TEST_NO_QUEUE_AHEAD=1` keeps one launch in flight.
+
+Prefill launches are also met awake, as decode's are (`poll_for`). Two findings from that:
+
+- The expected duration of a stream is an average of its launches, and a launch found already complete used to
+  count at the time it was found. With two in flight that inflated the average and the next nap overslept
+  (attention waits 71 to 189-300 ms a prompt, the dense blocks 100 ms more under load). A launch now updates the
+  average only when it was seen in flight, or when it was found done sooner than expected.
+- Keeping the host's team awake through a launch (`INKLING2_TEST_TEAM_LEAD_US`) so that the loops after it start on
+  cores that are awake: with the machine oversubscribed (load average 37) the region that keeps the team awake ends
+  only when every thread has run, and a 1K prefill took 30 s against 9.5. It stays a test switch, off.
+
+**The expert conversion, a step ahead** (`grouped_expert_bfp.cc` with `EXPERT_CONV_AHEAD` and two sub-tiles a step,
+and Peano's pipeliner limits raised with `-mllvm -pipeliner-max-mii=100 -mllvm -pipeliner-ii-search-range=20`): the
+compiler's report gives 1,200 bundles a frame for the conversion against 1,315. On the device with a GPU job
+running the expert flight did not move (`gates/min-i2`: 1,811 and 1,808 ms against 1,826 and 1,801; the same bits).
+Not in the tree; the change is `.plans/inkling2-tools/conv-ahead.diff` for a quiet A/B. A restructured multiply
+gave 83 bundles against 87 and was reverted.
+
+**Gates for the above** (engine `4a66b21`, `bundle-i1`): with `INKLING2_TEST_Q8_EXPERTS=1` the prefill logits and 24
+decode rows are the bits of the installed engine and `bundle-g7`, on the profiling bridge and on the release bridge
+(`gates/release-i1`), and the same holds for the xclbin route, one launch in flight, and the plain attention tiers;
+partial accept 30 of 30 (`gates/accept-i5`, and again on the release bridge).
+
+**Attention and its output projection in one launch.** Between a decode row's attention launch and the output
+projection the host divided the heads' sums by their softmax mass, multiplied by the sigmoid of the gate and packed
+the row as int16 tiles: arithmetic on one launch's result, 48 times a token. Merged tiers
+(`singleton-merged-attention-<n>.bin`, `shared_decode.py merged`) are the lined tier's fills and drain, the cores'
+control words written a second time, and then the projection on the output stream's six columns, whose activations
+are the attention's result frames read back from DDR. The gate factors ride in the last 512 bytes of the query
+record (BF16), and a head core turns its result into the head's four activation tiles after the last chunk
+(`inkling_shared_gate`, `gated_output.h`): sums times factor as int16 codes, 2^-shift / mass as the tiles' BF16
+scale. The workers' control flow is unchanged but for one call before the result frames go out.
+
+Program memory decided the arithmetic. The head cores' image had 788 bytes left. The first version, with FP32
+products through the image's noinline multiply, was 1,344 bytes: vectors live across a call are spilled around it.
+What fits (832 bytes; 116 left) rounds the factors, 1 / mass and the projection's product of the tile scale with a
+weight scale to BF16, uses the finished query record as scratch, is compiled with `minsize` (960 to 784 bytes), and
+takes back 160 bytes by unpacking the control word with masks (`%` was a call into the runtime's division).
+
+| Merged launch against two launches (`bundle-j1`, bridge `j2`, GPU job running) | |
+| --- | --- |
+| Decode, alternating runs (`gates/min-j2`) | 161.8 and 162.8 ms a token against 171.2 and 173.0 |
+| Output of the projection, 1,152 launches (`INKLING2_TEST_MERGED_CHECK`, `gates/min-j1a`) | relative rms 0.36% median, 0.47% at the 90th percentile, 0.72% at most |
+| 24 decode rows against the two-launch rows | the same top token on 24; mean KL 0.0023, largest 0.0101 |
+| KL against llama.cpp F16, 64 decode rows (`gates/kl-merged`) | mean 0.01120, top token 65 of 65; two launches 0.01175, 64 of 65 |
+| With `INKLING2_TEST_NO_MERGED_ATTENTION=1` and `INKLING2_TEST_Q8_EXPERTS=1` | prefill logits and 24 decode rows are the installed engine's bits |
+| Partial accept (`gates/accept-j2`) | merge off: 30 of 30 exact. Merge on: a changed suffix against its trial 15 of 15 exact; decode rows against the verify pass before them, 58 of 60 top tokens the same, largest KL 0.157 |
+
+So the merged route costs nothing measurable against F16, and it ends one property: a decode row is no longer the
+bits of the same row in a verify pass, which keeps two launches (a verify row has its own gate for each of up to 16
+rows, more than a query record holds). A partial accept still leaves a valid state, and a verify pass is still
+exact against another verify pass; what is lost is that speculative decoding gives the bits of plain decode. This
+was taken under the user's allowance for a little more error; `INKLING2_TEST_NO_MERGED_ATTENTION=1` restores the
+exact route. The merged tier applies when a row's visit is one lined launch: every sliding layer at any context,
+and the full-attention layers up to 1,152 keys.
+
+**Host threads bound while the machine is quiet.** With every thread bound to a core a quiet 1K prefill had taken
+2,461 ms against 2,585 (one run each, `gates/quiet-g7-aff`; the loop controllers 137 ms against 221), and binding
+under load was the worry. `place_host_threads` now binds the team's threads but the first to a core each when the
+other work on the machine, measured once a second as the processors' busy time less the process's own, is under an
+eighth of the cores, and releases them above that. `INKLING2_TEST_NO_THREAD_SPREAD=1` never binds;
+`INKLING2_TEST_THREAD_SPREAD=1` always does (with a GPU job running, forced binding measured the same as none:
+3,830 and 3,866 ms a 1K prefill against 3,866 and 3,915, the same bits).
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools

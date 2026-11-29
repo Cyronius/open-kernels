@@ -134,6 +134,18 @@ public:
     // Returns token-major attention rows, or an empty vector for the host route.
     virtual void reset_attention_cache(uint64_t) noexcept {}
     virtual std::vector<float> project_attention(const Inkling2AttentionView&) { return {}; }
+    // One decode row's attention and, where the projector has both in one launch (gated_attention()), its output
+    // projection: `factors` are the row's gate factors (the sigmoid of the gate, q_width), and `output` takes
+    // attn_output x (attention * factors). True when `output` is written; otherwise `attention` holds what
+    // project_attention() returns and the caller gates and projects it.
+    virtual bool gated_attention() const { return false; }
+    virtual bool project_attention_gated(const Inkling2AttentionView& view, const float* factors, const GgufFile&,
+                                         size_t, float* output, std::vector<float>& attention) {
+        (void)factors;
+        (void)output;
+        attention = project_attention(view);
+        return false;
+    }
     // The attention blocks of a prefill chunk in one call, so that a projector can pack block b + 1 while block b
     // is on the device. `view_of(b)` gives block b's view (the host publishes block b - 1's keys in it) and is
     // called once for each block in order; `done(b, rows)` takes block b's token-major attention rows. False
