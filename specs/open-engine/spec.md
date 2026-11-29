@@ -10800,9 +10800,9 @@ A checkpoint with a supported family recipe can be derived, validated, built and
 `utilities/bert-embeddings`), phlegm
 **Verification:** test for the packer and CPU model; manual for the hardware gates
 
-A width-384 BERT embedding GGUF (12 heads, FFN 1536, Q8_0) with inputs to 256 tokens runs all its layers
-in one NPU dispatch per 256 tokens. The host does tokenization, the embedding gather, pooling and the
-unit norm. Design, formats and measurements: [bert_fused](../../open_kernels/designs/bert_fused/README.md).
+A width-384 BERT embedding GGUF (12 heads, FFN 1536, Q8_0) runs all its layers in one NPU dispatch:
+256 tokens a dispatch, or 512 tokens as two 256-token slots for a model with a 512-token limit. The host
+does tokenization, the embedding gather, pooling and the unit norm. Design, formats and measurements: [bert_fused](../../open_kernels/designs/bert_fused/README.md).
 Evidence: [the BERT audit](bert-embeddings-production-bar.md).
 
 **Acceptance criteria:**
@@ -10814,5 +10814,6 @@ Evidence: [the BERT audit](bert-embeddings-production-bar.md).
 **Verification (manual, NPU):**
 - `check.py --packed PACKED --cases CASES` reports cosine to the publisher vectors of at least 0.995
   (MiniLM measured 0.99899 minimum, BGE-small 0.99966) and `packed_vs_single_max_abs_difference` of 0.
-- Through `phlegm serve`: the same cosine gate at 64, 128 and 256 tokens, an identical vector for a
-  repeated short request after a full-context request, and HTTP 400 above the model's limit.
+- Through `phlegm serve`: the same cosine gate at 64, 128 and 256 tokens (and 257, 384 and 512 for
+  BGE-small), an identical vector for a repeated short request after a full-context request, and HTTP 400
+  above the model's limit.
