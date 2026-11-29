@@ -2,10 +2,11 @@
 
 This design runs every layer of a post-norm BERT embedding model on the cores of the XDNA2 NPU in one
 dispatch. It serves all-MiniLM-L6-v2 (width 384, 6 layers, mean pooling, 256 tokens), BGE-small-en-v1.5
-(width 384, 12 layers, CLS pooling, 512 tokens) and BGE-base-en-v1.5 (width 768, 12 layers, CLS pooling,
-512 tokens) from their Q8_0 GGUFs. The models have 12 heads, an FFN of four times the width and erf
-GELU; a core holds eight token rows. Width 384 takes 256 tokens a dispatch on 32 cores, width 768 takes
-128 tokens on 16 cores (see Wide). Longer inputs run as slots (see Slots).
+(width 384, 12 layers), BGE-base-en-v1.5 (width 768, 12 layers) and BGE-large-en-v1.5 (width 1024, 24
+layers; the BGE models use CLS pooling and 512 tokens) from their Q8_0 GGUFs. The models have an FFN of
+four times the width and erf GELU; a core holds eight token rows. Width 384 takes 256 tokens a dispatch
+on 32 cores, widths 768 and 1024 take 128 tokens on 16 cores (see Wide). Longer inputs run as slots (see
+Slots).
 
 The host does tokenization, the embedding gather (word + position + type), pooling and the unit norm.
 Everything between runs on the cores: the input LayerNorm, all projections, attention, GELU, residuals
@@ -16,8 +17,8 @@ and both LayerNorms of each layer.
 | `bert_design.py` | IRON design for 256 tokens: streams, buffers, the runtime sequence |
 | `bert_slots.py` | IRON design for 512 tokens: two slots take turns on the cores |
 | `bert_fused.h`, `bf_*.cc`, `bs_*.cc` | AIE kernels (`bf_` for 256 tokens, `bs_` for slots); they use `open_kernels/include/vecmath.h` |
-| `bert_wide.py`, `bert_wide_slots.py` | IRON designs for width 768: 128 tokens, and two or four 128-token slots |
-| `bert_wide.h`, `bw_*.cc`, `bws_*.cc` | AIE kernels for width 768 |
+| `bert_wide.py`, `bert_wide_slots.py` | IRON designs for widths 768 and 1024: 128 tokens, and two or four 128-token slots |
+| `bert_wide.h`, `bw_*.cc`, `bws_*.cc` | AIE kernels for widths 768 and 1024 |
 | `gelu_lut.py`, `gelu_lut.h` | The erf GELU table and its generator (`--check` verifies the header) |
 | `build.py` | Compile to `build/` (6 layers) or `build_<tag>/`; `--export DIR` writes the worker's design folder |
 | `bert_ref.py` | CPU model of the arithmetic, the weight packer and the buffer layouts (NumPy) |
@@ -33,6 +34,7 @@ python open_kernels/designs/bert_fused/build.py --export DESIGN            # Min
 python open_kernels/designs/bert_fused/build.py --layers 12 --export DESIGN12   # BGE-small to 256 tokens
 python open_kernels/designs/bert_fused/build.py --layers 12 --slots 2 --export DESIGN512   # to 512 tokens
 python open_kernels/designs/bert_fused/build.py --wide --layers 12 [--slots 2|4] --export DESIGN   # BGE-base
+python open_kernels/designs/bert_fused/build.py --wide --width 1024 --layers 24 [--slots 2|4] --export DESIGN   # BGE-large
 python open_kernels/designs/bert_fused/pack.py model.gguf PACKED            # needs gguf
 python open_kernels/designs/bert_fused/check.py --packed PACKED --cases cases.npz
 ```
@@ -82,7 +84,7 @@ segment IDs (`bias_element`), because a table for 512 keys does not fit. The sta
 host writes the embedding sums there and reads the final states from the same place. The weight stream
 is the same file: a layer's K and V elements go out once per slot, and so do the others.
 
-## Wide (width 768)
+## Wide (widths 768 and 1024)
 
 A core's states at width 768 take 24,576 bytes, and the states, codes, K/V packet and streams of eight
 rows do not fit 64 KB. `bert_wide.py` computes on 16 cores (rows 2 and 4 of each column) and puts each
@@ -100,6 +102,11 @@ chunks, and differ from the width-384 kernels in these points:
 
 `bert_wide_slots.py` runs two or four 128-token slots like `bert_slots.py`; both phases start with the
 input LayerNorm's pair, which acts in the first layer only. The weight stream is 113.5 MB for BGE-base.
+
+Width 1024 (16 heads, 128 chunks) is the same graph with build options. Its weight packet fills the
+element pair, so each projection starts with a pair of all its biases (fp32) and scales (bf16). The core
+copies them to a 6,144-byte cache and broadcasts a packet's eight values over the token rows. The states
+take 32,768 bytes a core and the output packet 18,432. The weight stream is 304.8 MB for BGE-large.
 
 ## Layouts and formats
 
@@ -140,6 +147,8 @@ Cosine of NPU vectors to the publisher FP32 model, weights from the Q8_0 GGUF:
 | BGE-small-en-v1.5, two slots | 30 (27 to 512 tokens) | 0.99966 | 0.99974 | 7.9 to 8.5 ms |
 | BGE-base-en-v1.5 | 24 (27 to 128 tokens) | 0.99964 | 0.99972 | 6.2 to 7.0 ms |
 | BGE-base-en-v1.5, four slots | 26 (27 to 512 tokens) | 0.99947 | 0.99967 | 35.2 to 35.9 ms |
+| BGE-large-en-v1.5 | 16 (16 to 128 tokens) | 0.99968 | 0.99973 | 18.9 ms |
+| BGE-large-en-v1.5, four slots | 22 (16 to 512 tokens) | 0.99955 | 0.99970 | 101.5 ms |
 
 The NPU agrees with the CPU model at cosine 0.99996. The numerical model gave these mean cosines for
 MiniLM, one step at a time on 60 texts: int8 row weights 0.99946, int8 activations 0.99701, 16-bit
@@ -166,9 +175,8 @@ broadcast buffers 16,384, tables 4,788). The two-slot graph: program 14,304 byte
 
 ## Open
 
-- Width 1024 (BGE-large): 16 heads, and a weight packet that fills an element pair, so the bias and
-  scale need a pair of their own per projection.
-- Nomic and GTE (width 768): a gated FFN and rotary positions.
+- Nomic and GTE (width 768): a gated FFN and rotary positions on Q and K; in the host the XLM-R
+  tokenizer and sparse head (GTE), the prompts and Matryoshka widths (Nomic).
 - The stream holds 640 unused bytes a weight packet, and the K/V come back to all cores (2.4 MB a
   dispatch for MiniLM).
 - Pooling on the cores, and int8 embedding tables on the host (the fp32 word table is 47 MB).

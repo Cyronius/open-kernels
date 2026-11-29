@@ -10800,9 +10800,9 @@ A checkpoint with a supported family recipe can be derived, validated, built and
 `utilities/bert-embeddings`), phlegm
 **Verification:** test for the packer and CPU model; manual for the hardware gates
 
-A BERT embedding GGUF of width 384 or 768 (12 heads, FFN of four times the width, Q8_0) runs all its
-layers in one NPU dispatch: 256 tokens a dispatch at width 384 and 128 at width 768, and longer inputs to
-512 tokens as slots. The host does tokenization, the embedding gather, pooling and the unit norm. Design, formats and measurements: [bert_fused](../../open_kernels/designs/bert_fused/README.md).
+A BERT embedding GGUF of width 384, 768 or 1024 (heads of 32 or 64, FFN of four times the width, Q8_0)
+runs all its layers in one NPU dispatch: 256 tokens a dispatch at width 384 and 128 at the larger widths,
+and longer inputs to 512 tokens as slots. The host does tokenization, the embedding gather, pooling and the unit norm. Design, formats and measurements: [bert_fused](../../open_kernels/designs/bert_fused/README.md).
 Evidence: [the BERT audit](bert-embeddings-production-bar.md).
 
 **Acceptance criteria:**
