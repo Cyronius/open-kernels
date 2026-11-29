@@ -28,12 +28,15 @@ struct Shape {
     // Bands of the last column when it computes fewer (shared_decode.py last_bands; 0: all of them): its tiles in
     // the bands from there hold no output.
     size_t last_bands = 0;
+    // Every column reads one copy of the activations at offset 0 (shared_decode.py one_input): read from the
+    // stream by check_stream, and the host packs and syncs one copy.
+    bool one_input = false;
     size_t outputs() const { return outputs_per_band * bands; }
     size_t capacity() const {
         return used * workers * tile * bands - (last_bands ? workers * tile * (bands - last_bands) : 0);
     }
     size_t weight_bytes() const { return block::weight_bytes(false, outputs(), inputs, true); }
-    size_t input_bytes() const { return columns * block::input_bytes(activations, inputs); }
+    size_t input_bytes() const { return (one_input ? 1 : columns) * block::input_bytes(activations, inputs); }
     size_t output_bytes() const { return activations * outputs() * sizeof(float); }
     // The part of the output buffer that the stream drains.
     size_t drained_floats() const { return activations * capacity(); }
@@ -68,10 +71,22 @@ inline constexpr Shape output{3072, 1};
     throw std::runtime_error("shared dense Inkling 2: " + message);
 }
 
+// True when every activation transfer of the stream starts at offset 0 (Shape::one_input).
+inline bool one_input_stream(const std::vector<uint32_t>& words) {
+    size_t transfers = 0, at_zero = 0;
+    for (size_t at = 4; at < words.size(); at += stream_patch::op_len(words[at]))
+        if (words[at] == 0x81 && at + 11 < words.size() && words[at + 8] == 1) {
+            ++transfers;
+            at_zero += words[at + 10] == 0;
+        }
+    return transfers > 1 && at_zero == transfers;
+}
+
 // Returns the number of columns the stream reads: `columns`, or fewer for a stream built to leave columns out.
 // `last_bands` of `bands`: the last column's transfers are that share of the others' (Shape::last_bands).
+// `one_input`: the activation transfers all read the one copy at offset 0.
 inline size_t check_stream(const std::vector<uint32_t>& words, const std::array<size_t, 3>& spans,
-                           size_t last_bands = 0, size_t bands = 1) {
+                           size_t last_bands = 0, size_t bands = 1, bool one_input = false) {
     std::array<size_t, 3> covered{};
     size_t weight_transfers = 0;
     size_t bd = 0;
@@ -88,6 +103,12 @@ inline size_t check_stream(const std::vector<uint32_t>& words, const std::array<
             const size_t arg = words[at + 8], offset = words[at + 10];
             const size_t size = static_cast<size_t>(words[bd + 4]) * sizeof(uint32_t);
             // The activations repeat for every band within one transfer, so only the weights and the sums shrink.
+            if (one_input && arg == 1) {
+                if (offset || size != spans[1] || words[at + 11]) fail("DMA span differs from the shared stream geometry");
+                covered[1] += size;
+                at += op_size;
+                continue;
+            }
             const bool last = last_bands && arg != 1 && arg < spans.size() &&
                               offset == spans[arg] / columns * (columns - 1);
             const size_t expected = arg < spans.size() ? (last ? spans[arg] / columns / bands * last_bands
@@ -103,7 +124,8 @@ inline size_t check_stream(const std::vector<uint32_t>& words, const std::array<
     }
     if (!weight_transfers || weight_transfers > columns) fail("incomplete shared stream DMA coverage");
     for (size_t arg = 0; arg < spans.size(); ++arg)
-        if (covered[arg] != spans[arg] / columns * weight_transfers) fail("incomplete shared stream DMA coverage");
+        if (covered[arg] != (one_input && arg == 1 ? spans[1] * weight_transfers : spans[arg] / columns * weight_transfers))
+            fail("incomplete shared stream DMA coverage");
     return weight_transfers;
 }
 
@@ -148,6 +170,7 @@ inline void pack_inputs(Shape shape, const std::array<const float*, 3>& inputs,
         values = scratch.data();
     }
     block::pack_input(values, rows, activations, shape.inputs, destination, true);
+    if (shape.one_input) return;
     const size_t bytes = shape.input_bytes() / columns;
     for (size_t col = 1; col < columns; ++col) std::memcpy(destination + col * bytes, destination, bytes);
 }
@@ -156,6 +179,7 @@ inline void pack_inputs(Shape shape, const std::array<const float*, 3>& inputs,
 inline void pack_token_rows(Shape shape, const float* values, size_t tokens, uint8_t* destination) {
     if (!tokens || tokens > activations) fail("bad singleton token row count");
     block::pack_input(values, tokens, activations, shape.inputs, destination, true);
+    if (shape.one_input) return;
     const size_t bytes = shape.input_bytes() / columns;
     for (size_t col = 1; col < columns; ++col) std::memcpy(destination + col * bytes, destination, bytes);
 }

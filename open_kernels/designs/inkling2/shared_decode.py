@@ -40,7 +40,12 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                   chunks: CompileTime[int], singleton: CompileTime[bool] = False,
                   bands: CompileTime[int] = BANDS, moe: CompileTime[bool] = False,
                   static: CompileTime[bool] = False, slots: CompileTime[int] = SLOTS,
-                  last_bands: CompileTime[int] = 0, source_hash: CompileTime[int] = 0):
+                  last_bands: CompileTime[int] = 0, one_input: CompileTime[bool] = False,
+                  source_hash: CompileTime[int] = 0):
+    # `one_input`: a dense projection's columns all read the same activations (one token's, or the same rows of a
+    # verify block), so they read one copy at offset 0 and the host packs and syncs it once.
+    if one_input and (not singleton or not k or moe):
+        raise ValueError("only a singleton dense projection reads one input for all columns")
     # `last_bands`: a dense projection whose output tiles do not fill every band (the fused input's 8,600 rows are
     # 90 tiles of 96) leaves the last column's bands from `last_bands` out: that column streams, computes and drains
     # fewer bands, and the engine places no output tile there (shared_dense::Shape::last_bands).
@@ -306,8 +311,8 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                 (SLOTS, c_elems), col * c_elems, [1, 1, col_elems // 256, 256], [0, 0, 256, 1]),
                 wait=True, group=group)
             if k:
-                a_tap = TensorAccessPattern((SLOTS, a_bytes), col * a_bytes, [col_bands, 1, tiles, ACT_BYTES],
-                                            [0, 0, ACT_BYTES, 1])
+                a_tap = TensorAccessPattern(((1 if one_input else SLOTS), a_bytes), 0 if one_input else col * a_bytes,
+                                            [col_bands, 1, tiles, ACT_BYTES], [0, 0, ACT_BYTES, 1])
             else:
                 blocks = a_bytes // 256
                 inner = max(i for i in range(1, 1024) if blocks % i == 0)
@@ -358,7 +363,7 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
         runtime = Runtime(fused_sequence, [byte_type(SLOTS * ROWS * up_stripe), byte_type(x_bytes),
                                            byte_type(SLOTS * b_bytes), float_type(out_elems), ap, bp, cp])
     else:
-        runtime = Runtime(sequence, [byte_type(SLOTS * b_bytes), byte_type(SLOTS * a_bytes),
+        runtime = Runtime(sequence, [byte_type(SLOTS * b_bytes), byte_type((1 if one_input else SLOTS) * a_bytes),
                                      float_type(SLOTS * c_elems), ap, bp, cp])
     return Program(iron.get_current_device(), runtime, workers=workers).resolve_program()
 
@@ -374,6 +379,7 @@ SPECIALIZE = {
     "static": bool(int(os.environ.get("INKLING2_SHARED_STATIC", "0"))),
     "slots": int(os.environ.get("INKLING2_SHARED_SLOTS", str(SLOTS))),
     "last_bands": int(os.environ.get("INKLING2_SHARED_LAST_BANDS", "0")),
+    "one_input": bool(int(os.environ.get("INKLING2_SHARED_ONE_INPUT", "0"))),
     "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + IQ4_NL_PAIRS.tobytes()
                                       + os.environ.get("INKLING2_SHARED_PAIR_LUT", "1").encode()
                                       + os.environ.get("INKLING2_SHARED_NULL", "").encode()

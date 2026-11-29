@@ -352,8 +352,9 @@ struct SingletonStream {
     SingletonStream(const xrt::device& device, uint32_t group, const std::filesystem::path& path, shared_dense::Shape role)
         : shape(role) {
         const auto words = read_stream(path);
+        shape.one_input = shared_dense::one_input_stream(words);
         shape.used = shared_dense::check_stream(words, {shape.weight_bytes(), shape.input_bytes(), shape.output_bytes()},
-                                                shape.last_bands, shape.bands);
+                                                shape.last_bands, shape.bands, shape.one_input);
         count = words.size();
         instruction = xrt::bo(device, count * sizeof(uint32_t), xrt::bo::flags::cacheable, group);
         std::memcpy(instruction.map<void*>(), words.data(), count * sizeof(uint32_t));
@@ -1024,8 +1025,11 @@ size_t pack_kv_rows_resident(const Inkling2AttentionView& view, size_t query, si
     packed = committed;
     const size_t fixed = settle(static_chunks);
     const size_t live = used - static_chunks;
-    // A decode row's bias is about 20 us of work for the whole tile: less than waking the threads.
-#pragma omp parallel for schedule(static) if (live * kv_heads * rows >= 1024)
+    // A decode row's bias is about 20 us of work for the whole tile: three threads (a block's rows, more).
+    // Test-only: INKLING2_TEST_SERIAL_ATTENTION_HOST=1 keeps one thread for a decode row.
+    static const bool serial_bias = std::getenv("INKLING2_TEST_SERIAL_ATTENTION_HOST") != nullptr;
+    const int bias_threads = live * kv_heads * rows >= 1024 ? 0 : serial_bias ? 1 : 3;
+#pragma omp parallel for schedule(static) num_threads(bias_threads ? bias_threads : omp_get_max_threads())
     for (long long item = 0; item < static_cast<long long>(live * kv_heads); ++item) {
         const size_t chunk = static_chunks + static_cast<size_t>(item) / kv_heads;
         const size_t head = static_cast<size_t>(item) % kv_heads;
@@ -1100,7 +1104,12 @@ struct Attention {
                     by_dim[d * extent + (extent - 1 - distance)] = view.table[distance * relative_dim + d];
         }
         lines.resize(view.rows * heads * extent);
-        for (size_t line = 0; line < view.rows * heads; ++line) {
+        // Three threads for a decode row's 24 lines (about 25 us of work); each line is computed as alone.
+        // Test-only: INKLING2_TEST_SERIAL_ATTENTION_HOST=1 keeps one thread.
+        static const bool serial = std::getenv("INKLING2_TEST_SERIAL_ATTENTION_HOST") != nullptr;
+#pragma omp parallel for schedule(static) num_threads(3) if (!serial)
+        for (long long index = 0; index < static_cast<long long>(view.rows * heads); ++index) {
+            const size_t line = static_cast<size_t>(index);
             const float* rel = view.relative + line * relative_dim;
             float* out = lines.data() + line * extent;
 #ifdef __AVX2__

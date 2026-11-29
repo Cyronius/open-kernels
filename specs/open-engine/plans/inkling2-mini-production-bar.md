@@ -7216,6 +7216,14 @@ where it was 7,088 (`bundle-f7`; every singleton stream rebuilt, one image). The
 the GPU busy (`gates/min-word`): least disturbed 171.7 against 174.2 ms a token. Also the router's dots for a decode
 row eight at a time (the same bits).
 
+**Quiet machine** (`bench/dev-17.json`, Phlegm `f4fa584`, `bundle-f7`, 22:42-22:49): prefill 316.4 / 401.9 / 444.7 /
+458.5 tok/s, decode 9.82 / 9.55 / 9.45 / 9.32. Prefill at 1K 85.1% of Artlite, decode 83.0%.
+
+**Two more host gaps, the same bits** (alternating runs under load): a decode row's relative-bias lines and record
+biases on three threads (`gates/min-bias`: the attention gap 251 to 231 us), and the decode dense streams reading
+one activation copy for all eight columns, so the host neither copies it seven times nor syncs eight copies
+(`bundle-g7`, `gates/min-oneinput`: the dense gaps 136 to 113 us).
+
 Left for decode, each estimated for a quiet machine: the relative bias read from a per-head line in the query record
 instead of being rewritten into every live K/V record each token (the rewrite and the record syncs are about 2-3 ms);
 Q8_0 frames with the file's 2-byte scale (2.3 ms; the decode and prefill Q8 legs share one pool format); the fused

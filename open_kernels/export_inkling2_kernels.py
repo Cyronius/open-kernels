@@ -83,7 +83,7 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
             yield f"singleton-{name}", "inkling2/shared_decode.py", dict(
                 INKLING2_SHARED_SINGLETON=1, INKLING2_SHARED_FORMAT="q8", INKLING2_SHARED_K=width,
                 INKLING2_SHARED_CHUNKS=0, INKLING2_SHARED_BANDS=bands, INKLING2_SHARED_SLOTS=columns,
-                INKLING2_SHARED_LAST_BANDS=last)
+                INKLING2_SHARED_LAST_BANDS=last, INKLING2_SHARED_ONE_INPUT=1)
 
     for name, width, outputs in (("fused", 2304, 9216), ("query", 2304, 6912),
                                  ("kv", 2304, 1536), ("output", 3072, 2304)):
