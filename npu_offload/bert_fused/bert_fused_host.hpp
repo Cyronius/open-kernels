@@ -207,8 +207,7 @@ class Encoder {
         if (slots_ == 1) {
             std::copy(segment.begin(), segment.begin() + slot_, mask);
         } else {
-            // Control elements [first layer or not][slot]: slot, flag, then segment IDs at word 16.
-            // Width 384 takes the IDs of all slots (bs_load); the wide graphs take the slot's own (bws_load).
+            // Control elements [first layer or not][slot]: slot, flag, then segment IDs (all slots at width 384, else the slot's own).
             const bool wide = width_ != 384;
             for (int first = 0; first < 2; ++first)
                 for (int slot = 0; slot < slots_; ++slot) {
