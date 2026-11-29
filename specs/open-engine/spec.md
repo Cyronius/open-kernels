@@ -10813,6 +10813,6 @@ Evidence: [the BERT audit](bert-embeddings-production-bar.md).
 
 **Verification (manual, NPU):**
 - `check.py --packed PACKED --cases CASES` reports cosine to the publisher vectors of at least 0.995
-  (MiniLM measured 0.99899 minimum, BGE-small 0.99966) and `packed_vs_single_cosine_min` of 1.0.
+  (MiniLM measured 0.99899 minimum, BGE-small 0.99966) and `packed_vs_single_max_abs_difference` of 0.
 - Through `phlegm serve`: the same cosine gate at 64, 128 and 256 tokens, an identical vector for a
   repeated short request after a full-context request, and HTTP 400 above the model's limit.
