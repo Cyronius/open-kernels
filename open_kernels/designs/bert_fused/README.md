@@ -1,10 +1,11 @@
-# bert_fused: a width-384 BERT encoder in one NPU dispatch
+# bert_fused: a BERT encoder in one NPU dispatch
 
-This design runs every layer of a width-384 post-norm BERT embedding model on the 32 cores of the XDNA2
-NPU in one dispatch. It serves all-MiniLM-L6-v2 (6 layers, mean pooling, 256 tokens) and
-BGE-small-en-v1.5 (12 layers, CLS pooling, 512 tokens) from their Q8_0 GGUFs. The geometry is fixed:
-12 heads of 32, FFN 1536, erf GELU, eight token rows a core. One graph takes 256 tokens a dispatch; a
-second graph takes 512 tokens as two 256-token slots (see Slots).
+This design runs every layer of a post-norm BERT embedding model on the cores of the XDNA2 NPU in one
+dispatch. It serves all-MiniLM-L6-v2 (width 384, 6 layers, mean pooling, 256 tokens), BGE-small-en-v1.5
+(width 384, 12 layers, CLS pooling, 512 tokens) and BGE-base-en-v1.5 (width 768, 12 layers, CLS pooling,
+512 tokens) from their Q8_0 GGUFs. The models have 12 heads, an FFN of four times the width and erf
+GELU; a core holds eight token rows. Width 384 takes 256 tokens a dispatch on 32 cores, width 768 takes
+128 tokens on 16 cores (see Wide). Longer inputs run as slots (see Slots).
 
 The host does tokenization, the embedding gather (word + position + type), pooling and the unit norm.
 Everything between runs on the cores: the input LayerNorm, all projections, attention, GELU, residuals
@@ -15,6 +16,8 @@ and both LayerNorms of each layer.
 | `bert_design.py` | IRON design for 256 tokens: streams, buffers, the runtime sequence |
 | `bert_slots.py` | IRON design for 512 tokens: two slots take turns on the cores |
 | `bert_fused.h`, `bf_*.cc`, `bs_*.cc` | AIE kernels (`bf_` for 256 tokens, `bs_` for slots); they use `open_kernels/include/vecmath.h` |
+| `bert_wide.py`, `bert_wide_slots.py` | IRON designs for width 768: 128 tokens, and two or four 128-token slots |
+| `bert_wide.h`, `bw_*.cc`, `bws_*.cc` | AIE kernels for width 768 |
 | `gelu_lut.py`, `gelu_lut.h` | The erf GELU table and its generator (`--check` verifies the header) |
 | `build.py` | Compile to `build/` (6 layers) or `build_<tag>/`; `--export DIR` writes the worker's design folder |
 | `bert_ref.py` | CPU model of the arithmetic, the weight packer and the buffer layouts (NumPy) |
@@ -29,6 +32,7 @@ source .plans/bert/iron_env.sh
 python open_kernels/designs/bert_fused/build.py --export DESIGN            # MiniLM, 6 layers
 python open_kernels/designs/bert_fused/build.py --layers 12 --export DESIGN12   # BGE-small to 256 tokens
 python open_kernels/designs/bert_fused/build.py --layers 12 --slots 2 --export DESIGN512   # to 512 tokens
+python open_kernels/designs/bert_fused/build.py --wide --layers 12 [--slots 2|4] --export DESIGN   # BGE-base
 python open_kernels/designs/bert_fused/pack.py model.gguf PACKED            # needs gguf
 python open_kernels/designs/bert_fused/check.py --packed PACKED --cases cases.npz
 ```
@@ -78,6 +82,25 @@ segment IDs (`bias_element`), because a table for 512 keys does not fit. The sta
 host writes the embedding sums there and reads the final states from the same place. The weight stream
 is the same file: a layer's K and V elements go out once per slot, and so do the others.
 
+## Wide (width 768)
+
+A core's states at width 768 take 24,576 bytes, and the states, codes, K/V packet and streams of eight
+rows do not fit 64 KB. `bert_wide.py` computes on 16 cores (rows 2 and 4 of each column) and puts each
+core's states, codes and attention work in the data memory of its north neighbour, which has no worker
+(`Buffer(..., tile=Tile(c, row + 1))`). The kernels (`bert_wide.h`) keep the eight-row layouts with 96
+chunks, and differ from the width-384 kernels in these points:
+
+- A weight packet of 8 output channels is an element pair: K blocks 0 to 63 in the first element, K
+  blocks 64 to 95 in the second with the bias at byte 3072 and the scale at 3328. A step is one packet.
+- A LayerNorm is a pair: gamma hi and lo (bf16) in one element, beta in the other.
+- A head is 64 wide (eight chunks, 1,152 bytes of a core's 13,824-byte output packet), and a K/V element
+  holds two cores (2,048 bytes each), so attention takes 16 keys an element.
+- The layer plan is a list of segments, not a table of steps (1,202 steps a layer).
+- The final states leave in the cores' own layout in two packets.
+
+`bert_wide_slots.py` runs two or four 128-token slots like `bert_slots.py`; both phases start with the
+input LayerNorm's pair, which acts in the first layer only. The weight stream is 113.5 MB for BGE-base.
+
 ## Layouts and formats
 
 - Activations: `[k/8][t][8]`, 8-channel chunks of the 8 token rows (64 values a chunk). This is the A or
@@ -114,7 +137,9 @@ Cosine of NPU vectors to the publisher FP32 model, weights from the Q8_0 GGUF:
 |---|---:|---:|---:|---:|
 | all-MiniLM-L6-v2 | 46 (13 to 256 tokens) | 0.99899 | 0.99927 | 1.26 ms |
 | BGE-small-en-v1.5 | 43 (13 to 256 tokens) | 0.99966 | 0.99976 | 2.6 to 3.1 ms |
-| BGE-small-en-v1.5, two slots | 30 (27 to 512 tokens) | 0.99966 | 0.99974 | 7.6 to 7.9 ms |
+| BGE-small-en-v1.5, two slots | 30 (27 to 512 tokens) | 0.99966 | 0.99974 | 7.9 to 8.5 ms |
+| BGE-base-en-v1.5 | 24 (27 to 128 tokens) | 0.99964 | 0.99972 | 6.2 to 7.0 ms |
+| BGE-base-en-v1.5, four slots | 26 (27 to 512 tokens) | 0.99947 | 0.99967 | 35.2 to 35.9 ms |
 
 The NPU agrees with the CPU model at cosine 0.99996. The numerical model gave these mean cosines for
 MiniLM, one step at a time on 60 texts: int8 row weights 0.99946, int8 activations 0.99701, 16-bit
@@ -141,9 +166,9 @@ broadcast buffers 16,384, tables 4,788). The two-slot graph: program 14,304 byte
 
 ## Open
 
-- Width 768 and 1024 (BGE-base, BGE-large, Nomic, GTE): four token rows a core on `mac_4x8_8x16`, a
-  weight packet of three elements, heads of 64, and for Nomic and GTE a gated FFN and rotary positions.
-- The two-slot timings were taken on a loaded machine; repeat them on a quiet one.
+- Width 1024 (BGE-large): 16 heads, and a weight packet that fills an element pair, so the bias and
+  scale need a pair of their own per projection.
+- Nomic and GTE (width 768): a gated FFN and rotary positions.
 - The stream holds 640 unused bytes a weight packet, and the K/V come back to all cores (2.4 MB a
   dispatch for MiniLM).
 - Pooling on the cores, and int8 embedding tables on the host (the fp32 word table is 47 MB).

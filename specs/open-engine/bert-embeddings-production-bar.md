@@ -14,10 +14,10 @@ metadata and artifact hashes. HTTP remains separately measured with
 
 | Gate | Evidence and remaining work |
 |---|---|
-| Block execution | Every layer runs its four projections as NPU streams of one resident xclbin, with batch tiers. Phlegm routes each request to the smallest length tier that fits: MiniLM 64/256, BGE 64/512, Nomic and GTE 64/512/2,048/8,192. Since 2026-11-29 MiniLM and BGE-small run all layers in one fused dispatch (256 tokens, or 512 tokens as two slots) at all their lengths. |
-| Performance | Production-route context sweep for all six from Q8_0 GGUF, with matched four-thread FP32 CPU timings and per-stage costs, is in "Production routes and context sweep" (2026-11-28). Every model beats the CPU at every tested length on its current tiers. The fused encoder is 3 to 7 times faster than the GEMM route for MiniLM and 5 to 19 times for BGE-small (2026-11-29, loaded machine). Remaining: host attention for BGE-base, host normalization and activation for the four GEMM-route models, tier padding, attention I/O. Host: Ryzen AI 9 HX PRO 370, Windows 26200, NPU driver 32.0.20102.3930. |
+| Block execution | Every layer runs its four projections as NPU streams of one resident xclbin, with batch tiers. Phlegm routes each request to the smallest length tier that fits: MiniLM 64/256, BGE 64/512, Nomic and GTE 64/512/2,048/8,192. Since 2026-11-29 MiniLM, BGE-small and BGE-base run all layers in one fused dispatch at all their lengths. |
+| Performance | Production-route context sweep for all six from Q8_0 GGUF, with matched four-thread FP32 CPU timings and per-stage costs, is in "Production routes and context sweep" (2026-11-28). Every model beats the CPU at every tested length on its current tiers. The fused encoder is 3 to 7 times faster than the GEMM route for MiniLM, 3 to 12 times for BGE-small and 1.3 to 5 times for BGE-base (2026-11-29, quiet machine). Remaining: host normalization and activation for BGE-large, Nomic and GTE, tier padding, attention I/O. Host: Ryzen AI 9 HX PRO 370, Windows 26200, NPU driver 32.0.20102.3930. |
 | Context | MiniLM served its published 256-token limit and BGE served 512-token inputs. GTE matched the publisher at 8,192 tokens. The Nomic Q8_0 GGUF pack passed Phlegm HTTP parity at 2,048 and 8,192 tokens with dynamic RoPE, at all five Matryoshka widths and in both request orders (2026-11-28). Nomic and GTE need a 512-token tier between 64 and 8,192; see the 2026-11-28 results. |
-| NPU coverage | QKV projection, attention output projection, and both FFN projections dispatch to the NPU. GTE and Nomic run attention and softmax on the NPU. NPU attention passed end-to-end parity for all four absolute-position encoders, but each layer then switches between two xclbins. It is faster than compact host attention only for BGE-large and BGE-base at batch 4. Tokenization, embedding lookup, normalization, activation, and pooling remain on the host for the GEMM route. On the fused route (MiniLM and BGE-small, all lengths) only tokenization, the embedding gather (0.05 ms at 256 x 1) and pooling (0.02 ms) are host stages. |
+| NPU coverage | QKV projection, attention output projection, and both FFN projections dispatch to the NPU. GTE and Nomic run attention and softmax on the NPU. NPU attention passed end-to-end parity for all four absolute-position encoders, but each layer then switches between two xclbins. It is faster than compact host attention only for BGE-large and BGE-base at batch 4. Tokenization, embedding lookup, normalization, activation, and pooling remain on the host for the GEMM route. On the fused route (MiniLM, BGE-small and BGE-base, all lengths) only tokenization, the embedding gather (0.05 ms at 256 x 1) and pooling (0.03 ms) are host stages. |
 | Speculative decode | Not applicable to an encoder. |
 | Published input weights | The registry currently pulls safetensors. The cold tool rebuilt all six Q8_0 candidates directly from GGUF. Serving evidence covers MiniLM at 256 and BGE, GTE and Nomic at 512. The long quantized Phlegm runs and automatic registry installation remain open. |
 | Serving and features | Run `oflm-test --embedding` on each tag. GTE sparse output passed live Phlegm parity at 13, 12 and 8,192 tokens (2026-11-28). Nomic Matryoshka widths passed live at 2,048 and 8,192. GTE elastic widths through HTTP remain open. |
@@ -1045,99 +1045,107 @@ where six layers of configures (about 8 ms) alone exceed its host attention. Sum
 `elf-bench-summary.txt` (SHA-256 `30d07b4c2bb7b8405c58a4d90c23b6e2a0042e339d51612604249f3532822496`) and
 `elf-bench-long-summary.txt` (SHA-256 `badf1805ad4b4b02c73aef224367a3459c218bd2e51b451da901078f30118330`).
 
-### Fused int8 encoder for MiniLM and BGE-small (2026-11-29)
+### Fused int8 encoder for MiniLM, BGE-small and BGE-base (2026-11-29)
 
-`open_kernels/designs/bert_fused` runs every layer of a width-384 encoder on the cores in one dispatch:
-the input LayerNorm, the projections (int8 weights with a bf16 scale per output row, 16-bit activation
-codes), attention with a running maximum per row, the GELU table, residuals and both LayerNorms. The
-host keeps tokenization, the embedding gather, pooling and the unit norm. Design, formats and failed
-approaches: [the design README](../../open_kernels/designs/bert_fused/README.md). Requirement
-`OPEN-BERT-FUSED`.
+`open_kernels/designs/bert_fused` runs every layer of an encoder on the cores in one dispatch: the input
+LayerNorm, the projections (int8 weights with a bf16 scale per output row, 16-bit activation codes),
+attention with a running maximum per row, the GELU table, residuals and both LayerNorms. The host keeps
+tokenization, the embedding gather, pooling and the unit norm. Design, formats and failed approaches:
+[the design README](../../open_kernels/designs/bert_fused/README.md). Requirement `OPEN-BERT-FUSED`.
 
-One graph takes 256 tokens a dispatch. A second graph takes 512 tokens as two 256-token slots that take
-turns on the cores, with the states in DDR between phases. MiniLM uses the six-layer 256-token graph for
-all its inputs. BGE-small uses the twelve-layer 512-token graph as its full design and the 256-token
-graph as its short tier; both read one pack. No encoder layer of these two models runs on the host any
-more. Each text takes whole cores of a dispatch, so its vector is bit-identical alone or in a batch, and
-several short texts share a dispatch. Phlegm `3c2d8d6` reads fused designs in the benchmark.
+Width 384 uses 32 cores and 256 tokens a dispatch. Width 768 uses 16 cores, each with the data memory of
+its north neighbour, and 128 tokens a dispatch. Longer inputs run as slots that take turns on the
+cores, with the states in DDR between phases. No encoder layer of these three models runs on the host
+any more:
+
+| Model | Graphs (Phlegm tiers) |
+|---|---|
+| MiniLM | 256 tokens |
+| BGE-small | 256 tokens; 512 tokens as two slots |
+| BGE-base | 128 tokens; 256 tokens as two slots; 512 tokens as four slots |
+
+A model's graphs read one pack. Each text takes whole cores of a dispatch, so its vector is
+bit-identical alone or in a batch, and several short texts share a dispatch. Phlegm `3c2d8d6` reads
+fused designs in the benchmark.
 
 Cosine to the publisher FP32 model, Q8_0 GGUF weights:
 
 | Model | NPU check | Phlegm HTTP |
 |---|---|---|
 | MiniLM | minimum 0.99899, mean 0.99927 (46 texts, 13 to 256 tokens) | worst 0.99910 (64, 64 x 4, 128, 256) |
-| BGE-small, 256-token graph | minimum 0.99966, mean 0.99976 (43 texts, 13 to 256 tokens) | 0.99966 (64, 64 x 4), 0.99974 (128), 0.99975 (256) |
-| BGE-small, 512-token graph | minimum 0.99966, mean 0.99974 (30 texts, 27 to 512 tokens) | 0.99976 (257), 0.99974 (384), 0.99969 (512) |
+| BGE-small | minimum 0.99966, mean 0.99974 (30 texts, 27 to 512 tokens) | worst 0.99966 (64 to 512, seven lengths) |
+| BGE-base | minimum 0.99947, mean 0.99967 (26 texts, 27 to 512 tokens) | worst 0.99947 (64 to 512, eight lengths) |
 
-Both Phlegm runs returned HTTP 400 above the limit and repeated a 64-token request bit for bit after a
-full-context request. On the GEMM route MiniLM had 0.999466; the fused route's int8 row weights cost
-about 0.0004. BGE-small had 0.999798.
+All Phlegm runs returned HTTP 400 above the limit and repeated a 64-token request bit for bit after a
+full-context request. On the GEMM route the worst cosines were 0.999466, 0.999798 and 0.999483.
 
-`phlegm bench embed`, bracketed (production route before and after, geometric mean), five runs for
-MiniLM and three for BGE-small, Arbiter `--measure`. The machine had 30% to 45% background CPU use. The
-MiniLM control drifted up to 11%. The BGE-small control drifted up to 48% in the 64-token cases and up
-to 17% in the others, so treat its ratios as approximate. The clean production numbers of 2026-11-28
-are in "Production routes and context sweep" (BGE-small 256 x 1 42.0 ms, 512 x 1 73.8 ms, 512 x 16
-907.1 ms).
+`phlegm bench embed`, bracketed (GEMM route before and after, geometric mean), five runs for MiniLM and
+three for the others, Arbiter `--measure`, quiet machine (2% CPU). The control drifted at most 5.9%.
+Milliseconds, GEMM route / fused route (ratio):
 
-| Tokens x batch | MiniLM production ms | MiniLM fused ms | Ratio | BGE-small production ms | BGE-small fused ms | Ratio |
-|---|---:|---:|---:|---:|---:|---:|
-| 64 x 1 | 7.52 | 1.53 | 0.20 | 26.52 | 3.22 | 0.12 |
-| 64 x 4 | 8.71 | 1.92 | 0.22 | 36.91 | 3.87 | 0.10 |
-| 64 x 16 | 22.31 | 7.08 | 0.32 | 85.57 | 13.62 | 0.16 |
-| 128 x 1 | 11.36 | 1.57 | 0.14 | 42.92 | 3.33 | 0.08 |
-| 128 x 4 | 19.15 | 3.54 | 0.19 | 118.24 | 7.23 | 0.06 |
-| 128 x 16 | 64.46 | 11.92 | 0.19 | 515.42 | 27.42 | 0.05 |
-| 256 x 1 | 11.14 | 1.66 | 0.15 | 44.82 | 3.41 | 0.08 |
-| 256 x 4 | 28.14 | 5.92 | 0.21 | 144.14 | 11.57 | 0.08 |
-| 256 x 16 | 102.37 | 22.16 | 0.22 | 616.00 | 45.32 | 0.07 |
-| 512 x 1 | | | | 70.11 | 13.63 | 0.19 |
-| 512 x 4 | | | | 254.77 | 43.61 | 0.17 |
-| 512 x 16 | | | | 1,048.67 | 134.96 | 0.13 |
+| Tokens x batch | MiniLM | BGE-small | BGE-base |
+|---|---|---|---|
+| 64 x 1 | 6.98 / 1.48 (0.21) | 16.03 / 4.24 (0.26) | 21.40 / 7.80 (0.36) |
+| 64 x 4 | 8.57 / 2.14 (0.25) | 17.75 / 4.79 (0.27) | 25.00 / 15.83 (0.63) |
+| 64 x 16 | 19.66 / 6.42 (0.33) | 44.32 / 13.77 (0.31) | 71.30 / 55.01 (0.77) |
+| 128 x 1 | 10.89 / 1.54 (0.14) | 27.52 / 3.54 (0.13) | 38.15 / 8.59 (0.23) |
+| 128 x 4 | 17.65 / 3.06 (0.17) | 74.69 / 6.51 (0.09) | 126.18 / 27.06 (0.21) |
+| 128 x 16 | 60.51 / 11.76 (0.19) | 289.38 / 23.80 (0.08) | 507.80 / 102.68 (0.20) |
+| 256 x 1 | 10.50 / 1.71 (0.16) | 31.53 / 4.02 (0.13) | 45.72 / 19.15 (0.42) |
+| 256 x 4 | 26.00 / 5.73 (0.22) | 95.05 / 12.06 (0.13) | 154.00 / 67.91 (0.44) |
+| 256 x 16 | 93.61 / 21.68 (0.23) | 367.82 / 43.29 (0.12) | 618.73 / 262.91 (0.43) |
+| 512 x 1 | | 47.01 / 12.76 (0.27) | 68.19 / 39.06 (0.57) |
+| 512 x 4 | | 161.32 / 36.33 (0.23) | 253.29 / 145.71 (0.58) |
+| 512 x 16 | | 643.52 / 137.49 (0.21) | 992.65 / 574.37 (0.58) |
 
-Stages of the fused route at 256 x 1 (MiniLM): NPU 1.28 ms, buffer sync 0.03 ms, input preparation
-(embedding gather) 0.05 ms, pooling 0.02 ms; tokenization and the JSON exchange take the other 0.29 ms
-of the 1.66 ms round trip. At 256 x 16: NPU 16.9 ms of 22.2 ms (sixteen dispatches), input preparation
-0.71 ms, pooling 0.47 ms, sync 0.35 ms. BGE-small at 512 x 1: NPU 10.1 ms of 13.6 ms, input preparation
-0.16 ms, sync 0.09 ms; at 512 x 16: NPU 118.3 ms of 135.0 ms (7.4 ms a dispatch).
+Host stages of the fused route (medians of the same runs):
 
-One MiniLM dispatch takes 1.26 to 1.31 ms with fixed inputs on a quiet machine, against 1.01 to 1.04 ms
-with every kernel stubbed: the 14.3 MB weight stream is the floor. The 256-token BGE-small dispatch
-takes 2.6 to 2.8 ms and the 512-token dispatch 7.6 to 7.9 ms (loaded machine; the two-slot graph sends
-each layer's weights once per slot). The program is 14,048 bytes of 16,384 (14,304 for the two-slot
-graph), and 2,188 bytes of data memory are free.
+| Case | Round trip | NPU | Sync | Input preparation (gather) | Pooling |
+|---|---:|---:|---:|---:|---:|
+| MiniLM 256 x 1 | 1.71 ms | 1.24 | 0.03 | 0.05 | 0.03 |
+| MiniLM 256 x 16 | 21.68 ms | 16.52 | 0.34 | 0.72 | 0.67 |
+| BGE-small 512 x 1 | 12.76 ms | 11.20 | 0.12 | 0.25 | 0.00 |
+| BGE-base 128 x 1 | 8.59 ms | 6.90 | 0.07 | 0.06 | 0.01 |
+| BGE-base 512 x 1 | 39.06 ms | 36.64 | 0.16 | 0.28 | 0.01 |
+| BGE-base 512 x 16 | 574.37 ms | 547.05 | 2.29 | 5.96 | 0.10 |
+
+The rest of a round trip is tokenization and the JSON exchange. One dispatch with fixed inputs through
+pyxrt (median): MiniLM 1.3 ms (1.01 to 1.04 ms with every kernel stubbed), BGE-small 2.4 to 3.1 ms at
+256 tokens and 7.9 to 8.5 ms at 512, BGE-base 6.2 to 7.0 ms at 128 tokens, 15.4 to 17.3 ms at 256 and
+35.2 to 35.9 ms at 512. The weight stream is the floor: a slot graph sends each layer's weights once per
+slot. Program sizes are 13,696 to 14,304 bytes of 16,384.
 
 Machine metadata in these reports comes from the 2026-11-28 report of the same host
-(`--machine-info`): WMI queries stalled on 2026-11-29. Evidence in `.plans/bert/fused/`: benchmark
-reports `bench/ST-all-MiniLM-L6-v2-20261129-121105-fused.json` (SHA-256
-`f3960eb7a9bd34b5c4df20a5d809e92effd5e90bb025bf9622f59c5fc726dab7`) and
-`bench/BAAI-bge-small-en-v1.5-20261129-123648-fused.json`
-(`b882105c49446790f8bed0affe055535fe66038563c91a2751e076bd72c3086f`), HTTP logs
-`e2e-all-minilm-l6-v2.log` (`9343e897feed32016f5bb7b649833a9b502c8ca930a10bde162b0b5b9b7222af`) and
-`e2e-bge-small-en-v1.5.log` (`280dd0b89439d7908491d3a6d047e8c782c2e0a9b86bf9753348c9d71de99e5c`), NPU
-checks `check-minilm.json`, `check-bge-small.json` and `check-bge-small-512.json`.
+(`--machine-info`): WMI queries stalled on 2026-11-29. Evidence in `.plans/bert/fused/`:
+
+| File | SHA-256 |
+|---|---|
+| `bench/ST-all-MiniLM-L6-v2-20261129-145350-fused.json` | `1fb8a075deec1b9ed269ae374b43236d2a12a5c4205ed53522f4ec190c25d414` |
+| `bench/BAAI-bge-small-en-v1.5-20261129-145331-fused.json` | `79053c82e868ae4756da41f79966ee3d5547bd088da2f6b30e67f2ee80533f7a` |
+| `bench/BAAI-bge-base-en-v1.5-20261129-145242-fused.json` | `73a0114d45a0c6d2ebd0aeb9d35ffc824a18b0043d56c5ad33efb6e68b04f108` |
+| `e2e-all-minilm-l6-v2.log` | `ba06d014cab91182ec1e356d34d3286d815ee544b464a798fe39c18c59d74e3a` |
+| `e2e-bge-small-en-v1.5.log` | `201f12e315865f32ee7a23f4ebc4a3ffa9c2bce3fd0f4f74396654170dfa40c2` |
+| `e2e-bge-base-en-v1.5.log` | `17dd2c69f83a99b7ab95328e25bd70c879542101043d24d4913ec9dc40cb1366` |
+
+The NPU checks are `check-minilm.json`, `check-bge-small-512.json` and `check-bge-base-512.json`.
 
 ### What is left
 
-- MiniLM and BGE-small run on the fused encoder at all their lengths (2026-11-29). Their host stages
-  are tokenization, the embedding gather and pooling. Repeat the BGE-small benchmark on a quiet machine.
-- BGE-base keeps host attention, and BGE-base, BGE-large, Nomic and GTE keep host LayerNorm, activation
-  and bias on the GEMM route. A fused design for width 768 and 1024 needs four token rows a core, a
-  three-element weight packet and heads of 64; Nomic and GTE also need a gated FFN and rotary positions.
-  The slot scheme covers their 512-token inputs; the 2,048 and 8,192 tiers would stream the weights 16
-  to 64 times and stay on the GEMM route. The full-ELF route is faster for BGE-base and BGE-large at the
-  tier limit meanwhile.
-- The fused dispatch is bound by its weight stream (1.0 of 1.26 ms for MiniLM). Each weight packet has
-  640 unused bytes, and the K/V return to all cores.
-- Inputs between tiers pay the next tier's full cost on the GEMM route: BGE-large at 128 tokens takes
-  307.8 ms, against 72.6 ms at 64. A derived view keeps the compiled row counts, so a 256 tier needs a
-  new compile with a 256-row batch-one stream.
-- GTE spends 1,428.6 ms in conversion and bias at 8,192 x 4, against 509.3 ms for Nomic with the same
-  geometry. The difference is not yet explained.
-- Attention I/O (packing and syncing Q/K/V for the attention image) costs 0.41 to 0.77 s at the largest
-  cases.
-- Each tier is a separate worker with its own staged weights. Nomic and GTE run four workers. One worker
-  with several sequence views of one image would remove the extra copies.
+- MiniLM, BGE-small and BGE-base run on the fused encoder at all their lengths (2026-11-29). Their host
+  stages are tokenization, the embedding gather and pooling.
+- BGE-large, Nomic and GTE are on the GEMM route with host LayerNorm, activation and bias. BGE-large
+  needs the width-1024 form of the wide graph: 16 heads, and a weight packet that fills an element pair,
+  so the bias and scale need a pair of their own per projection. Nomic and GTE (width 768) also need a
+  gated FFN and rotary positions in the kernels. Their 2,048 and 8,192 tiers would send the weights 16
+  to 64 times as slots and stay on the GEMM route.
+- BGE-base batches of short texts gain least (64 x 16: 0.77): 128 tokens a dispatch hold two 64-token
+  texts. The slot graphs send each layer's weights once per slot, so 512 tokens cost 5.3 times 128.
+- The fused dispatch is bound by its weight stream (1.0 of 1.26 ms for MiniLM). Each width-384 weight
+  packet has 640 unused bytes, each width-768 pair 1,664, and the K/V return to all cores.
+- GEMM route: inputs between tiers pay the next tier's full cost (BGE-large at 128 tokens takes
+  307.8 ms, against 72.6 ms at 64); GTE spends 1,428.6 ms in conversion and bias at 8,192 x 4, against
+  509.3 ms for Nomic; attention I/O costs 0.41 to 0.77 s at the largest cases; each tier is a separate
+  worker with its own staged weights.
 
 ## Cold packing from GGUF
 

@@ -10794,15 +10794,15 @@ A checkpoint with a supported family recipe can be derived, validated, built and
 - If the recipe rejects the shape, the command names the constraint and saves the generated spec in `open_kernels/recipes/candidates/`.
 - `NOT_AUTOMATED` identifies the operation that needs a manual fixture or design change.
 
-### OPEN-BERT-FUSED: width-384 BERT encoders in one NPU dispatch
+### OPEN-BERT-FUSED: BERT encoders in one NPU dispatch
 
 **Applies to:** open-kernels (`open_kernels/designs/bert_fused`, `npu_offload/bert_fused`,
 `utilities/bert-embeddings`), phlegm
 **Verification:** test for the packer and CPU model; manual for the hardware gates
 
-A width-384 BERT embedding GGUF (12 heads, FFN 1536, Q8_0) runs all its layers in one NPU dispatch:
-256 tokens a dispatch, or 512 tokens as two 256-token slots for a model with a 512-token limit. The host
-does tokenization, the embedding gather, pooling and the unit norm. Design, formats and measurements: [bert_fused](../../open_kernels/designs/bert_fused/README.md).
+A BERT embedding GGUF of width 384 or 768 (12 heads, FFN of four times the width, Q8_0) runs all its
+layers in one NPU dispatch: 256 tokens a dispatch at width 384 and 128 at width 768, and longer inputs to
+512 tokens as slots. The host does tokenization, the embedding gather, pooling and the unit norm. Design, formats and measurements: [bert_fused](../../open_kernels/designs/bert_fused/README.md).
 Evidence: [the BERT audit](bert-embeddings-production-bar.md).
 
 **Acceptance criteria:**

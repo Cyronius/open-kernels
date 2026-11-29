@@ -19,7 +19,7 @@ Update this file in the same commit as the evidence. Each model's full audit is 
 | flux2-klein:4b | n/a | done | n/a | done | n/a | done (Q8_0) | **passes** (Linux GGUF run open) |
 | Granite 4.2 3B | done (`attn_fa` to 131k) | open (decode at its floor to 2k, 1.15x at 8k, 1.4x at 32k; prefill 2.2-2.9x the old default, 0.89-1.07x Vulkan) | done (131k runs; needle = llama.cpp to 64k) | done (host stages named) | done (lookup) | done (IBM Q4_1 GGUF) | open: decode attention past 8k ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GRANITE) |
 | Gemma 4 E2B / E4B | done for E4B text (#238); E2B not rerun | open (unprofiled; prefill fell 85 to 62 tok/s) | open (32k once, not repeated) | open (towers refused) | open (Unsloth MTP, prompt lookup) | open (Google QAT Q4_0; Unsloth reason to record) | [planned](specs/open-engine/plans/gemma4e-production-bar.md); vision, video, audio not open |
-| BERT embeddings (bge x3, minilm, nomic, gte) | done (batch encoder; Nomic/GTE tiers 64/512/2048/8192; MiniLM and BGE-small in one fused dispatch at all lengths) | open (MiniLM and BGE-small: fused, stream-bound at 1.3 ms, 2.7 ms and 7.7 ms (512 tokens) a dispatch; left: host attention for BGE-base, inputs between tiers pay the next tier) | done (MiniLM 256, BGE 512, Nomic and GTE 8192 matched through Phlegm) | open (MiniLM and BGE-small: all layers on the NPU, host stages tokenization, gather, pooling; attention on the host for BGE-base; host LayerNorm, activation and bias for BGE-base/large, Nomic, GTE) | n/a (encoder) | done (Q8_0 GGUF; Q4 rejected at cosine 0.861-0.985; no Unsloth GGUF found in a 2026-11-28 web search; publisher or community Q8_0) | [in validation](specs/open-engine/bert-embeddings-production-bar.md) |
+| BERT embeddings (bge x3, minilm, nomic, gte) | done (batch encoder; Nomic/GTE tiers 64/512/2048/8192; MiniLM, BGE-small and BGE-base in one fused dispatch at all lengths) | open (MiniLM, BGE-small, BGE-base: fused and stream-bound, 1.3 ms, 2.7 to 8 ms and 7 to 36 ms a dispatch; left: BGE-large, Nomic and GTE on the GEMM route, where inputs between tiers pay the next tier) | done (MiniLM 256, BGE 512, Nomic and GTE 8192 matched through Phlegm) | open (MiniLM, BGE-small and BGE-base: all layers on the NPU, host stages tokenization, gather, pooling; host LayerNorm, activation and bias for BGE-large, Nomic, GTE) | n/a (encoder) | done (Q8_0 GGUF; Q4 rejected at cosine 0.861-0.985; no Unsloth GGUF found in a 2026-11-28 web search; publisher or community Q8_0) | [in validation](specs/open-engine/bert-embeddings-production-bar.md) |
 | whisper-v3:turbo | ? | ? | ? | open (decoder on host) | ? | ? | not started |
 | qwen3.6-moe:35b-a3b | done (layer-major block route; image prompts too) | done (decode 73 ms a step, 1.30x its 56 ms stream floor, on one context; prefill 334 tok/s at 8k: experts at 16 tokens a visit, MoE pipelined, DeltaNet fused, `attn_fa256`) | done (needle at 262,000, also through `phlegm serve` in 36 min; `attn_fa256` 6x at 262k) | done (host stages named; vision tower on the host) | done (MTP head + two-row verify, exact; 1.24-1.40x Strix Point; on Strix Halo's faster one-context decode 1.05x on code, cost-aware fallback elsewhere) | done (Unsloth UD-Q4_K_S, q8 projections kept) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-QWEN36MOE-GGUF); benches are development runs |
 | gpt-oss:20b | done (`attn_fa_gx` to 131k) | done, rest named (decode 82-84 ms short; 409 ms a step at 131k, compute-bound over a 170 ms stream floor) | done (needle at 130,500) | done (host stages named) | done (measured rejection: prompt lookup, DFlash) | done (ggml-org MXFP4 GGUF) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GPTOSS); bench is a development run |
@@ -87,8 +87,8 @@ Audit: `spec.md` OPEN-FAMILY-GPTOSS, "Production bar: gpt-oss:20b" (2026-11-21).
 ### BERT embeddings
 
 Audit: [bert-embeddings-production-bar.md](specs/open-engine/bert-embeddings-production-bar.md), sections
-"2026-11-28 hardware results", "Production routes and context sweep" and "Fused int8 encoder for MiniLM
-and BGE-small (2026-11-29)".
+"2026-11-28 hardware results", "Production routes and context sweep" and "Fused int8 encoder for MiniLM,
+BGE-small and BGE-base (2026-11-29)".
 
 - Done: all six serve their Q8_0 GGUF through `phlegm serve` / `phlegm bench embed` and match the publisher
   CPU model (worst cosine 0.9964 Nomic, 0.9994-0.9998 the others) with HTTP 400 at the limit plus one;
@@ -97,16 +97,15 @@ and BGE-small (2026-11-29)".
   in every measured case except inputs that pad to a much larger tier. At the limit, batch one:
   MiniLM 12.4 ms (2.9x CPU), BGE-small 73.8 ms (2.0x), BGE-base 107.4 ms (4.4x), BGE-large 329 ms (5.2x),
   Nomic 1.55 s at 8,192 (14.3x), GTE 1.76 s (12.5x).
-- Fused encoder (2026-11-29, `open_kernels/designs/bert_fused`, requirement `OPEN-BERT-FUSED`): MiniLM and
-  BGE-small run every layer in one NPU dispatch (256 tokens, or 512 tokens as two slots). Through
-  `phlegm bench embed`: MiniLM 256 x 1 in 1.66 ms (GEMM route 11.1 ms), 256 x 16 in 22.2 ms (102 ms);
-  BGE-small 256 x 1 in 3.4 ms (42.0 ms on 2026-11-28), 512 x 1 in 13.6 ms (73.8 ms), 512 x 16 in 135 ms
-  (907 ms); the BGE-small run was on a loaded machine. Cosine to the publisher model through Phlegm: MiniLM
-  0.99910, BGE-small 0.99966.
-- Left: a fused design for width 768 and 1024 (BGE-base/large, and Nomic and GTE with their gated FFN and
-  rotary positions); until then host attention for BGE-base and host LayerNorm, activation and bias on the
-  GEMM route; the owner decision on the full-ELF route for BGE-base/large, Nomic and GTE; GTE conversion
-  cost; one worker for several tiers.
+- Fused encoder (2026-11-29, `open_kernels/designs/bert_fused`, requirement `OPEN-BERT-FUSED`): MiniLM,
+  BGE-small and BGE-base run every layer in one NPU dispatch at all their lengths. Through
+  `phlegm bench embed` on a quiet machine, GEMM route to fused route: MiniLM 256 x 1 10.5 to 1.7 ms and
+  256 x 16 93.6 to 21.7 ms; BGE-small 512 x 1 47.0 to 12.8 ms and 512 x 16 644 to 137 ms; BGE-base 128 x 1
+  38.2 to 8.6 ms, 512 x 1 68.2 to 39.1 ms and 512 x 16 993 to 574 ms. Cosine to the publisher model through
+  Phlegm: MiniLM 0.99910, BGE-small 0.99966, BGE-base 0.99947.
+- Left: BGE-large on the wide fused graph (width 1024, 16 heads); Nomic and GTE need a gated FFN and rotary
+  positions in the fused kernels and keep the GEMM route for 2,048 and 8,192 tokens; the owner decision on
+  the full-ELF route for those three meanwhile; GTE conversion cost; one worker for several tiers.
 - OFLM side: registry entries (Q8_0 GGUF, real context), `oflm add` / `serve` / `bench`, benchmark page,
   README row, HTTP 400 at the limit, Nomic task prompt in `oflm-test`.
 
