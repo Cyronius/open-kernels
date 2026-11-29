@@ -55,8 +55,8 @@ class BertNpu:
         if state != self.completed:
             raise RuntimeError(f'incomplete dispatch: {state}')
         if self.slots == 1:
-            unpack = unpack_wide_out if self.meta.get('width') == 768 else unpack_out
-            return unpack(self.out.read(np.uint8)).copy()
+            raw = self.out.read(np.uint8)
+            return (unpack_wide_out(raw, self.model.g) if self.model.g.wide else unpack_out(raw)).copy()
         return unpack_slot_states(self.x.read(np.uint8), self.model.g).copy()
 
     def encode(self, texts, cls=False):

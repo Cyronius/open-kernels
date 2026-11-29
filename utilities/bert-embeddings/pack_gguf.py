@@ -169,8 +169,8 @@ def pack_fused(data, gguf_path, design, output, expected_hash):
     name = field(data, "general.name")
     arch, repo, limit = MODELS.get(name, (None, None, 0))
     width, heads, ffn = (field(data, f"bert.{key}") for key in ("embedding_length", "attention.head_count", "feed_forward_length"))
-    if arch != "bert" or width not in (384, 768) or heads != 12 or ffn != 4 * width:
-        raise ValueError("the fused encoder supports the width-384 and width-768 BERT embedding GGUFs")
+    if arch != "bert" or (width, heads) not in ((384, 12), (768, 12), (1024, 16)) or ffn != 4 * width:
+        raise ValueError("the fused encoder supports the width-384, 768 and 1024 BERT embedding GGUFs")
     pool = {1: "mean", 2: "cls"}.get(field(data, "bert.pooling_type"))
     if pool is None:
         raise ValueError("unsupported embedding pooling")

@@ -1,5 +1,5 @@
 #include "bert_wide.h"
-// The dispatch preamble, one element pair a call: mask, input states (12 pieces a core), input LayerNorm (README.md).
+// The dispatch preamble, one element pair a call: mask, input states, input LayerNorm (README.md).
 extern "C" void bw_pre(const uint8 *a,const uint8 *b,float *x,bfloat16 *bias,int32 *st,int core) {
 #ifdef BF_STUB
   return;
@@ -13,8 +13,8 @@ extern "C" void bw_pre(const uint8 *a,const uint8 *b,float *x,bfloat16 *bias,int
     norm(x,(const bfloat16 *)a,(const float *)b);
   } else {
     for(int p=0;p<4;++p) {
-      const int own=4*(i-1)+p-12*(core&7);
-      if(own<0 || own>11) continue;
+      const int own=4*(i-1)+p-(kD/64)*(core&7);
+      if(own<0 || own>=kD/64) continue;
       const float *src=(const float *)(p<2 ? a+p*2048 : b+(p-2)*2048);
       float *dst=x+own*512;
       AIE_LOOP_MIN_ITERATION_COUNT(8)

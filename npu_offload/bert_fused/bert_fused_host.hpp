@@ -29,7 +29,7 @@
 
 namespace npue::fused {
 
-inline constexpr int kRows = 8, kMaxWidth = 768, kMaxTokens = 512;
+inline constexpr int kRows = 8, kMaxWidth = 1024, kMaxTokens = 512;
 inline constexpr size_t kElement = 8192;
 
 struct Timing {
@@ -57,8 +57,8 @@ class Encoder {
     npue::Tokenizer tokenizer_;
     const float *word_ = nullptr, *position_ = nullptr, *type_ = nullptr;
     int64_t vocab_ = 0;
-    // Width 384: 32 cores, 256 tokens a slot. Width 768: 16 cores, 128 tokens a slot (bert_wide.py).
-    int width_ = 384, cores_ = 32, slot_ = 256, slots_ = 1, capacity_ = 256, context_ = 256;
+    // Width 384: 32 cores, 256 tokens a slot. Width 768 and 1024: 16 cores, 128 tokens a slot (bert_wide.py).
+    int width_ = 384, heads_ = 12, cores_ = 32, slot_ = 256, slots_ = 1, capacity_ = 256, context_ = 256;
     size_t out_ = 12 * 576;      // a core's output packet in bytes
     size_t core_floats_ = 0;     // a core's place in the states buffer: padded in the slots designs
     bool cls_ = false;
@@ -232,11 +232,13 @@ public:
         const auto layers = pack_.config_int("num_layers");
         slots_ = meta.value("slots", 1);
         width_ = meta.value("width", 384);
-        if (width_ == 768) cores_ = 16, slot_ = 128, out_ = 12 * 1152;
+        heads_ = static_cast<int>(pack_.config_int("num_heads"));
+        if (width_ != 384) cores_ = 16, slot_ = 128, out_ = size_t(heads_) * 1152;
         capacity_ = slots_ * slot_;
         const size_t pairs = meta.at("elements_per_layer");
         if (pack_.config_string("arch") != "bert_fused_int8" || pack_.config_int("hidden") != width_ ||
-            (width_ != 384 && width_ != 768) || (slots_ != 1 && slots_ != 2 && slots_ != 4) ||
+            (width_ != 384 && width_ != 768 && width_ != 1024) || heads_ * 64 != (width_ == 384 ? 768 : width_) ||
+            (slots_ != 1 && slots_ != 2 && slots_ != 4) ||
             capacity_ > kMaxTokens || meta.at("tokens") != capacity_ || meta.at("layers") != layers)
             throw std::runtime_error("the embedding pack disagrees with the fused BERT design");
         context_ = static_cast<int>((std::min<int64_t>)(capacity_, pack_.config_int("max_seq_len")));
@@ -281,7 +283,7 @@ public:
             auto& set = sets_.emplace_back();
             set.mask = buffer(slots_ == 1 ? kElement : slots_ * kElement, 4);
             set.x = buffer(slots_ * cores_ * core_floats_ * sizeof(float), 5);
-            set.kv = buffer(12 * slots_ * 8 * 4096, 6);
+            set.kv = buffer(size_t(heads_) * slots_ * 8 * 4096, 6);
             set.run = xrt::run(kernel_);
             set.run.set_arg(0, 3);
             set.run.set_arg(1, instructions_);

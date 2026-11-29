@@ -9,17 +9,17 @@ PACKET, ELEMENT = 4096, 8192
 
 
 class Geometry:
-    """A model width's graph: 384 on 32 cores (bert_design.py), or 768 on 16 cores (bert_wide.py)."""
+    """A model width's graph: 384 on 32 cores (bert_design.py), or 768 and 1024 on 16 cores (bert_wide.py)."""
 
     def __init__(self, d, heads, cores):
         self.d, self.heads, self.dh, self.ffn, self.cores = d, heads, d // heads, 4 * d, cores
         self.tokens = ROWS * cores          # tokens of a dispatch (of a slot in bert_slots.py)
         self.head_bytes = 18 * self.dh      # a head's K, V and their exponents in a core's output packet
-        self.out = 12 * self.head_bytes     # a core's output packet
+        self.out = heads * self.head_bytes  # a core's output packet
         self.wide = d > 384
 
 
-NARROW, WIDE = Geometry(384, 12, 32), Geometry(768, 12, 16)
+NARROW, WIDE, LARGE = Geometry(384, 12, 32), Geometry(768, 12, 16), Geometry(1024, 16, 16)
 D, HEADS, FFN, TOKENS, OUT = NARROW.d, NARROW.heads, NARROW.ffn, NARROW.tokens, NARROW.out
 GROUPS = 4                      # FFN groups: a group's up channels equal the width
 PROJECTIONS = ('q', 'k', 'v', 'o') + tuple(f'{n}{g}' for g in range(GROUPS) for n in ('up', 'down'))
@@ -115,7 +115,7 @@ class Model:
         """tensors: fp32 arrays by name ('word', 'norm.weight', '0.q.weight', ...) or load()'s quantized ones."""
         self.t = t = dict(tensors)
         self.layers = 1 + max(int(k.split('.')[0]) for k in t if k[0].isdigit())
-        self.g = g = {384: NARROW, 768: WIDE}[t['word'].shape[1]]
+        self.g = g = {384: NARROW, 768: WIDE, 1024: LARGE}[t['word'].shape[1]]
         self.lin = []
         for i in range(self.layers):
             if f'{i}.q.codes' in t:
@@ -194,10 +194,16 @@ class Model:
     @staticmethod
     def weight_packets(codes, scale, bias):
         """A projection's packets of 8 output channels (README.md, Weight packet): one element each at width 384,
-        an element pair at width 768 (K blocks 0 to 63, then the rest with the bias and scale)."""
+        an element pair at width 768 (K blocks 0 to 63, then the rest with the bias and scale). At width 1024
+        the weights fill the pairs, and a pair of all biases (fp32) and all scales (bf16) comes first."""
         d = codes.shape[1]
         assert codes.shape == (d, d)
         blocks = codes.reshape(d // 8, 8, d // 8, 8).transpose(0, 2, 3, 1).reshape(d // 8, d * 8).view(np.uint8)
+        if d == 1024:
+            first = np.zeros((2, PACKET), np.uint8)
+            first[0] = np.asarray(bias, F32).view(np.uint8)
+            first[1, :2 * d] = bf16_bits(scale).view(np.uint8)
+            return np.concatenate([first.reshape(-1), blocks.reshape(-1)])
         wide = d > 384
         out = np.zeros((d // 8, 2 if wide else 1, PACKET), np.uint8)
         out[:, 0, :min(d * 8, PACKET)] = blocks[:, :PACKET]
@@ -327,9 +333,8 @@ def unpack_out(raw):
     return t.transpose(1, 0, 2, 3).reshape(TOKENS, D)
 
 
-def unpack_wide_out(raw):
-    """bert_wide's output buffer ([half][core][OUT] bytes: a core's states in its own layout, split) -> [128, 768]."""
-    g = WIDE
+def unpack_wide_out(raw, g=WIDE):
+    """bert_wide's output buffer ([half][core][OUT] bytes: a core's states in its own layout, split) -> [128, D]."""
     halves = np.frombuffer(raw, np.uint8).reshape(2, g.cores, g.out)
     cores = np.concatenate([halves[0], halves[1, :, :ROWS * g.d * 4 - g.out]], axis=1)
     return np.ascontiguousarray(cores).view(F32).reshape(g.cores, g.d // 8, ROWS, 8).transpose(0, 2, 1, 3).reshape(g.tokens, g.d)

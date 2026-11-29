@@ -17,14 +17,15 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--layers', type=int, default=6)
     p.add_argument('--slots', type=int, default=1, help='256-token slots a dispatch; 2 builds bert_slots.py (512 tokens)')
-    p.add_argument('--wide', action='store_true', help='build bert_wide.py: width 768, 128 tokens a dispatch')
+    p.add_argument('--wide', action='store_true', help='build bert_wide.py: width 768 or 1024, 128 tokens a dispatch')
+    p.add_argument('--width', type=int, choices=(768, 1024), default=768, help='width of a --wide build')
     p.add_argument('--stub', default='', help="'all', or comma-separated kernels (pre,step,out) that return immediately")
     p.add_argument('--bdepth', type=int, choices=(1, 2, 3), default=2, help='Broadcast FIFO depth')
     p.add_argument('--defs', default='', help='Comma-separated kernel macros')
     p.add_argument('--export', type=Path, help='also copy the graph to DIR/bert_fused/, the design folder of the embedding worker')
     a = p.parse_args()
     os.environ.update(BERT_FUSED_LAYERS=str(a.layers), BERT_FUSED_STUB=a.stub, BERT_FUSED_BDEPTH=str(a.bdepth),
-                      BERT_FUSED_DEFS=a.defs, BERT_FUSED_SLOTS=str(a.slots))
+                      BERT_FUSED_DEFS=a.defs, BERT_FUSED_SLOTS=str(a.slots), BERT_FUSED_WIDTH=str(a.width))
     packager = os.environ.get('AIE_XCLBINUTIL') or shutil.which('xclbinutil')
     if not packager:
         raise RuntimeError('Set AIE_XCLBINUTIL or put xclbinutil on PATH')
@@ -43,7 +44,7 @@ def main():
     # Keep failed compiler products for diagnosing the 16 KiB core budget.
     import aie.utils.compile.jit.compilabledesign as compiler_module
     compiler_module._cleanup_failed_compilation = lambda path: None
-    tag = (('W768_' if a.wide else '') + (f'S{a.slots}_' if a.slots > 1 else '') + f'L{a.layers}_d{a.bdepth}' + ''.join('_' + m.replace('=', '').lower() for m in a.defs.split(',') if m)
+    tag = ((f'W{a.width}_' if a.wide else '') + (f'S{a.slots}_' if a.slots > 1 else '') + f'L{a.layers}_d{a.bdepth}' + ''.join('_' + m.replace('=', '').lower() for m in a.defs.split(',') if m)
            + (f"_stub-{a.stub.replace(',', '+')}" if a.stub else ''))
     out = ROOT / ('build' if tag == 'L6_d2' else f'build_{tag}')
     out.mkdir(exist_ok=True)
@@ -56,11 +57,12 @@ def main():
     sections = subprocess.check_output([str(size_tool), '-A', str(work / 'elfs_main_core_0_2/elfs_main_core_0_2.elf')], text=True)
     size = {name: int(value) for name, value in re.findall(r'^\.(text|data|bss|rodata\S*)\s+(\d+)', sections, re.MULTILINE)}
     report = {'tag': tag, 'stub': a.stub, 'broadcast_depth': a.bdepth, 'defs': [m for m in a.defs.split(',') if m],
-              'layers': a.layers, 'slots': a.slots, 'width': 768 if a.wide else 384,
+              'layers': a.layers, 'slots': a.slots, 'width': a.width if a.wide else 384,
               'tokens': (128 if a.wide else 256) * a.slots, 'cores': 16 if a.wide else 32, 'element_bytes': d.ESZ,
               'elements_per_layer': d.ELEMS, 'weight_bytes': (1 + a.layers * d.ELEMS) * d.ESZ,
-              'kv_bytes': 12 * a.slots * 8 * 4096, 'out_bytes': 2 * 32 * 6912,
-              'x_bytes': 256 * 384 * 4 if a.slots == 1 else a.slots * (16 if a.wide else 32) * d.CORE,
+              'kv_bytes': (a.width // 64 if a.wide else 12) * a.slots * 8 * 4096,
+              'out_bytes': 2 * (16 if a.wide else 32) * d.OSZ,
+              'x_bytes': (a.width if a.wide else 768) * 512 if a.slots == 1 else a.slots * (16 if a.wide else 32) * d.CORE,
               'program_text_bytes': size.get('text'), 'sections': size, 'stack_bytes_per_core': d.STACK,
               'mlir_aie': importlib.metadata.version('mlir_aie'), 'llvm_aie': importlib.metadata.version('llvm-aie'),
               'source_sha256': {n: hashlib.sha256((ROOT / n).read_bytes()).hexdigest() for n in d.SOURCES},

@@ -1,19 +1,19 @@
 #include "bert_wide.h"
-// One element of a slot's state load on stream A: control (slot, first-layer flag, segment IDs), 48 of states, a spare.
+// One element of a slot's state load on stream A: control (slot, first-layer flag, segment IDs), states, a spare.
 extern "C" void bws_load(const uint8 *a,float *x,int32 *seg,int32 *st,int core) {
 #ifdef BF_STUB
   return;
 #endif
-  const int i=st[1];
-  st[1]=i==49 ? 0 : i+1;
+  const int i=st[1],last=1+kD/16;
+  st[1]=i==last ? 0 : i+1;
   if(i==0) {
     const int32 *c=(const int32 *)a;
     st[0]=0;st[2]=c[0];st[3]=c[1];
     AIE_LOOP_MIN_ITERATION_COUNT(16)
     for(int k=0;k<128*BW_SLOTS;k+=16) aie::store_v(seg+k,aie::load_v<16>(c+16+k));
-  } else if(i<49) {
-    const int own=i-1-6*(core&7);
-    if(own<0 || own>5) return;
+  } else if(i<last) {
+    const int own=i-1-(kD/128)*(core&7);
+    if(own<0 || own>=kD/128) return;
     const float *src=(const float *)a;
     float *dst=x+own*1024;
     AIE_LOOP_MIN_ITERATION_COUNT(16)

@@ -20,19 +20,20 @@ LAYERS = int(os.environ.get('BERT_FUSED_LAYERS', '12'))
 STUB = {s for s in os.environ.get('BERT_FUSED_STUB', '').split(',') if s}
 BDEPTH = int(os.environ.get('BERT_FUSED_BDEPTH', '2'))
 DEFS = [s for s in os.environ.get('BERT_FUSED_DEFS', '').split(',') if s]
-D = 768
+D = int(os.environ.get('BERT_FUSED_WIDTH', '768'))
+HEADS = D // 64
 ESZ = 8192          # an element pair: one 8-channel packet, or two K/V elements
 HSZ = ESZ // 2      # stream element
 HEAD = 1152         # bert_wide.h kHeadBytes
-OSZ = 12 * HEAD     # core output packet: 12 heads' K/V, or part of the final states
+OSZ = HEADS * HEAD     # core output packet: 12 heads' K/V, or part of the final states
 STACK = int(os.environ.get('BERT_FUSED_STACK', '0x900'), 0)
 NC = 8
 CORES = 2 * NC      # compute cores: rows 2 and 4 of each column; rows 3 and 5 lend their memory
-PROJECTION = D // 8                 # element pairs of a projection: one packet of 8 output channels each
+PROJECTION = D // 8 + (D == 1024)                 # element pairs of a projection: one packet of 8 output channels each
 QKV = 3 * PROJECTION
-ATTENTION = 12 * 4                  # element pairs of a layer's K/V: 12 heads, 8 elements of 2 cores each
+ATTENTION = HEADS * 4               # element pairs of a layer's K/V: 8 elements of 2 cores a head
 ELEMS = 12 * PROJECTION + 2         # weight pairs a layer: Q K V O, LayerNorm, FFN up and down by group, LayerNorm
-PREAMBLE = 26                       # mask, the half's input states in 24 pairs, the input LayerNorm (bw_pre)
+PREAMBLE = 2 + D // 32              # mask, the half's input states, the input LayerNorm (bw_pre)
 STEPS = ELEMS + ATTENTION           # bw_step calls a layer
 KV_STEPS = 2 * PROJECTION + 2       # steps a core holds its output packet: K, V and two Q steps
 STATE = D * 8 * 4                   # a core's states in bytes
@@ -50,31 +51,33 @@ def encoder(wts: In, mask: In, x: In, kv: InOut, out: Out, *, depth: CompileTime
     ML = np.ndarray[(32,), np.dtype[np.float32]]
     B = np.ndarray[(1024,), np.dtype[bfloat16]]
     ST = np.ndarray[(16,), np.dtype[np.int32]]
+    PC = np.ndarray[(6144,), np.dtype[np.uint8]]
     i32 = np.int32
 
     def kernel(name, args):
         return ExternalFunction(name, source_file=str(ROOT / f'{name}.cc'), arg_types=args,
                                 include_dirs=[str(ROOT)] + include_dirs(),
-                                compile_flags=(['-DBF_STUB'] if STUB & {'all', name[3:]} else []) + [f'-D{m}' for m in DEFS])
+                                compile_flags=[f'-DBW_D={D}', f'-DBW_HEADS={HEADS}'] + (['-DBF_STUB'] if STUB & {'all', name[3:]} else [])
+                                + [f'-D{m}' for m in DEFS])
     pre = kernel('bw_pre', [H, H, X, B, ST, i32])
-    step = kernel('bw_step', [H, H, X, Q, P, ML, B, AQ, PAT, O, ST])
+    step = kernel('bw_step', [H, H, X, Q, P, ML, B, AQ, PAT, O, ST, PC])
     xo = kernel('bw_out', [X, O, i32])
     streams = [(ObjectFifo(H, name=f'stream_a{s}', depth=BDEPTH), ObjectFifo(H, name=f'stream_b{s}', depth=BDEPTH))
                for s in range(2)]
     outputs, workers = [], []
 
     def make_body(core):
-        def body(ca, cb, oy, xv, q, par, aq, pat, ml, bias, st, pref, stepf, outf):
+        def body(ca, cb, oy, xv, q, par, aq, pat, ml, bias, st, pc, pref, stepf, outf):
             for _ in range_(PREAMBLE):
                 a = ca.acquire(1); b = cb.acquire(1); pref(a, b, xv, bias, st, core); ca.release(1); cb.release(1)
             for _ in range_(depth):
                 # K, V and two Q steps hold the output packet; K and V then cross the cores while Q computes.
                 dest = oy.acquire(1)
                 for _ in range_(KV_STEPS):
-                    a = ca.acquire(1); b = cb.acquire(1); stepf(a, b, xv, q, par, ml, bias, aq, pat, dest, st); ca.release(1); cb.release(1)
+                    a = ca.acquire(1); b = cb.acquire(1); stepf(a, b, xv, q, par, ml, bias, aq, pat, dest, st, pc); ca.release(1); cb.release(1)
                 oy.release(1)
                 for _ in range_(STEPS - KV_STEPS):
-                    a = ca.acquire(1); b = cb.acquire(1); stepf(a, b, xv, q, par, ml, bias, aq, pat, dest, st); ca.release(1); cb.release(1)
+                    a = ca.acquire(1); b = cb.acquire(1); stepf(a, b, xv, q, par, ml, bias, aq, pat, dest, st, pc); ca.release(1); cb.release(1)
             dest = oy.acquire(1); outf(xv, dest, 0); oy.release(1)
             dest = oy.acquire(1); outf(xv, dest, 1); oy.release(1)
         return body
@@ -88,11 +91,12 @@ def encoder(wts: In, mask: In, x: In, kv: InOut, out: Out, *, depth: CompileTime
             sa, sb = streams[c // 4]
             args = [sa.cons(), sb.cons(), fo.prod(),
                     Buffer(X, tile=lend), Buffer(Q), Buffer(P, tile=lend), Buffer(AQ, tile=lend), Buffer(PAT, tile=lend),
-                    Buffer(ML, tile=lend), Buffer(B), Buffer(ST, initial_value=np.zeros(16, np.int32)), pre, step, xo]
+                    Buffer(ML, tile=lend), Buffer(B), Buffer(ST, initial_value=np.zeros(16, np.int32)), Buffer(PC, tile=lend),
+                    pre, step, xo]
             workers.append(Worker(make_body(2 * c + part), fn_args=args, tile=Tile(c, row), stack_size=STACK))
 
     WT = (1 + depth * ELEMS) * ESZ   # the input LayerNorm's pair, then the layers
-    KV = 12 * 8 * 4096               # K/V: [head][element][2 cores][2048]
+    KV = HEADS * 8 * 4096            # K/V: [head][element][2 cores][2048]
     XO = 2 * CORES * OSZ             # final states: [half][core][OSZ]
     XB = CORES * STATE
 
@@ -120,7 +124,7 @@ def encoder(wts: In, mask: In, x: In, kv: InOut, out: Out, *, depth: CompileTime
             for n in range(CORES):
                 # Core n fills place n % 2 of element (head, n // 2): each head's 1152 bytes into 2048.
                 outs[n].drain(scratch, tap=TensorAccessPattern(
-                    (1, KV), n * 2048, [1, 1, 12, HEAD], [0, 0, 8 * 4096, 1]), wait=True, group=tk)
+                    (1, KV), n * 2048, [1, 1, HEADS, HEAD], [0, 0, 8 * 4096, 1]), wait=True, group=tk)
             tk.finish()
             for s in range(2):
                 for h, ep in enumerate(eps[s]):
@@ -146,4 +150,4 @@ def encoder(wts: In, mask: In, x: In, kv: InOut, out: Out, *, depth: CompileTime
 DESIGN = encoder
 SOURCES = ['bert_wide.h', 'gelu_lut.h', 'bert_wide.py', '../../include/vecmath.h'] + sorted(p.name for p in ROOT.glob('bw_*.cc'))
 SPECIALIZE = {'depth': LAYERS, 'srchash': int(hashlib.sha256(b''.join(
-    (ROOT / name).read_bytes() for name in SOURCES) + f'{sorted(STUB)}{BDEPTH}{DEFS}{STACK}'.encode()).hexdigest()[:8], 16)}
+    (ROOT / name).read_bytes() for name in SOURCES) + f'{sorted(STUB)}{BDEPTH}{DEFS}{STACK}{D}'.encode()).hexdigest()[:8], 16)}

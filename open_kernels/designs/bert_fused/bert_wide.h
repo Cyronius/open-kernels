@@ -1,11 +1,16 @@
 #pragma once
-// Wide BERT layers (width 768, heads of 64) on 16 cores, eight token rows a core; see README.md, Wide.
+// Wide BERT layers (width 768 or 1024, heads of 64) on 16 cores, eight token rows a core; see README.md, Wide.
 #include "vecmath.h"
 #ifndef BW_D
 #define BW_D 768
 #endif
+#ifndef BW_HEADS
+#define BW_HEADS 12
+#endif
 // Geometry: chunks of 8 channels, a head's chunks, a packet's K blocks in its first element (bert_wide.py).
-static constexpr int kD=BW_D,kChunks=kD/8,kHeadChunks=8,kBlocksA=64,kPreamble=26;
+static constexpr int kD=BW_D,kChunks=kD/8,kHeadChunks=8,kBlocksA=64,kStatePairs=kD/32,kPreamble=2+kStatePairs;
+// At width 1024 a packet fills its pair, so a projection starts with a pair of its biases and scales.
+static constexpr int kParams=BW_D==1024,kPacketFloats=BW_HEADS*288;
 // A head's K/V in a core's output packet: K, V, their exponents; a producer's place in a K/V element.
 static constexpr int kVOff=kHeadChunks*64,kKExp=2*kVOff,kVExp=kKExp+kHeadChunks*8,kHeadBytes=kVExp+kHeadChunks*8,kPlace=2048;
 // Attention work (floats): outputs, row sums, scores of two producers, queries and probabilities as bfp16.
@@ -23,6 +28,10 @@ static inline aie::vector<float,64> rows8(const float *p) {
                                  aie::broadcast<float,8>(p[6]),aie::broadcast<float,8>(p[7])));
 }
 static inline aie::vector<float,64> rep8(const float *p) {
+  const auto v=aie::load_v<8>(p);
+  return aie::concat(aie::concat(v,v,v,v),aie::concat(v,v,v,v));
+}
+static inline bf64 rep8b(const bfloat16 *p) {
   const auto v=aie::load_v<8>(p);
   return aie::concat(aie::concat(v,v,v,v),aie::concat(v,v,v,v));
 }
@@ -104,9 +113,15 @@ static inline bf64 gelu64(acc64f y) {
                      aie::vector<bfloat16,16>(gelu16(x.extract<16>(2))),aie::vector<bfloat16,16>(gelu16(x.extract<16>(3))));
 }
 
-// One 8-channel weight packet (two elements: w, then w2 with the bias and scale) against the codes.
+// A projection's biases (fp32 [packet][8]) and scales (bf16, at byte 4096) into the core's cache.
+inline __attribute__((noinline)) void params(const uint8 *a,const uint8 *b,uint8 *pc) {
+  AIE_LOOP_MIN_ITERATION_COUNT(32)
+  for(int k=0;k<6144;k+=64) aie::store_v(pc+k,aie::load_v<64>(k<4096 ? a+k : b+k-4096));
+}
+
+// One 8-channel weight packet (two elements: w, then w2) against the codes; pc is the width-1024 cache.
 inline __attribute__((noinline)) void project(const int8 *__restrict w,const int8 *__restrict w2,const int8 *__restrict aq,
-    const int32 *__restrict pat,float *__restrict x,bfloat16 *__restrict q,uint8 *__restrict kv,int j,int kind) {
+    const int32 *__restrict pat,float *__restrict x,bfloat16 *__restrict q,uint8 *__restrict kv,const uint8 *__restrict pc,int j,int kind) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   v64acc32 h=aie::zeros<acc32,64>(),l=aie::zeros<acc32,64>();
   AIE_LOOP_MIN_ITERATION_COUNT(32)
@@ -131,9 +146,15 @@ inline __attribute__((noinline)) void project(const int8 *__restrict w,const int
   const acc64f u=aie::add(fh,fl);
   const bf64 uh=u.to_vector<bfloat16>();
   const bf64 ul=aie::sub(u,uh).to_vector<bfloat16>();
+#if BW_D==1024
+  const bf64 ws=rep8b((const bfloat16*)(pc+4096)+j*8);
+  acc64f y;
+  y.from_vector(rep8((const float*)pc+j*8));
+#else
   const bf64 ws=aie::load_v<64>((const bfloat16*)(w2+3328));
   acc64f y;
   y.from_vector(aie::load_v<64>((const float*)(w2+3072)));
+#endif
   y=aie::mac(y,uh,ws);
   y=aie::mac(y,ul,ws);
   uint8 *head=kv+(j/kHeadChunks)*kHeadBytes;
@@ -201,10 +222,6 @@ inline __attribute__((noinline)) void norm_sq(const float *__restrict x,const fl
     s1=aie::mac(s1,dh1,dh1);s1=aie::mac(s1,dh1,dl1);s1=aie::mac(s1,dl1,dh1);
   }
   aie::store_v(tmp,aie::add(s0,s1).to_vector<float>());
-}
-static inline bf64 rep8b(const bfloat16 *p) {
-  const auto v=aie::load_v<8>(p);
-  return aie::concat(aie::concat(v,v,v,v),aie::concat(v,v,v,v));
 }
 // y = (x - mean) r gamma + beta, each product from bf16 hi/lo halves.
 inline __attribute__((noinline)) void norm_out(float *__restrict x,const bfloat16 *__restrict g,const float *__restrict p,const float *__restrict mean,const float *__restrict var) {
