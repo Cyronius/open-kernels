@@ -72,11 +72,18 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
             yield "singleton-static-attention", "inkling2/shared_decode.py", dict(
                 INKLING2_SHARED_SINGLETON=1, INKLING2_SHARED_FORMAT="q8", INKLING2_SHARED_K=0,
                 INKLING2_SHARED_CHUNKS=static_kv_chunks(*KV_FORMATS[kv_format]), INKLING2_SHARED_STATIC=1)
+        # The screening head in this image (half the padded vocabulary a launch), so that decode stays in its context.
+        if head_screen:
+            yield "singleton-head", "inkling2/shared_decode.py", dict(
+                INKLING2_SHARED_SINGLETON=1, INKLING2_SHARED_FORMAT="iq4", INKLING2_SHARED_K=2304,
+                INKLING2_SHARED_CHUNKS=0, INKLING2_SHARED_BANDS=33)
         # The output projection has 24 output tiles (2,304 rows): six columns of four, and two columns not read.
-        for name, width, bands, columns in (("fused", 2304, 3, 8), ("output", 3072, 1, 6)):
+        # The fused input's 8,600 rows are 90 tiles: its last column computes two bands of three (92 tiles, not 96).
+        for name, width, bands, columns, last in (("fused", 2304, 3, 8, 2), ("output", 3072, 1, 6, 0)):
             yield f"singleton-{name}", "inkling2/shared_decode.py", dict(
                 INKLING2_SHARED_SINGLETON=1, INKLING2_SHARED_FORMAT="q8", INKLING2_SHARED_K=width,
-                INKLING2_SHARED_CHUNKS=0, INKLING2_SHARED_BANDS=bands, INKLING2_SHARED_SLOTS=columns)
+                INKLING2_SHARED_CHUNKS=0, INKLING2_SHARED_BANDS=bands, INKLING2_SHARED_SLOTS=columns,
+                INKLING2_SHARED_LAST_BANDS=last)
 
     for name, width, outputs in (("fused", 2304, 9216), ("query", 2304, 6912),
                                  ("kv", 2304, 1536), ("output", 3072, 2304)):

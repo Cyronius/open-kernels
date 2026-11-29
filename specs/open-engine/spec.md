@@ -6494,6 +6494,14 @@ workers accept up to eight decode or verify rows with K transposed and host FP32
 strip area (query header words 5 and 6). Chunk partitions and empty-chunk handling stay as above, so verify and
 decode rows follow the same arithmetic. Bundles without either field keep the earlier routes.
 
+The singleton decode image may also carry `head` (`singleton-head.bin`): the screening head in the decode image's
+own context, so a decode token does not enter the head-screen image. It projects an IQ4_NL plane of the Q8_0 head
+(each code the nearest IQ4_NL value at the block's own scale, as BF16), 33 bands of 96 outputs on each of the 32
+cores, half the padded vocabulary (202,752 rows) a launch; the reader recomputes the largest logits from the GGUF
+rows as with the head-screen image. `dense_last_bands` (for example `{"fused": 2}`) marks a dense stream whose last
+column computes fewer bands: the reader places no output tile in the left-out bands (the fused input's 8,600 rows
+are 92 tiles of 96, not 96), and the sums are the same bits.
+
 The optional `prefill_elf` object (`format: inkling2-prefill-elf-v1`, written by `--prefill-elf`, which the
 exporter passes by default) names a full ELF in the bundle that holds the prefill streams as kernel sets of one
 hardware context: `file` (`prefill.elf`), `streams` (an instruction file of the bundle to its `<set>:<kernel>`)

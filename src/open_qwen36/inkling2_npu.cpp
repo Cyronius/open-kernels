@@ -352,13 +352,16 @@ struct SingletonStream {
     SingletonStream(const xrt::device& device, uint32_t group, const std::filesystem::path& path, shared_dense::Shape role)
         : shape(role) {
         const auto words = read_stream(path);
-        shape.used = shared_dense::check_stream(words, {shape.weight_bytes(), shape.input_bytes(), shape.output_bytes()});
+        shape.used = shared_dense::check_stream(words, {shape.weight_bytes(), shape.input_bytes(), shape.output_bytes()},
+                                                shape.last_bands, shape.bands);
         count = words.size();
         instruction = xrt::bo(device, count * sizeof(uint32_t), xrt::bo::flags::cacheable, group);
         std::memcpy(instruction.map<void*>(), words.data(), count * sizeof(uint32_t));
         instruction.sync(XCL_BO_SYNC_BO_TO_DEVICE);
     }
 };
+
+[[noreturn]] inline shared_dense::Shape& fail_shape(const std::string& message) { fail(message); }
 
 struct SingletonDecode {
     xrt::hw_context context;
@@ -390,6 +393,20 @@ struct SingletonDecode {
             contract["dense"][name] = "singleton-" + name + ".bin";
         // The tier of static chunk records of a quantized K/V cache (manifest kv_cache static_chunks).
         if (manifest.contains("static_attention")) contract["static_attention"] = "singleton-static-attention.bin";
+        // The screening head in this image (manifest singleton_decode head, singleton_head below).
+        if (manifest.contains("head")) contract["head"] = "singleton-head.bin";
+        // A dense stream whose last column computes fewer bands (shared_dense::Shape::last_bands).
+        auto fused_shape = shared_dense::fused, output_shape = shared_dense::output;
+        if (const auto last = manifest.find("dense_last_bands"); last != manifest.end()) {
+            for (const auto& [name, bands] : last->items()) {
+                auto& shape = name == "fused" ? fused_shape : name == "output" ? output_shape
+                                                                                : fail_shape("unknown dense stream " + name);
+                const auto count = bands.get<size_t>();
+                if (!count || count >= shape.bands) fail("invalid dense last-column band count");
+                shape.last_bands = count;
+            }
+            contract["dense_last_bands"] = *last;
+        }
         if (contract != manifest) fail("invalid Inkling 2 singleton decode manifest");
 
         const xrt::xclbin image((root / "singleton-decode.xclbin").string());
@@ -397,15 +414,40 @@ struct SingletonDecode {
         kernel = xrt::kernel(context, "MLIR_AIE");
         const auto group = kernel.group_id(1);
         dense.reserve(2);
-        dense.emplace_back(device, group, root / "singleton-fused.bin", shared_dense::fused);
-        dense.emplace_back(device, group, root / "singleton-output.bin", shared_dense::output);
+        dense.emplace_back(device, group, root / "singleton-fused.bin", fused_shape);
+        dense.emplace_back(device, group, root / "singleton-output.bin", output_shape);
         if (moe) {
             fused.reserve(2);
             fused.emplace_back(device, group, root / "singleton-iq4-moe.bin", true, false, 1);
             fused.emplace_back(device, group, root / "singleton-q8-moe.bin", false, true, 1);
         }
+        if (manifest.contains("head")) {
+            const auto words = read_stream(root / "singleton-head.bin");
+            head_count = words.size();
+            head = xrt::bo(device, head_count * sizeof(uint32_t), xrt::bo::flags::cacheable, group);
+            std::memcpy(head.map<void*>(), words.data(), head_count * sizeof(uint32_t));
+            head.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        }
     }
+
+    // The screening head's stream (designs/inkling2/shared_decode.py, HEAD_BANDS): each of the eight columns
+    // projects 33 bands of 96 outputs on each of its four cores, 12,672 rows a column and half the padded
+    // vocabulary a launch, from an IQ4_NL plane of the Q8_0 head; the decode context never changes for the head.
+    xrt::bo head;
+    size_t head_count = 0;
 };
+
+namespace singleton_head {
+constexpr size_t bands = 33, launches = 2;
+constexpr size_t slot_rows = block_layout::worker_rows * bands * block_layout::tile_n;  // 12,672
+constexpr size_t launch_rows = slots * slot_rows, rows = launches * launch_rows;      // 202,752
+constexpr size_t tiles_k = width / block_layout::tile_k, tile_bytes = block_layout::tile_n * 18;
+constexpr size_t slot_bytes = slot_rows / block_layout::tile_n * tiles_k * tile_bytes;
+constexpr size_t launch_bytes = slots * slot_bytes, launch_stride = (launch_bytes + 4095) / 4096 * 4096;
+constexpr size_t frame_values = block_layout::decode_tile_m * block_layout::tile_n;
+constexpr size_t output_values = slots * block_layout::worker_rows * bands * frame_values;
+static_assert(rows >= vocab);
+} // namespace singleton_head
 
 struct Head {
     xrt::hw_context context;
@@ -2873,21 +2915,112 @@ private:
 
     // The head's logits from the screening stream: the plane's logits for the whole vocabulary, and the GGUF rows
     // in FP32 for the largest.
+    // The screening plane through the decode image (SingletonDecode::head): each Q8_0 code goes to the nearest
+    // IQ4_NL value with the block's own scale (as BF16), so a code moves by at most half a gap of the table (6 to
+    // 12 of 127, the small gaps near zero where most codes are). Tiles are in output order: core row r of a column
+    // holds its bands 33r..33r+32, two K tiles a record (the IQ4_NL layout of pools.cpp).
+    void pack_singleton_head(const uint8_t* src, uint8_t* dst) {
+        using namespace singleton_head;
+        static const std::array<int8_t, 16> values{-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+        std::array<uint8_t, 256> nearest{};
+        for (int q = -128; q < 128; ++q) {
+            int best = 0;
+            for (int c = 1; c < 16; ++c)
+                if (std::abs(values[c] - q) < std::abs(values[best] - q)) best = c;
+            nearest[static_cast<uint8_t>(q)] = static_cast<uint8_t>(best);
+        }
+        constexpr size_t row_bytes = width / 32 * 34, groups = rows / block_layout::tile_n;
+#pragma omp parallel for schedule(static)
+        for (long long g = 0; g < static_cast<long long>(groups); ++g) {
+            const size_t group = static_cast<size_t>(g), launch = group / (launch_rows / block_layout::tile_n);
+            auto* base = dst + launch * launch_stride + (group % (launch_rows / block_layout::tile_n)) * tiles_k * tile_bytes;
+            for (size_t kb = 0; kb < tiles_k; ++kb) {
+                auto* tile = base + kb * tile_bytes;
+                auto* codes = tile + block_layout::tile_n * sizeof(uint16_t);
+                std::memset(codes, 0, block_layout::tile_n * block_layout::tile_k / 2);
+                for (size_t j = 0; j < block_layout::tile_n; ++j) {
+                    const size_t row = group * block_layout::tile_n + j;
+                    uint16_t scale = 0;
+                    const uint8_t* block = row < vocab ? src + row * row_bytes + kb * 34 : nullptr;
+                    if (block) {
+                        uint16_t raw;
+                        std::memcpy(&raw, block, sizeof(raw));
+                        scale = f32_to_bf16(fp16_to_f32(raw));
+                    }
+                    std::memcpy(tile + j * sizeof(scale), &scale, sizeof(scale));
+                    for (size_t lane = 0; lane < block_layout::tile_k; ++lane) {
+                        const uint8_t code = block ? nearest[block[2 + lane]] : 8;
+                        const size_t at = ((j / 8) * block_layout::tile_k + lane) * 8 + j % 8;
+                        codes[at / 2] |= static_cast<uint8_t>(code << (4 * (at % 2)));
+                    }
+                }
+            }
+        }
+    }
+
+    // The plane's logits for the padded vocabulary from the decode image, two launches.
+    std::vector<float> singleton_head_logits(const GgufFile& file, const float* input) {
+        using namespace singleton_head;
+        if (!head_iq4_) {
+            auto packed = xrt::ext::bo(device_, padded_bo(launches * launch_stride));
+            pack_singleton_head(head_rows_q8(file), packed.map<uint8_t*>());
+            packed.sync(XCL_BO_SYNC_BO_TO_DEVICE, launches * launch_stride, 0);
+            head_iq4_ = std::move(packed);
+            for (size_t launch = 0; launch < launches; ++launch)
+                head_iq4_launch_[launch] = xrt::bo(head_iq4_, launch_bytes, launch * launch_stride);
+            head_iq4_output_ = xrt::ext::bo(device_, padded_bo(output_values * sizeof(float)));
+        }
+        // Every column reads the same packed token.
+        const size_t a_bytes = block_layout::input_bytes(block_layout::decode_tile_m, width);
+        auto* activation = input_.map<uint8_t*>();
+        block_layout::pack_input(input, 1, block_layout::decode_tile_m, width, activation);
+        for (size_t slot = 1; slot < slots; ++slot) std::memcpy(activation + slot * a_bytes, activation, a_bytes);
+        input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, a_bytes * slots, 0);
+        std::vector<float> logits(vocab);
+        for (size_t launch = 0; launch < launches; ++launch) {
+            const auto* result = dispatch(singleton_->kernel, singleton_->head, singleton_->head_count,
+                                          head_iq4_launch_[launch], input_, nullptr, head_iq4_output_, output_values,
+                                          "output.weight screen", false);
+            // Output tile (band b, core row r) of a column is its object b's frame r; row 0 of the frame holds the
+            // token's 96 outputs, eight at a time.
+#pragma omp parallel for schedule(static)
+            for (long long g = 0; g < static_cast<long long>(launch_rows / block_layout::tile_n); ++g) {
+                const size_t group = static_cast<size_t>(g), slot = group / (slot_rows / block_layout::tile_n);
+                const size_t within = group % (slot_rows / block_layout::tile_n);
+                const size_t row = within / bands, band = within % bands;
+                const float* tile = result + ((slot * bands + band) * block_layout::worker_rows + row) * frame_values;
+                const size_t first = launch * launch_rows + group * block_layout::tile_n;
+                for (size_t lane = 0; lane < block_layout::tile_n; lane += 8)
+                    for (size_t i = 0; i < 8; ++i)
+                        if (first + lane + i < vocab) logits[first + lane + i] = tile[lane * block_layout::decode_tile_m + i];
+            }
+        }
+        if (!all_finite(logits.data(), vocab)) fail("non-finite output from the singleton screening head");
+        return logits;
+    }
+
     std::vector<float> screened_logits(const GgufFile& file, const float* input) {
         if (failed_) fail("the previous dispatch failed; recreate the projector");
         const auto* src = head_rows_q8(file);
-        if (!head_screen_) head_screen_ = std::make_unique<Head>(device_, root_, "head-screen", 1, screen_bytes, screen_rows);
-        if (!screen_weights_) {
-            auto packed = xrt::ext::bo(device_, padded_bo(screen_bytes));
-            pack_head_screen(src, packed.map<uint8_t*>());
-            packed.sync(XCL_BO_SYNC_BO_TO_DEVICE, screen_bytes, 0);
-            screen_weights_ = std::move(packed);
+        // Test-only: INKLING2_TEST_HEAD_IMAGE=1 keeps the screening head in its own image.
+        static const bool head_image = std::getenv("INKLING2_TEST_HEAD_IMAGE") != nullptr;
+        std::vector<float> logits;
+        if (singleton_ && singleton_->head_count && !head_image) {
+            logits = singleton_head_logits(file, input);
+        } else {
+            if (!head_screen_) head_screen_ = std::make_unique<Head>(device_, root_, "head-screen", 1, screen_bytes, screen_rows);
+            if (!screen_weights_) {
+                auto packed = xrt::ext::bo(device_, padded_bo(screen_bytes));
+                pack_head_screen(src, packed.map<uint8_t*>());
+                packed.sync(XCL_BO_SYNC_BO_TO_DEVICE, screen_bytes, 0);
+                screen_weights_ = std::move(packed);
+            }
+            std::transform(input, input + width, input_.map<uint16_t*>(), f32_to_bf16);
+            input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, width * sizeof(uint16_t), 0);
+            const auto* result = dispatch(head_screen_->kernel, head_screen_->instruction, head_screen_->count,
+                                          screen_weights_, screen_rows, "output.weight screen");
+            logits.assign(result, result + vocab);
         }
-        std::transform(input, input + width, input_.map<uint16_t*>(), f32_to_bf16);
-        input_.sync(XCL_BO_SYNC_BO_TO_DEVICE, width * sizeof(uint16_t), 0);
-        const auto* result = dispatch(head_screen_->kernel, head_screen_->instruction, head_screen_->count,
-                                      screen_weights_, screen_rows, "output.weight screen");
-        std::vector<float> logits(result, result + vocab);
         // A histogram below the largest logit gives the floor that keeps at least screen_exact rows.
         const float top = *std::max_element(logits.begin(), logits.end());
         std::array<uint32_t, screen_bins> bins{};
@@ -3874,6 +4007,9 @@ private:
     std::array<Pool, 2 * layers> pools_;
     std::unique_ptr<Head> head_, head_pair_, head_screen_;
     xrt::bo input_, output_, head_weights_, screen_weights_;
+    // The screening head through the decode image: the IQ4_NL plane, its two launches' parts, and their sums.
+    xrt::bo head_iq4_, head_iq4_output_;
+    std::array<xrt::bo, singleton_head::launches> head_iq4_launch_;
     bool head_pair_available_ = false;
     bool head_screen_available_ = false;
     // Rows the last screened head recomputed.

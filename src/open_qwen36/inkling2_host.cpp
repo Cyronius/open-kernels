@@ -1427,7 +1427,18 @@ struct Inkling2Host::Impl {
         };
         next.conv = state.conv;
         const auto tape = [&](size_t leg) { return verify ? &next.conv_inputs[leg] : nullptr; };
-        const Rows q_input = normalized_input(0);
+        // A decode row's three looped inputs on three threads: each controller reads its own megabyte of weights
+        // and is bound by that read, and the three are independent. The same rows as one after the other.
+        // Test-only: INKLING2_TEST_SERIAL_CONTROLLERS=1 keeps them in turn.
+        static const bool serial_controllers = std::getenv("INKLING2_TEST_SERIAL_CONTROLLERS") != nullptr;
+        std::array<Rows, 3> early;
+        const bool early_inputs = dense && x.count() == 1 && !shared_input && !messages.empty() && !controlled_on_device &&
+                                  !serial_controllers;
+        if (early_inputs) {
+#pragma omp parallel for schedule(static, 1) num_threads(3)
+            for (int n = 0; n < 3; ++n) early[static_cast<size_t>(n)] = normalized_input(static_cast<size_t>(n));
+        }
+        const Rows q_input = early_inputs ? std::move(early[0]) : normalized_input(0);
         Rows q, k, v, r, sinks, gate;
         bool projected_inputs = dense;
         // The clip, the temperature and the value norm of rows [first, first + rows).
@@ -1455,7 +1466,10 @@ struct Inkling2Host::Impl {
         if (dense) {
             const size_t count = x.count();
             Rows k_input, v_input;
-            if (!shared_input) {
+            if (early_inputs) {
+                k_input = std::move(early[1]);
+                v_input = std::move(early[2]);
+            } else if (!shared_input) {
                 k_input = normalized_input(1);
                 v_input = normalized_input(2);
             }

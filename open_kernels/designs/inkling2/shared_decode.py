@@ -26,6 +26,9 @@ from recipes.inkling2_attention import (  # noqa: E402
 from recipes.inkling2_block import TN  # noqa: E402
 
 SLOTS, EXPERT_WIDTH = 8, 2304
+# The screening head in the singleton image (an IQ4_NL plane of the Q8_0 head, recipes/inkling2_routed.py): 33 bands
+# of 96 outputs on each of the 32 cores, half the padded vocabulary a launch, so that decode never leaves its context.
+HEAD_BANDS = 33
 ACT_GROUP, ACT_BYTES = 4, 320
 BANDS = EXPERT_WIDTH // TN // ROWS
 assert OUT_FRAMES == BANDS
@@ -37,7 +40,13 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                   chunks: CompileTime[int], singleton: CompileTime[bool] = False,
                   bands: CompileTime[int] = BANDS, moe: CompileTime[bool] = False,
                   static: CompileTime[bool] = False, slots: CompileTime[int] = SLOTS,
-                  source_hash: CompileTime[int] = 0):
+                  last_bands: CompileTime[int] = 0, source_hash: CompileTime[int] = 0):
+    # `last_bands`: a dense projection whose output tiles do not fill every band (the fused input's 8,600 rows are
+    # 90 tiles of 96) leaves the last column's bands from `last_bands` out: that column streams, computes and drains
+    # fewer bands, and the engine places no output tile there (shared_dense::Shape::last_bands).
+    last_bands = last_bands or bands
+    if last_bands != bands and (not singleton or not k or moe or slots != SLOTS or not 1 <= last_bands < bands):
+        raise ValueError("only a singleton dense projection on every column can shorten its last column")
     if moe:
         # Gate/up, SiTU and down of one token in one launch; the down leg sets the band geometry.
         if not singleton or chunks or bands != BANDS:
@@ -53,7 +62,8 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
         if not 1 <= chunks <= (KV_STATIC_CHUNKS if static else 128) or bands != OUT_FRAMES:
             raise ValueError("invalid shared attention tier")
     elif (chunks or k not in ((1152, 2304, 3072) if singleton else (1152, 2304))
-          or not 1 <= bands <= BANDS or (not singleton and bands != BANDS)
+          or not (1 <= bands <= BANDS or (singleton and iq4 and k == UP_K and bands == HEAD_BANDS and not moe))
+          or (not singleton and bands != BANDS)
           or k % (TK * ACT_GROUP)):
         raise ValueError("invalid shared projection shape")
     tiles = k // TK
@@ -252,13 +262,16 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
         bp.append(b.prod(tile=shim))
         cp.append(c.cons(tile=shim))
 
+    def column_bands(col):
+        return last_bands if col == SLOTS - 1 else bands
+
     def set_modes():
-        for mode in controls:
+        for index, mode in enumerate(controls):
             count = tiles // ACT_GROUP if k else chunks
             if singleton:
                 mode[0] = int(not k)
                 mode[1] = count
-                mode[2] = bands if k else record_bytes // a_frame
+                mode[2] = column_bands(index // ROWS) if k else record_bytes // a_frame
                 mode[3] = 2 * int(iq4)
                 mode[4] = int(moe)
             else:
@@ -266,6 +279,12 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                 mode[1] = count
 
     def weight_tap(total, col, per_slot, slot_stripe):
+        if slot_stripe // b_frame > 1023:
+            # The head's stripes: a band's records, then the next band (a BD dimension holds at most 1,023).
+            per_band = records * b_frame
+            return TensorAccessPattern((SLOTS, total // SLOTS), col * per_slot,
+                                       [slot_stripe // per_band, records, ROWS, b_frame],
+                                       [per_band, b_frame, slot_stripe, 1])
         return TensorAccessPattern((SLOTS, total // SLOTS), col * per_slot, [1, slot_stripe // b_frame, ROWS, b_frame],
                                    [0, b_frame, slot_stripe, 1])
 
@@ -273,11 +292,13 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
         set_modes()
         group = TaskGroup()
         for col in range(slots):
+            col_bands = column_bands(col) if k else bands
+            col_elems = ROWS * col_bands * FRAME_VALUES if k else c_elems
             c_conss[col].drain(out, tap=TensorAccessPattern(
-                (SLOTS, c_elems), col * c_elems, [1, 1, c_elems // 256, 256], [0, 0, 256, 1]),
+                (SLOTS, c_elems), col * c_elems, [1, 1, col_elems // 256, 256], [0, 0, 256, 1]),
                 wait=True, group=group)
             if k:
-                a_tap = TensorAccessPattern((SLOTS, a_bytes), col * a_bytes, [bands, 1, tiles, ACT_BYTES],
+                a_tap = TensorAccessPattern((SLOTS, a_bytes), col * a_bytes, [col_bands, 1, tiles, ACT_BYTES],
                                             [0, 0, ACT_BYTES, 1])
             else:
                 blocks = a_bytes // 256
@@ -285,7 +306,13 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                 a_tap = TensorAccessPattern((SLOTS, a_bytes), col * a_bytes, [1, blocks // inner, inner, 256],
                                             [0, inner * 256, 256, 1])
             a_prods[col].fill(second, tap=a_tap, group=group)
-            b_prods[col].fill(first, tap=weight_tap(SLOTS * b_bytes, col, b_bytes, stripe), group=group)
+            if k and col_bands != bands:
+                # The column's first col_bands bands of each core row's stripe.
+                b_prods[col].fill(first, tap=TensorAccessPattern(
+                    (SLOTS, b_bytes), col * b_bytes, [1, col_bands * records, ROWS, b_frame], [0, b_frame, stripe, 1]),
+                    group=group)
+            else:
+                b_prods[col].fill(first, tap=weight_tap(SLOTS * b_bytes, col, b_bytes, stripe), group=group)
         group.finish()
 
     # Fused stream buffers: gate/up pool, one packed token, down pool, then [y of all slots | SiTU wire].
@@ -338,6 +365,7 @@ SPECIALIZE = {
     "moe": bool(int(os.environ.get("INKLING2_SHARED_MOE", "0"))),
     "static": bool(int(os.environ.get("INKLING2_SHARED_STATIC", "0"))),
     "slots": int(os.environ.get("INKLING2_SHARED_SLOTS", str(SLOTS))),
+    "last_bands": int(os.environ.get("INKLING2_SHARED_LAST_BANDS", "0")),
     "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + IQ4_NL_PAIRS.tobytes()
                                       + os.environ.get("INKLING2_SHARED_PAIR_LUT", "1").encode()
                                       + os.environ.get("INKLING2_SHARED_NULL", "").encode()

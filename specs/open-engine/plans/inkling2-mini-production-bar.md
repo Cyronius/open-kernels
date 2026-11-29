@@ -7187,6 +7187,24 @@ launches and stream: about 1.2 ms a token.
   under load (`gates/min-avx3`); decode's controller did not move (it is bound by reading its weights). Groups of 32
   rows were slower (288 ms).
 
+**Quiet machine** (`bench/dev-15.json`, Phlegm `2e78b16`, `bundle-c7`, 21:00-21:07): prefill 317.8 / 404.6 / 444.6 /
+458.8 tok/s at 512 / 1K / 2K / 4K, decode 9.30 / 9.05 / 8.98 / 8.83. **Prefill at 1K is 85.7% of Artlite's 472: the
+prefill half of the goal is met.** Decode 78.7% of 11.5. Serve smoke 9/9, partial accept 30/30.
+
+**Decode, three more:**
+
+- **The screening head in the decode image** (manifest `singleton_decode.head`, `bundle-d7`): the image's own IQ4_NL
+  projection with 33 bands a core, two launches, from an IQ4_NL plane of the Q8_0 head (the nearest IQ4_NL value at
+  the block's scale). The decode token no longer enters the head-screen image and comes back. Four alternating
+  runs, least disturbed (`gates/min-head`): 106.7 against 111.0 ms a token. The plane is a little closer to the exact
+  head than the 4-bit linear one (RMS error 0.312 against 0.331, worst 1.77 against 1.89 over 25 rows; the same top
+  token in all; `gates/screen`); the 1,024 largest logits are recomputed from the GGUF rows as before, so the rows'
+  tails differ (KL between the two routes 3e-4).
+- **The fused input's last column computes two bands of three** (manifest `singleton_decode.dense_last_bands`,
+  `bundle-e7`): 92 tiles of 96 rows for 8,600 outputs, not 96. The same bits.
+- **A decode row's three looped controllers on three threads** (each is bound by reading its own megabyte of
+  weights): 7.3 to 4.3 ms a token in the least disturbed runs under load (`gates/min-ctl`). The same bits.
+
 Left for decode, each estimated for a quiet machine: the relative bias read from a per-head line in the query record
 instead of being rewritten into every live K/V record each token (the rewrite and the record syncs are about 2-3 ms);
 Q8_0 frames with the file's 2-byte scale (2.3 ms; the decode and prefill Q8 legs share one pool format); the fused

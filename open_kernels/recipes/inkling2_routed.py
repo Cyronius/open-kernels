@@ -54,6 +54,21 @@ def image_parts(root, pattern):
     return {p.name: p.read_bytes() for p in (root / "final.prj").glob(pattern)}
 
 
+def dense_last_bands(root):
+    """The band count of the last column of a singleton dense stream when it is shorter than the others, else 0
+    (designs/inkling2/shared_decode.py last_bands): read from the stream's band-count RTP writes."""
+    ir = (root / "final.prj/input_with_addresses.mlir").read_text(encoding="utf-8")
+    counts = [int(v) for v in re.findall(r"aiex\.npu\.rtp_write\(@\w+, 2, %c(\d+)_i32\)", ir)]
+    if len(counts) != 32:
+        raise ValueError(f"{root}: expected one band count a core")
+    values = sorted(set(counts))
+    if len(values) == 1:
+        return 0
+    if len(values) != 2 or counts.count(values[0]) != 4 or counts[-4:] != [values[0]] * 4:
+        raise ValueError(f"{root}: only the last column may compute fewer bands")
+    return values[0]
+
+
 def check_image(roots):
     baseline = next(iter(roots.values()))
     core_pattern = "elfs_main_core_*/*.elf"
@@ -325,6 +340,10 @@ def main():
             singleton.update({f"attention-{n}": root for n, root in tiers.items()})
             if args.kv_format != "bf16":
                 singleton["static-attention"] = args.singleton_decode / "singleton-static-attention"
+            # The screening head in the decode image, when the bundle has the screening head.
+            head_root = args.singleton_decode / "singleton-head"
+            if args.head_screen and (head_root / "insts.bin").is_file():
+                singleton["head"] = head_root
             if check_image(singleton) != 32 or not aligned_attention_image(singleton["iq4-up"]):
                 raise ValueError("singleton decode requires one aligned 32-worker image")
         q8_prefill = [grouped[name] for name in ("q8-up", "q8-down")] if grouped else []
@@ -511,6 +530,12 @@ def main():
             manifest["kv_cache"] = {"format": KV_QUANT_FORMAT, "key_bits": key_bits, "value_bits": value_bits,
                                     "scale_block": 32, "static_chunks": static_kv_chunks(key_bits, value_bits)}
             manifest["singleton_decode"]["static_attention"] = streams["static-attention"]
+        if "head" in singleton:
+            manifest["singleton_decode"]["head"] = streams["head"]
+        # A dense stream whose last column computes fewer bands (the engine places its output tiles around them).
+        last = {name: dense_last_bands(singleton[name]) for name in ("fused", "output")}
+        if any(last.values()):
+            manifest["singleton_decode"]["dense_last_bands"] = {name: bands for name, bands in last.items() if bands}
     elif args.kv_format != "bf16":
         raise ValueError("a quantized K/V cache needs --singleton-decode")
     if args.loop_controller:

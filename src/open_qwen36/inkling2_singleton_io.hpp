@@ -25,8 +25,13 @@ struct Shape {
     // its output tiles packed a column at a time, so the tiles it does not compute are whole columns; the
     // buffers keep the layout of all `columns`.
     size_t used = columns;
+    // Bands of the last column when it computes fewer (shared_decode.py last_bands; 0: all of them): its tiles in
+    // the bands from there hold no output.
+    size_t last_bands = 0;
     size_t outputs() const { return outputs_per_band * bands; }
-    size_t capacity() const { return used * workers * tile * bands; }
+    size_t capacity() const {
+        return used * workers * tile * bands - (last_bands ? workers * tile * (bands - last_bands) : 0);
+    }
     size_t weight_bytes() const { return block::weight_bytes(false, outputs(), inputs, true); }
     size_t input_bytes() const { return columns * block::input_bytes(activations, inputs); }
     size_t output_bytes() const { return activations * outputs() * sizeof(float); }
@@ -36,6 +41,15 @@ struct Shape {
     struct Place { size_t col, worker, band; };
     // Where output tile `group` is computed.
     Place place(size_t group) const {
+        if (used == columns && last_bands) {
+            // Band-major as below, with the last column's tiles of bands last_bands.. left out.
+            const size_t full = last_bands * columns * workers;
+            if (group >= full) {
+                const size_t d = group - full;
+                const size_t at = full + d / (columns - 1) * columns + d % (columns - 1);
+                return {at % columns, at / columns % workers, at / (columns * workers)};
+            }
+        }
         if (used == columns) return {group % columns, group / columns % workers, group / (columns * workers)};
         return {group / (workers * bands), group / bands % workers, group % bands};
     }
@@ -55,7 +69,9 @@ inline constexpr Shape output{3072, 1};
 }
 
 // Returns the number of columns the stream reads: `columns`, or fewer for a stream built to leave columns out.
-inline size_t check_stream(const std::vector<uint32_t>& words, const std::array<size_t, 3>& spans) {
+// `last_bands` of `bands`: the last column's transfers are that share of the others' (Shape::last_bands).
+inline size_t check_stream(const std::vector<uint32_t>& words, const std::array<size_t, 3>& spans,
+                           size_t last_bands = 0, size_t bands = 1) {
     std::array<size_t, 3> covered{};
     size_t weight_transfers = 0;
     size_t bd = 0;
@@ -71,10 +87,16 @@ inline size_t check_stream(const std::vector<uint32_t>& words, const std::array<
                 fail("missing matching DMA descriptor");
             const size_t arg = words[at + 8], offset = words[at + 10];
             const size_t size = static_cast<size_t>(words[bd + 4]) * sizeof(uint32_t);
+            // The activations repeat for every band within one transfer, so only the weights and the sums shrink.
+            const bool last = last_bands && arg != 1 && arg < spans.size() &&
+                              offset == spans[arg] / columns * (columns - 1);
+            const size_t expected = arg < spans.size() ? (last ? spans[arg] / columns / bands * last_bands
+                                                               : spans[arg] / columns) : 0;
             if (arg >= spans.size() || spans[arg] % columns || words[at + 11] ||
-                offset != covered[arg] || size != spans[arg] / columns || size > spans[arg] - covered[arg])
+                offset != covered[arg] || size != expected || size > spans[arg] - covered[arg])
                 fail("DMA span differs from the shared stream geometry");
-            covered[arg] += size;
+            // A short last column still accounts for its whole slot, so the coverage check below holds.
+            covered[arg] += last ? spans[arg] / columns : size;
             if (arg == 0) ++weight_transfers;
         }
         at += op_size;
