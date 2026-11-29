@@ -12,8 +12,12 @@
 // pair in the low half of its byte.
 // A static chunk (header word 8 set) lies past the relative extent of every row: its record ends after the
 // scales and its bias is zero.
-// Query record: header (word 5 head in group, word 6 rows, word 8 static chunks), FP32 sinks at +64, int16 Q
-// [row tile 2][d step 16][4 rows x 8 d] at +128, then one FP32 power-of-two scale per row.
+// A lined launch (header word 9 set; one row, at most line_chunks chunks) has the row's bias for this core's head
+// in its query record, 32 FP32 a chunk from line_at: its chunk records are read up to their scales only, so a
+// decode step does not write the bias into every chunk of the window again.
+// Query record: header (word 5 head in group, word 6 rows, word 8 static chunks, word 9 lined), FP32 sinks at
+// +64, int16 Q [row tile 2][d step 16][4 rows x 8 d] at +128, then one FP32 power-of-two scale per row, then the
+// bias lines of a lined launch.
 // Result: FP32 sums [row tile 2][d tile 16][4 rows x 8 d], then peak and mass per row at the BF16 layout's offsets.
 namespace {
 #ifndef INKLING2_KV_KEY_BITS
@@ -28,6 +32,10 @@ static_assert((key_bits == 4 || key_bits == 8) && (value_bits == 4 || value_bits
 constexpr unsigned k_at = 0, v_at = tk * hd * key_bits / 8, k_scale_at = v_at + tk * hd * value_bits / 8,
                    v_scale_at = k_scale_at + blocks * tk * 2, bias_at = v_scale_at + blocks * tk * 2;
 constexpr unsigned q_at = 128, q_scale_at = q_at + 2 * 16 * 32 * 2;
+// Eight row scales and the rest of their 64 bytes, then the lines of a lined launch
+// (recipes/inkling2_attention.py LINE_AT, LINE_CHUNKS).
+constexpr unsigned line_at = q_scale_at + 64;
+static_assert(line_at % 64 == 0);
 constexpr unsigned peak_at = tq * hd, mass_at = tq * (hd + 1);
 constexpr float masked = -1.0e30f;
 using Dot = aie::mmul<4, 8, 8, int16_t, int8_t>;
@@ -45,7 +53,7 @@ constexpr unsigned keep_at = 16 * 32 * 2, scale_at = keep_at + 32 * 4, live_at =
 
 __attribute__((noinline)) void decode_rows(const uint8_t* __restrict query, const uint8_t* __restrict kv,
                                            float* __restrict out, float* __restrict scores,
-                                           uint8_t* __restrict scratch) {
+                                           uint8_t* __restrict scratch, int32_t chunk) {
     const auto* info = reinterpret_cast<const int32_t*>(query);
     const int32_t rows = info[6], head = info[5];
     const bool fixed = info[8] != 0;
@@ -55,7 +63,10 @@ __attribute__((noinline)) void decode_rows(const uint8_t* __restrict query, cons
     const uint8_t* vb = kv + v_at;
     const auto* k_scale = reinterpret_cast<const bfloat16*>(kv + k_scale_at);
     const auto* v_scale = reinterpret_cast<const bfloat16*>(kv + v_scale_at);
-    const auto* bias = reinterpret_cast<const float*>(kv + bias_at);
+    // A lined launch has one row: `bias + (row * group + head) * tk` is then its chunk's line.
+    const auto* bias = info[9] ? reinterpret_cast<const float*>(query + line_at) + chunk * static_cast<int32_t>(tk) -
+                                     head * static_cast<int32_t>(tk)
+                               : reinterpret_cast<const float*>(kv + bias_at);
     auto* codes = reinterpret_cast<int16_t*>(scratch);
     auto* keeps = reinterpret_cast<float*>(scratch + keep_at);
     auto* scales = reinterpret_cast<bfloat16*>(scratch + scale_at);
@@ -232,7 +243,7 @@ extern "C" void inkling_attn_chunk_aligned(const uint8_t* __restrict query, cons
     const int32_t key_end = info[2], window = info[3];
     if (key_start >= key_end || key_start > query_start + static_cast<int32_t>(tq) - 1 ||
         (window && key_start + static_cast<int32_t>(tk) - 1 <= query_start - window)) return;
-    decode_rows(query, kv, out, scores, reinterpret_cast<uint8_t*>(probs));
+    decode_rows(query, kv, out, scores, reinterpret_cast<uint8_t*>(probs), chunk);
 }
 #else
 

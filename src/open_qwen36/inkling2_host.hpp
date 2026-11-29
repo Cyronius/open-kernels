@@ -64,6 +64,9 @@ public:
     // Overlapped grouped prefill. One launch is in flight at a time. Each projection leg has
     // two lanes of buffers, so the host can stage one group and finish another during a launch.
     virtual bool grouped_overlap() const { return false; }
+    /// True when a grouped launch may be started while another is on the device: it then waits its turn there, and
+    /// wait_grouped() waits for the oldest (the prefill ELF's kernels).
+    virtual bool grouped_queue() const { return false; }
     // Pack one group into a lane (0 or 1). The lane must be idle and its last result read.
     virtual void stage_grouped(const GgufFile&, const std::string&, size_t, bool, size_t,
                                const ExpertIds&, const ExpertRows&, const float*) {}

@@ -6332,6 +6332,16 @@ block projections. Each dispatch uses a validated stream and buffer layout from 
 The exported `inkling2-routed-v*` ABI and the native reader advance together. Version 11 adds optional
 vision streams while preserving the existing text bundle layout.
 
+The reader runs an expert tensor stored as Q8_0 (the last four layers of the ggml-org file) as IQ4_NL: when an
+expert's plane is first packed it requantizes each 32-weight block (ten starting scales, five of each sign, the
+nearest table value for each code, then the least-squares scale; the scale a BF16 value) and packs the result for
+the IQ4_NL streams, which every bundle has. A decode token then reads half the bytes for those visits (36 MB a
+visit, not 72), and their prefill launches run at the IQ4_NL legs' pace. The planes are 7.3% from the Q8_0
+weights (relative L2). llama.cpp with those tensors requantized the same way is 0.0004 nats from itself with the
+file's weights (mean KL over the row after a 1,024-token prefix and 64 decode rows, the same top token on all
+65); on the NPU route the mean KL against llama.cpp's F16 logits over the same rows is 0.0118 with it and 0.0115
+without. `INKLING2_TEST_Q8_EXPERTS=1` keeps the Q8_0 planes.
+
 The optional `loop_controller` field (`format: inkling2-controller-v1`, `rows: 256`, `eps_bits`) names
 `controller.xclbin` and two streams, `controller-qkv` (the q, k and v controllers) and `controller-ffn`.
 The reader can run the loop controllers of blocks of at least 64 rows in loop passes 2 and 3 on the NPU, padding
@@ -6448,6 +6458,18 @@ least 1,024 keys before the row, so it depends on the row's position alone: veri
 changes, and a token walks the same tiles in verify and in decode. The singleton stream's third control word gives
 the frames of a chunk record. The reader keeps static tiles resident and releases the ordinary tiles they replace.
 
+`singleton_decode.lined_attention` (a chunk count to `singleton-lined-attention-<n>.bin`, each beside the plain tier
+of that count; 1, 4, 16, 32 and 36 from the exporter) names tiers for one decode row whose bias rides in the query
+records. A lined stream reads each chunk record of a resident tile up to its scales (the record's static size) and
+leaves the record's bias in DDR; query header word 9 tells the kernel to take the row's bias for the record's head
+from the query record instead, 32 FP32 a chunk from byte 2,240 (64 bytes after the row scales start; a record
+holds 55 chunks' worth). The reader takes a lined tier for a launch of one row whose keys are in a resident tile:
+it writes the 24 heads' lines into the query records and packs only the new key into the tile, where it used to
+write the row's bias into every live chunk record and sync them all. The records' own bias is then stale, and the
+next launch through a plain tier (a verify pass, or a tile outside the resident budget) writes every live chunk's
+again, as it always has. The values are those the record would have held, so the sums are the same bits.
+`INKLING2_TEST_NO_LINED_ATTENTION=1` keeps the plain tiers.
+
 **Acceptance criteria:** A contiguous prompt and a prompt split across block boundaries preserve the committed
 visit state and match the reference within the measured route tolerances. Report host stages and device timings
 separately during prefill and single-token decode. Verify long prefixes, the sliding boundary and incomplete tails.
@@ -6514,6 +6536,15 @@ the patched form. The reader keeps every run of these kernels for the life of th
 arguments again (a run destroyed after a later one was made hung a later launch on XRT 2.27 under Linux). The
 arithmetic and the buffers' layouts are those of the named streams, so the results are the same bits; a reader
 without the entry, or with `INKLING2_TEST_NO_PREFILL_ELF` set, uses the xclbin images, which every bundle keeps.
+
+Two kernels of the ELF's context may be on the device at once. The reader starts an expert leg, a dense block or
+a near-attention block as soon as its operands are packed, while the launch before it is still running: the
+context runs its commands in order, the two launches use different buffers (the two lanes of a leg, the two sets
+of a dense or near stream), and a kernel's control code is never rewritten, so the second starts when the first
+ends instead of a round trip to the host later. The launches and their order are unchanged (gate/up 0, gate/up 1,
+down 0, gate/up 2, down 1, ...), and the results are the same bits from run to run. Streams of an xclbin context
+stay one at a time: an expert stream there is patched between launches. `INKLING2_TEST_NO_QUEUE_AHEAD=1` keeps
+one launch at a time everywhere.
 
 ### OPEN-SPEC-DSPARK: draft and verify an Inkling block
 **Applies to:** open-kernels (`src/open_qwen36/inkling2_dspark.cpp`, `src/open_qwen36/inkling2_host.cpp`), Phlegm reference bridge

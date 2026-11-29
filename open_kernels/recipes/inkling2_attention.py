@@ -46,10 +46,15 @@ if KV_KEY_BITS:
     # static tier walks 256 or 512 of them in one launch.
     KV_STATIC_BYTES = quantized_kv_bytes(KV_KEY_BITS, KV_VALUE_BITS, False)
     KV_STATIC_CHUNKS = static_kv_chunks(KV_KEY_BITS, KV_VALUE_BITS)
+    # A lined stream (one decode row): the row's bias for a core's head rides in its query record 64 bytes after the row
+    # scales start, 32 FP32 a chunk, and the chunk records are read up to their scales (relative_attention.cc).
+    LINE_AT = 128 + 2 * 16 * 32 * 2 + 64
+    LINE_CHUNKS = (QUERY_BYTES - LINE_AT) // (4 * TK)
 else:
     QUERY_BYTES = 128 + 4 * (HD + RD) * TQ
     KV_BYTES = 4 * (TK * HD + RD * STRIP)
     KV_STATIC_BYTES = KV_STATIC_CHUNKS = 0
+    LINE_AT = LINE_CHUNKS = 0
 OUT_FLOATS = TQ * (HD + 2)
 SHARED_ROWS, SHARED_FRAME_FLOATS = 4, 4 * TN
 SHARED_FRAMES = (OUT_FLOATS + SHARED_FRAME_FLOATS - 1) // SHARED_FRAME_FLOATS

@@ -147,8 +147,10 @@ def instrument_npu(src):
         # The chunk-level call: its time contains `attention` for the blocks that run alone.
         npu = insert(npu, '                                  const std::function<void(size_t, std::vector<float>&&)>& done) override {',
                      '        perf::Measure blocks_measure{perf::attention_blocks};')
-        npu = change(npu, '            const auto landed_state = run.wait(timeout_);',
+        npu = change(npu, '            if (poll_us_) poll_for(run, flying_key, flying_started, true);\n'
+                          '            const auto landed_state = run.wait(timeout_);',
                      '            const auto landed_start = perf::Clock::now();\n'
+                     '            if (poll_us_) poll_for(run, flying_key, flying_started, true);\n'
                      '            const auto landed_state = run.wait(timeout_);\n'
                      '            perf::add(perf::attention_blocks_wait, landed_start);')
     if 'std::vector<float> project_near(' in npu:
@@ -163,13 +165,13 @@ def instrument_npu(src):
         npu = insert(npu, '            Near::merge(state, out.data(), peaks.data(), masses.data(), view.rows);',
                      '            perf::add(perf::attention_near_merge, near_stage);\n'
                      '            near_stage = perf::Clock::now();')
-    npu = insert(npu, 'const auto upload_keys = [&](size_t position, size_t rows, size_t first, size_t last,\n                                     const Tier& tier) -> xrt::bo& {',
+    npu = insert(npu, 'const auto upload_keys = [&](size_t position, size_t rows, size_t first, size_t last,\n                                     const Tier& tier, bool* in_query = nullptr) -> xrt::bo& {',
                  '            perf::Measure kv{perf::attention_kv};')
     for anchor in ('                if (lowest < used) {\n',
                    '            if (used == tier.chunks) attn.kv.sync(XCL_BO_SYNC_BO_TO_DEVICE, kv_heads * used * bytes, 0);\n'):
         indent = anchor[:len(anchor) - len(anchor.lstrip())]
         npu = change(npu, anchor, f'{indent}perf::Measure kv_sync{{perf::attention_kv_sync}};\n' + anchor)
-    npu = insert(npu, 'const auto attend_tile = [&](size_t token, size_t rows, size_t first, size_t last, bool sink, const Tier& tier,\n                                     const xrt::bo& kv, bool fixed = false) {',
+    npu = insert(npu, 'const auto attend_tile = [&](size_t token, size_t rows, size_t first, size_t last, bool sink, const Tier& tier,\n                                     const xrt::bo& kv, bool fixed = false, const Tier* in_query = nullptr) {',
                  '            const auto query_start = perf::Clock::now();')
     npu = insert(npu, '            attn.query.sync(XCL_BO_SYNC_BO_TO_DEVICE, query_size, 0);',
                  '            perf::add(perf::attention_query, query_start);\n'
@@ -247,7 +249,8 @@ def instrument_npu_overlap(npu):
     for line, stage, condition in (
         ('        lane.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, slots * a_bytes, 0);', 'activation_sync', 'true'),
         ('            lane.instruction.sync(XCL_BO_SYNC_BO_TO_DEVICE);', 'instruction_sync', 'true'),
-        ('        const auto state = overlap_run_.wait(timeout_);', 'wait', 'lane.expert'),
+        ('        if (poll_us_) poll_for(flight.run, &lane, std::chrono::steady_clock::now(), false, false);\n'
+         '        const auto state = flight.run.wait(timeout_);', 'wait', 'lane.expert'),
         ('        const bool finite = lane.int_sums || lane.bfp || all_finite(result, lane.floats);', 'finite_scan', 'lane.expert'),
     ):
         indent = line[:len(line) - len(line.lstrip())]
@@ -257,16 +260,17 @@ def instrument_npu_overlap(npu):
     npu = change(npu, '        xrt::run next;\n        if (lane.route && lane.patch && !lane.fused) {',
                  '        const auto configure_start = perf::Clock::now();\n'
                  '        xrt::run next;\n        if (lane.route && lane.patch && !lane.fused) {')
-    # NPU time of the expert launches: in flight (start to the end of the wait) and idle between two launches
-    # of one expert stage.
-    npu = change(npu, '        overlap_run_.start();',
+    # NPU time of the expert launches: with a launch on the device (from a start with none there to the wait that
+    # leaves none) and idle between two such spans of one expert stage.
+    npu = change(npu, '        overlap_flights_.back().run.start();',
                  '        if (lane.expert && perf::idle_open) perf::add(perf::expert_idle, perf::idle_start);\n'
                  '        perf::idle_open = false;\n'
-                 '        overlap_run_.start();\n'
-                 '        perf::flight_start = perf::Clock::now();\n'
+                 '        overlap_flights_.back().run.start();\n'
+                 '        if (overlap_flights_.size() == 1) perf::flight_start = perf::Clock::now();\n'
                  '        if (lane.expert) perf::add(perf::configure, configure_start);')
-    npu = insert(npu, '        overlap_route_ = nullptr;\n        failed_ = false;\n        lane.done = lane.fresh = true;',
-                 '        if (lane.expert) {\n'
+    npu = insert(npu, '        if (flight.route) ElfSets::give(*flight.route, flight.run);\n        failed_ = false;\n'
+                      '        lane.done = lane.fresh = true;',
+                 '        if (lane.expert && overlap_flights_.empty()) {\n'
                  '            perf::add(perf::expert_flight, perf::flight_start);\n'
                  '            perf::idle_start = perf::Clock::now();\n'
                  '            perf::idle_open = true;\n'

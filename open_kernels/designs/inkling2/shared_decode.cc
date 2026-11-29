@@ -31,6 +31,12 @@ constexpr unsigned weight_bytes = 96 * (IQ4_WEIGHTS ? 18 : 34);
 #define INKLING2_QUERY_BYTES 9344
 #endif
 constexpr unsigned query_bytes = INKLING2_QUERY_BYTES;
+#ifndef HOLD_UNROLL_W
+#define HOLD_UNROLL_W 9
+#endif
+#ifndef HOLD_UNROLL_A
+#define HOLD_UNROLL_A 20
+#endif
 constexpr unsigned result_values = 2080;
 constexpr unsigned frame_values = 384;
 
@@ -74,6 +80,37 @@ extern "C" void inkling_shared_situ(const float* gate, float* frame, int32_t t) 
         auto lane = aie::zeros<int16_t, 32>();
         lane.insert(0, codes.extract<8>(c));
         aie::store_v(tile + 32 + 32 * c, lane);
+    }
+}
+
+// A weight record and an activation frame to the worker's own copies (shared_decode.py, fetch). Several lines a
+// step, their loads ahead of their stores: a line a step took 9 bundles, the store waiting for its load.
+extern "C" void inkling_shared_hold_w(const uint8_t* __restrict src, uint8_t* __restrict dst) {
+    static_assert(weight_bytes % (64 * HOLD_UNROLL_W) == 0);
+#pragma clang loop unroll(disable)
+    for (unsigned i = 0; i < weight_bytes; i += 64 * HOLD_UNROLL_W) {
+        aie::vector<uint16_t, 32> x[HOLD_UNROLL_W];
+#pragma clang loop unroll(full)
+        for (unsigned j = 0; j < HOLD_UNROLL_W; ++j)
+            x[j] = aie::load_v<32>(reinterpret_cast<const uint16_t*>(src + i + 64 * j));
+#pragma clang loop unroll(full)
+        for (unsigned j = 0; j < HOLD_UNROLL_W; ++j)
+            aie::store_v(reinterpret_cast<uint16_t*>(dst + i + 64 * j), x[j]);
+    }
+}
+
+extern "C" void inkling_shared_hold_a(const uint8_t* __restrict src, uint8_t* __restrict dst) {
+    constexpr unsigned bytes = activation_group * activation_bytes;
+    static_assert(bytes % (64 * HOLD_UNROLL_A) == 0);
+#pragma clang loop unroll(disable)
+    for (unsigned i = 0; i < bytes; i += 64 * HOLD_UNROLL_A) {
+        aie::vector<uint16_t, 32> x[HOLD_UNROLL_A];
+#pragma clang loop unroll(full)
+        for (unsigned j = 0; j < HOLD_UNROLL_A; ++j)
+            x[j] = aie::load_v<32>(reinterpret_cast<const uint16_t*>(src + i + 64 * j));
+#pragma clang loop unroll(full)
+        for (unsigned j = 0; j < HOLD_UNROLL_A; ++j)
+            aie::store_v(reinterpret_cast<uint16_t*>(dst + i + 64 * j), x[j]);
     }
 }
 #else

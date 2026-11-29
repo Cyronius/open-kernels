@@ -19,7 +19,8 @@ sys.path.insert(0, str(HERE.parents[1]))
 from gguf_pool import IQ4_NL_PAIRS, IQ4_NL_VALUES  # noqa: E402
 from ironutil import include_dirs  # noqa: E402
 from recipes.inkling2_attention import (  # noqa: E402
-    GROUP, KV_BYTES, KV_FORMAT, KV_KEY_BITS, KV_STATIC_BYTES, KV_STATIC_CHUNKS, KV_VALUE_BITS, OUT_FLOATS, QUERY_BYTES,
+    GROUP, KV_BYTES, KV_FORMAT, KV_KEY_BITS, KV_STATIC_BYTES, KV_STATIC_CHUNKS, KV_VALUE_BITS, LINE_CHUNKS, OUT_FLOATS,
+    QUERY_BYTES,
     SHARED_FRAME_FLOATS as FRAME_VALUES,
     SHARED_FRAMES as OUT_FRAMES, SHARED_ROWS as ROWS, TK, TQ, shared_query_frames, shared_weight_bytes,
 )
@@ -41,7 +42,7 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                   bands: CompileTime[int] = BANDS, moe: CompileTime[bool] = False,
                   static: CompileTime[bool] = False, slots: CompileTime[int] = SLOTS,
                   last_bands: CompileTime[int] = 0, one_input: CompileTime[bool] = False,
-                  source_hash: CompileTime[int] = 0):
+                  lined: CompileTime[bool] = False, source_hash: CompileTime[int] = 0):
     # `one_input`: a dense projection's columns all read the same activations (one token's, or the same rows of a
     # verify block), so they read one copy at offset 0 and the host packs and syncs it once.
     if one_input and (not singleton or not k or moe):
@@ -59,6 +60,10 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
         k = DOWN_K
     if static and (k or not singleton or not KV_STATIC_BYTES or chunks != KV_STATIC_CHUNKS):
         raise ValueError("the static attention tier needs the singleton image of a quantized K/V cache")
+    # `lined`: an attention tier for one decode row whose bias is in the query records (relative_attention.cc):
+    # the stream reads each chunk record up to its scales and leaves the record's own bias in DDR.
+    if lined and (k or static or not singleton or not KV_STATIC_BYTES or not 1 <= chunks <= LINE_CHUNKS):
+        raise ValueError("a lined attention tier needs the singleton image of a quantized K/V cache and few chunks")
     # A dense projection with fewer output tiles than the array has cores reads and drains `slots` columns: the
     # engine packs its tiles a column at a time. The other columns' cores wait for the next launch's first record.
     if slots != SLOTS and (not 1 <= slots < SLOTS or not singleton or not k or moe):
@@ -74,8 +79,10 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
     tiles = k // TK
     a_frame = ACT_GROUP * ACT_BYTES
     b_frame = TN * 36 if singleton else shared_weight_bytes(iq4)
-    # A static tier's records end after the scales (recipes/inkling2_attention.py).
+    # A static tier's records end after the scales (recipes/inkling2_attention.py); a lined tier reads that much
+    # of a full record.
     record_bytes = KV_STATIC_BYTES if static else KV_BYTES
+    read_bytes = KV_STATIC_BYTES if lined else record_bytes
     a_bytes = tiles * ACT_BYTES if k else chunks * record_bytes
     nfq = (QUERY_BYTES + b_frame - 1) // b_frame if singleton else shared_query_frames(iq4)
     records = tiles // 2 if singleton and iq4 else tiles
@@ -115,6 +122,9 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
     eo = external.object_file_name
     expert = Kernel(symbol, eo, ex_args)
     situ = Kernel("inkling_shared_situ", eo, [cty, cty, np.int32]) if singleton else None
+    # The singleton worker works on copies of its operands (fetch below).
+    hold_w = Kernel("inkling_shared_hold_w", eo, [bty, bty]) if singleton else None
+    hold_a = Kernel("inkling_shared_hold_a", eo, [aty, aty]) if singleton else None
     copy_query = Kernel("inkling_shared_query", eo, [bty, q_ty, np.int32])
     copy_kv = Kernel("inkling_shared_kv", eo, [aty, kv_ty, np.int32])
     emit = Kernel("inkling_shared_output", eo, [o_ty, cty, np.int32])
@@ -150,35 +160,44 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
             a.release(1)
         c.release(1)
 
-    def singleton_band(a, b, result, scratch, held, count, records, flags, project, lut0, lut1):
-        # `held` is the band's first B record, already acquired. Core-side B has depth 1, so every
-        # acquire returns this same buffer.
-        activations = a.acquire(1)
-        project(activations, held, lut0, lut1, result, scratch, 0, flags + 1)
-        b.release(1)
+    def fetch(fifo, hold, copy):
+        # A record is copied out of its fifo buffer (about 90 cycles for a weight record) and the buffer released
+        # before the record is used, so the next record comes in while the core works on this one. A second
+        # buffer would do the same, but its index would have to be carried through every loop of the worker,
+        # and the image has under 1 KB of program memory left. On a quiet machine the long streams are bound by
+        # the NPU's port to DDR either way; with the memory bus shared (a GPU job running) the launches are 5-15%
+        # shorter.
+        hold(fifo.acquire(1), copy)
+        fifo.release(1)
+
+    def singleton_band(a, b, result, scratch, held, frame, count, records, flags, project, hold, lut0, lut1):
+        # `held` holds the band's first B record (fetch); `frame` takes the activation frames.
+        fetch_w, fetch_a = hold
+        fetch(a, fetch_a, frame)
+        project(frame, held, lut0, lut1, result, scratch, 0, flags + 1)
         for i in range_(1, records):
-            b.acquire(1)
-            project(activations, held, lut0, lut1, result, scratch, i, flags)
-            b.release(1)
-        a.release(1)
+            fetch(b, fetch_w, held)
+            project(frame, held, lut0, lut1, result, scratch, i, flags)
         for _ in range_(count - 1):
-            activations = a.acquire(1)
+            fetch(a, fetch_a, frame)
             for i in range_(records):
-                b.acquire(1)
-                project(activations, held, lut0, lut1, result, scratch, i, flags)
-                b.release(1)
-            a.release(1)
+                fetch(b, fetch_w, held)
+                project(frame, held, lut0, lut1, result, scratch, i, flags)
 
     def make_worker(is_query_head):
         def work(a, b, c, mode, lut0, lut1, query, kv, result, scores, probs, *rest):
-            gate, halves, kernels = rest if singleton else (None, None, rest[0])
-            expert_fn, situ_fn, copy_q, copy_k, init_fn, step_fn, emit_fn, zero_fn = kernels
+            gate, halves, held, held_a, kernels = rest if singleton else (None, None, None, None, rest[0])
+            expert_fn, situ_fn, copy_q, copy_k, init_fn, step_fn, emit_fn, zero_fn, hold_w_fn, hold_a_fn = kernels
+            hold = (hold_w_fn, hold_a_fn)
             first = b.acquire(1)
             # The first B record always arrives after the RTP writes. This orders
             # the mode read on every launch without a core reset or barrier lock.
             if singleton:
                 # One control word a core (pack_mode): five RTP writes a core were a sixth of a launch's own cost.
                 word = mode[0]
+                hold_w_fn(first, held)
+                b.release(1)
+                first = held
                 kind = word % 2
                 fused = (word // 2) % 2
                 flags = ((word // 4) % 4) * 2
@@ -191,22 +210,24 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
                         # The gate band goes to the scratch (flag 4), its up band to the frame.
                         for half in range_(2):
                             for _ in range_(half):
-                                b.acquire(1)
-                            singleton_band(a, b, frame, gate, first, UP_K // TK // ACT_GROUP, records,
-                                           flags + halves[half], expert_fn, lut0, lut1)
+                                fetch(b, hold_w_fn, held)
+                            singleton_band(a, b, frame, gate, held, held_a, UP_K // TK // ACT_GROUP, records,
+                                           flags + halves[half], expert_fn, hold, lut0, lut1)
                         for t in range_(3):
                             situ_fn(gate, frame, t)
                         c.release(1)
                         # After the last pair this waits for the down leg, which needs the frame drained first.
-                        b.acquire(1)
+                        fetch(b, hold_w_fn, held)
                 for _ in range_(1 - kind):
                     frame = c.acquire(1)
-                    singleton_band(a, b, frame, gate, first, count, records, flags, expert_fn, lut0, lut1)
+                    singleton_band(a, b, frame, gate, held, held_a, count, records, flags, expert_fn, hold, lut0,
+                                   lut1)
                     c.release(1)
                     for _ in range_(band_count - 1):
-                        b.acquire(1)
+                        fetch(b, hold_w_fn, held)
                         frame = c.acquire(1)
-                        singleton_band(a, b, frame, gate, first, count, records, flags, expert_fn, lut0, lut1)
+                        singleton_band(a, b, frame, gate, held, held_a, count, records, flags, expert_fn, hold,
+                                       lut0, lut1)
                         c.release(1)
             else:
                 kind, count = mode[0], mode[1]
@@ -218,7 +239,8 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
             for _ in range_(kind):
                 if is_query_head:
                     copy_q(first, query, 0)
-                b.release(1)
+                if not singleton:
+                    b.release(1)
                 for i in range_(1, nfq):
                     frame = b.acquire(1)
                     if is_query_head:
@@ -248,7 +270,8 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
     for col in range(SLOTS):
         mem, shim = Tile(col, 1), Tile(col, 0)
         a = ObjectFifo(aty, depth=2, name=f"A_{col}")
-        a_core = a.cons().forward(tile=mem, obj_type=aty, depth=1)
+        # Two objects in the memtile, one in a core: a core copies its frame out at once (fetch).
+        a_core = a.cons().forward(tile=mem, obj_type=aty, depth=2 if singleton else 1)
         b = ObjectFifo(byte_type(ROWS * b_frame), depth=2, name=f"B_{col}")
         b_core = b.cons().split([i * b_frame for i in range(ROWS)], tile=mem, obj_types=[bty] * ROWS,
                                 depths=[1] * ROWS)
@@ -262,19 +285,21 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
             scratch = [Buffer(ty if has_head else byte_type(64)) for ty in (q_ty, kv_ty, o_ty, scores_ty, probs_ty)]
             if singleton:
                 scratch += [Buffer(cty), Buffer(np.ndarray[(16,), np.dtype[np.int32]],
-                                                 initial_value=np.array([4] + [0] * 15, np.int32))]
+                                                 initial_value=np.array([4] + [0] * 15, np.int32)),
+                            Buffer(bty), Buffer(aty)]
             workers.append(Worker(make_worker(has_head), tile=Tile(col, 2 + row), stack_size=0x2000, fn_args=[
-                a_core.cons(), b_core[row].cons(), c_core[row].prod(), mode,
+                a_core.cons(depth=1) if singleton else a_core.cons(), b_core[row].cons(), c_core[row].prod(), mode,
                 Buffer(table_ty, initial_value=lookup, address=0xBC00 if pair_lut else 0xBFC0),
                 Buffer(table_ty, initial_value=lookup, address=0xFC00 if pair_lut else 0xFFC0), *scratch,
-                (expert, situ, copy_query, copy_kv, init, step, emit, emit_zero),
+                (expert, situ, copy_query, copy_kv, init, step, emit, emit_zero, hold_w, hold_a),
             ]))
         ap.append(a.prod(tile=shim))
         bp.append(b.prod(tile=shim))
         cp.append(c.cons(tile=shim))
 
     def pack_mode(kind, count, band_count, flags, fused):
-        # The worker's control word: kind (1 bit), fused (1), flags / 2 (2), band count (6), then the count.
+        # The worker's control word: kind (1 bit), fused (1), flags / 2 (2), band count (6), then the count. For
+        # an attention tier the band count is the frames of a chunk record that the stream reads.
         assert kind in (0, 1) and fused in (0, 1) and flags in (0, 2) and 0 < band_count < 64 and 0 <= count < 2 ** 20
         return kind + 2 * fused + 4 * (flags // 2) + 16 * band_count + 1024 * count
 
@@ -285,7 +310,7 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
         for index, mode in enumerate(controls):
             count = tiles // ACT_GROUP if k else chunks
             if singleton:
-                mode[0] = pack_mode(int(not k), count, column_bands(index // ROWS) if k else record_bytes // a_frame,
+                mode[0] = pack_mode(int(not k), count, column_bands(index // ROWS) if k else read_bytes // a_frame,
                                     2 * int(iq4), int(moe))
             else:
                 mode[0] = int(not k)
@@ -313,6 +338,10 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
             if k:
                 a_tap = TensorAccessPattern(((1 if one_input else SLOTS), a_bytes), 0 if one_input else col * a_bytes,
                                             [col_bands, 1, tiles, ACT_BYTES], [0, 0, ACT_BYTES, 1])
+            elif lined:
+                # The first read_bytes of each record.
+                a_tap = TensorAccessPattern((SLOTS, a_bytes), col * a_bytes, [1, chunks, read_bytes // 256, 256],
+                                            [0, record_bytes, 256, 1])
             else:
                 blocks = a_bytes // 256
                 inner = max(i for i in range(1, 1024) if blocks % i == 0)
@@ -380,6 +409,7 @@ SPECIALIZE = {
     "slots": int(os.environ.get("INKLING2_SHARED_SLOTS", str(SLOTS))),
     "last_bands": int(os.environ.get("INKLING2_SHARED_LAST_BANDS", "0")),
     "one_input": bool(int(os.environ.get("INKLING2_SHARED_ONE_INPUT", "0"))),
+    "lined": bool(int(os.environ.get("INKLING2_SHARED_LINED", "0"))),
     "source_hash": int(hashlib.sha256(IQ4_NL_VALUES.tobytes() + IQ4_NL_PAIRS.tobytes()
                                       + os.environ.get("INKLING2_SHARED_PAIR_LUT", "1").encode()
                                       + os.environ.get("INKLING2_SHARED_NULL", "").encode()

@@ -1059,6 +1059,32 @@ struct Layer {
                 }
                 return out;
             }
+            if (projector->grouped_queue()) {
+                // The same launches in the same order (gate/up 0, gate/up 1, down 0, gate/up 2, down 1, ...), each
+                // started as soon as it is staged: it waits its turn on the device behind the one in flight, so the
+                // device goes from one launch to the next without the host (two in flight at most).
+                stage_up(0);
+                projector->start_grouped(false, 0);
+                if (group_count > 1) {
+                    stage_up(1);
+                    projector->start_grouped(false, 1);
+                }
+                projector->wait_grouped();  // gate/up(0)
+                for (size_t g = 0; g < group_count; ++g) {
+                    // Here gate/up(g) has landed and gate/up(g + 1), when there is one, is on the device.
+                    finish_up(g);
+                    projector->start_grouped(true, g & 1);
+                    if (g) finish_down(g - 1);
+                    if (g + 1 < group_count) projector->wait_grouped();  // gate/up(g + 1): down(g) runs
+                    if (g + 2 < group_count) {
+                        stage_up(g + 2);
+                        projector->start_grouped(false, g & 1);
+                    }
+                    projector->wait_grouped();  // down(g)
+                }
+                finish_down(group_count - 1);
+                return out;
+            }
             stage_up(0);
             projector->start_grouped(false, 0);
             if (group_count > 1) stage_up(1);

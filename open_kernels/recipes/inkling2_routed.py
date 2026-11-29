@@ -341,6 +341,14 @@ def main():
             singleton.update({f"attention-{n}": root for n, root in tiers.items()})
             if args.kv_format != "bf16":
                 singleton["static-attention"] = args.singleton_decode / "singleton-static-attention"
+                # Tiers for one decode row with its bias in the query records, when the export built them.
+                lined = {}
+                for root in args.singleton_decode.glob("singleton-lined-attention-*"):
+                    n = int(root.name.removeprefix("singleton-lined-attention-"))
+                    if n not in tiers or root.name != f"singleton-lined-attention-{n}":
+                        raise ValueError("a lined attention tier needs the plain tier of its chunk count")
+                    lined[n] = root
+                singleton.update({f"lined-attention-{n}": root for n, root in sorted(lined.items())})
             # The screening head in the decode image, when the bundle has the screening head.
             head_root = args.singleton_decode / "singleton-head"
             if args.head_screen and (head_root / "insts.bin").is_file():
@@ -531,6 +539,10 @@ def main():
             manifest["kv_cache"] = {"format": KV_QUANT_FORMAT, "key_bits": key_bits, "value_bits": value_bits,
                                     "scale_block": 32, "static_chunks": static_kv_chunks(key_bits, value_bits)}
             manifest["singleton_decode"]["static_attention"] = streams["static-attention"]
+            lined = {name.removeprefix("lined-attention-"): streams[name] for name in singleton
+                     if name.startswith("lined-attention-")}
+            if lined:
+                manifest["singleton_decode"]["lined_attention"] = lined
         if "head" in singleton:
             manifest["singleton_decode"]["head"] = streams["head"]
         # A dense stream whose last column computes fewer bands (the engine places its output tiles around them).

@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -40,8 +41,10 @@
 #include <omp.h>
 #endif
 #ifdef __linux__
+#include <sched.h>
 #include <sys/prctl.h>
 #endif
+#include <atomic>
 
 #if defined(__AVX2__) || defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
@@ -394,6 +397,19 @@ struct SingletonDecode {
             contract["dense"][name] = "singleton-" + name + ".bin";
         // The tier of static chunk records of a quantized K/V cache (manifest kv_cache static_chunks).
         if (manifest.contains("static_attention")) contract["static_attention"] = "singleton-static-attention.bin";
+        // Tiers for one decode row with its bias in the query records (attention_layout::Attention::lined).
+        if (const auto found = manifest.find("lined_attention"); found != manifest.end()) {
+            if (!found->is_object() || found->empty() || !manifest.contains("static_attention"))
+                fail("invalid lined attention tiers");
+            for (const auto& [name, file] : found->items()) {
+                const size_t chunks = std::stoul(name);
+                if (std::to_string(chunks) != name || std::find(tiers.begin(), tiers.end(), chunks) == tiers.end())
+                    fail("a lined attention tier needs the plain tier of its chunk count");
+                contract["lined_attention"][name] = "singleton-lined-attention-" + name + ".bin";
+                lined_attention.push_back(chunks);
+            }
+            std::sort(lined_attention.begin(), lined_attention.end());
+        }
         // The screening head in this image (manifest singleton_decode head, singleton_head below).
         if (manifest.contains("head")) contract["head"] = "singleton-head.bin";
         // A dense stream whose last column computes fewer bands (shared_dense::Shape::last_bands).
@@ -436,6 +452,8 @@ struct SingletonDecode {
     // vocabulary a launch, from an IQ4_NL plane of the Q8_0 head; the decode context never changes for the head.
     xrt::bo head;
     size_t head_count = 0;
+    // The chunk counts of the lined attention tiers.
+    std::vector<size_t> lined_attention;
 };
 
 namespace singleton_head {
@@ -501,6 +519,10 @@ constexpr size_t result_values = query_rows * (dim + 2);
 constexpr size_t q8_scale_blocks = 4, q8_scale_dims = dim / q8_scale_blocks, q8_frame = 1280;
 constexpr size_t q8_query_at = 128, q8_query_scale_at = q8_query_at + 2 * 16 * 32 * sizeof(int16_t);
 constexpr size_t q8_rows = 8;
+// A lined launch (one decode row): the row's bias for the record's head, key_rows FP32 a chunk, from here in the
+// query record (relative_attention.cc line_at); a record holds the lines of line_chunks chunks.
+constexpr size_t q8_line_at = q8_query_scale_at + 64;
+constexpr size_t line_chunks = (query_bytes - q8_line_at) / (key_rows * sizeof(float));
 
 struct KvRecord {
     int key_bits = 0, value_bits = 0;   // 0: BF16 words
@@ -563,22 +585,26 @@ void pack_query(const Inkling2AttentionView& view, size_t token, size_t rows, co
 // Row queries of a Q8 K/V image: int16 Q with one power-of-two scale per row, and the sinks.
 // The header of every head's query record: the tile's key range, the head in its group and whether the
 // tile's chunks are static records.
-void pack_query_header_q8(const QueryHeader& header, bool fixed, uint8_t* dst, size_t stride, size_t rows_per_column) {
+void pack_query_header_q8(const QueryHeader& header, bool fixed, uint8_t* dst, size_t stride, size_t rows_per_column,
+                          bool lined = false) {
     for (size_t head = 0; head < heads; ++head) {
         auto* record = query_record(dst, head, stride, rows_per_column);
         QueryHeader own = header;
         own[5] = static_cast<int32_t>(head % group);
         std::memcpy(record, own.data(), sizeof(own));
-        const int32_t flag = fixed;
-        std::memcpy(record + sizeof(own), &flag, sizeof(flag));
+        // Words 8 and 9: static chunks, and the bias in the record's lines.
+        const std::array<int32_t, 2> flags{fixed, lined};
+        std::memcpy(record + sizeof(own), flags.data(), sizeof(flags));
     }
 }
 
 void pack_query_q8(const Inkling2AttentionView& view, size_t token, size_t rows, const QueryHeader& header,
-                   bool fixed, uint8_t* dst, size_t stride, size_t rows_per_column) {
+                   bool fixed, uint8_t* dst, size_t stride, size_t rows_per_column, bool lined = false) {
     constexpr float scale = 0.08838834764831844f; // 1/sqrt(128)
-    std::memset(dst, 0, kv_heads * rows_per_column * stride);
-    pack_query_header_q8(header, fixed, dst, stride, rows_per_column);
+    // A record's header, sinks, codes and row scales. The kernel reads nothing else of it but the lines of a lined
+    // launch, which the caller writes, and the buffer's other bytes (the fourth core's stripe) are never read.
+    for (size_t head = 0; head < heads; ++head) std::memset(query_record(dst, head, stride, rows_per_column), 0, q8_line_at);
+    pack_query_header_q8(header, fixed, dst, stride, rows_per_column, lined);
     for (size_t head = 0; head < heads; ++head) {
         auto* record = query_record(dst, head, stride, rows_per_column);
         auto* sinks = reinterpret_cast<float*>(record + 64);
@@ -739,6 +765,24 @@ void pack_kv(const Inkling2AttentionView& view, const std::vector<uint16_t>& tab
 // The kernel returns before it reads a chunk that starts at or after the key end.
 constexpr size_t used_chunks(size_t first, size_t end) { return (end - first + key_rows - 1) / key_rows; }
 
+// A row's bias for head `h` over the chunk at key `at`, from the row's line (view.bias_lines): masked keys at
+// -1e30, keys at a distance of the relative extent or more at 0.
+inline void line_bias(const Inkling2AttentionView& view, size_t q, size_t row, size_t h, size_t at, size_t end,
+                      float* out) {
+    constexpr float hidden = -1.0e30f;
+    // The row's line for this head, farthest distance first: a chunk's visible keys are one run of it.
+    const float* line = view.bias_lines + (row * heads + h) * extent;
+    size_t low = at;
+    const size_t high = std::min({at + key_rows, end, q + 1});
+    if (view.window && q + 1 > view.window) low = std::max(low, q + 1 - view.window);
+    std::fill_n(out, key_rows, hidden);
+    if (low >= high) return;
+    // Keys at a distance of `extent` or more have no bias.
+    const size_t near = q + 1 > extent ? std::max(low, q + 1 - extent) : low;
+    if (near > low) std::fill_n(out + (low - at), std::min(near, high) - low, 0.0f);
+    if (near < high) std::copy_n(line + (extent - 1 - (q - near)), high - near, out + (near - at));
+}
+
 // FP32 relative bias [row][head in group][key] of one decode/verify chunk, with masked keys at -1e30.
 inline void pack_row_bias(const Inkling2AttentionView& view, size_t query, size_t rows, size_t at, size_t end,
                           size_t head, float* bias) {
@@ -751,17 +795,7 @@ inline void pack_row_bias(const Inkling2AttentionView& view, size_t query, size_
             const float* rel = view.relative + ((row0 + r) * heads + h) * relative_dim;
             float* out = bias + (r * group + g) * key_rows;
             if (view.bias_lines) {
-                // The row's line for this head, farthest distance first: a chunk's visible keys are one run of it.
-                const float* line = view.bias_lines + ((row0 + r) * heads + h) * extent;
-                size_t low = at;
-                const size_t high = std::min({at + key_rows, end, q + 1});
-                if (view.window && q + 1 > view.window) low = std::max(low, q + 1 - view.window);
-                std::fill_n(out, key_rows, hidden);
-                if (low >= high) continue;
-                // Keys at a distance of `extent` or more have no bias.
-                const size_t near = q + 1 > extent ? std::max(low, q + 1 - extent) : low;
-                if (near > low) std::fill_n(out + (low - at), std::min(near, high) - low, 0.0f);
-                if (near < high) std::copy_n(line + (extent - 1 - (q - near)), high - near, out + (near - at));
+                line_bias(view, q, row0 + r, h, at, end, out);
                 continue;
             }
 #ifdef __AVX2__
@@ -974,9 +1008,11 @@ void pack_kv_static(const Inkling2AttentionView& view, size_t first, size_t chun
 // equals what pack_kv_rows writes for the same call.
 // `zeros` is the tile's run of slots known to hold zeros, [from, to): a decode step then packs its new keys
 // and leaves the unused slots of the last chunk alone, where it used to write them again for every token.
+// `with_bias` false (a lined launch, whose bias is in the query records): the records' bias is left as it is,
+// stale, and the next call with it writes every live chunk's again; the static chunks stay as that call left them.
 size_t pack_kv_rows_resident(const Inkling2AttentionView& view, size_t query, size_t rows, size_t first, size_t end,
                              size_t chunks, uint8_t* dst, size_t& packed, size_t& static_chunks, size_t max_rows,
-                             KvRecord record, std::array<size_t, 2>& zeros) {
+                             KvRecord record, std::array<size_t, 2>& zeros, bool with_bias = true) {
     const auto block_at = [&](size_t head, size_t chunk) { return dst + (head * chunks + chunk) * record.bytes(); };
     const auto bias_at = [&](size_t head, size_t chunk) {
         return reinterpret_cast<float*>(block_at(head, chunk) + record.bias_at());
@@ -1023,6 +1059,7 @@ size_t pack_kv_rows_resident(const Inkling2AttentionView& view, size_t query, si
     pack_slots(std::max({zeros[1], keys, start}), slots_used);
     zeros = {keys, std::max(slots_used, zeros[1])};
     packed = committed;
+    if (!with_bias) return std::min(used, start / key_rows);
     const size_t fixed = settle(static_chunks);
     const size_t live = used - static_chunks;
     // A decode row's bias is about 20 us of work for the whole tile: three threads (a block's rows, more).
@@ -1046,12 +1083,16 @@ struct Tier {
     size_t chunks, count;
     xrt::bo insts;
 
+    // `record_read`: the bytes of each chunk record that the stream reads when it leaves the record's end in DDR
+    // (a lined tier), 0 for all of it.
     Tier(xrt::device& device, uint32_t dma_group, const std::filesystem::path& path, size_t capacity,
-         size_t query_column, size_t output_column, size_t record_bytes)
+         size_t query_column, size_t output_column, size_t record_bytes, size_t record_read = 0)
         : chunks(capacity) {
         const auto words = read_stream(path);
         const std::array<size_t, 3> per_column{query_column, chunks * record_bytes,
                                                output_column * sizeof(float)};
+        const std::array<size_t, 3> transfer{query_column, chunks * (record_read ? record_read : record_bytes),
+                                             output_column * sizeof(float)};
         std::array<size_t, 3> covered{};
         size_t bd = 0;
         for (size_t i = 4; i < words.size(); i += stream_patch::op_len(words[i])) {
@@ -1061,7 +1102,7 @@ struct Tier {
                 fail("invalid relative attention DMA patch");
             const size_t arg = words[i + 8];
             if (arg >= covered.size() || words[i + 11] || words[i + 10] != covered[arg] * per_column[arg] ||
-                static_cast<size_t>(words[bd + 4]) * 4 != per_column[arg])
+                static_cast<size_t>(words[bd + 4]) * 4 != transfer[arg])
                 fail("relative attention DMA does not match the tier capacity");
             ++covered[arg];
         }
@@ -1134,9 +1175,18 @@ struct Attention {
     KvRecord record;
     // Static chunk records of a quantized cache: one launch walks static_tier->chunks of them.
     std::unique_ptr<Tier> static_tier;
+    // Tiers for one decode row with its bias in the query records (manifest singleton_decode lined_attention).
+    std::vector<Tier> lined;
+
+    const Tier* lined_for(size_t tier_chunks) const {
+        for (const auto& tier : lined)
+            if (tier.chunks == tier_chunks) return &tier;
+        return nullptr;
+    }
 
     Attention(xrt::device& device, const std::filesystem::path& root, const std::vector<size_t>& chunks,
-              const DecodeFormats* decode, bool unified, KvRecord format, size_t static_chunks)
+              const DecodeFormats* decode, bool unified, KvRecord format, size_t static_chunks,
+              const std::vector<size_t>& lined_chunks = {})
         : shared(decode != nullptr), singleton(unified), record(format) {
         if (!shared) {
             const xrt::xclbin image((root / "relative-attention.xclbin").string());
@@ -1166,6 +1216,13 @@ struct Attention {
                 static_tier = std::make_unique<Tier>(device, mode.kernel.group_id(1),
                                                      root / "singleton-static-attention.bin", static_chunks,
                                                      query_column, mode.output_column, record.static_bytes());
+            lined.reserve(lined_chunks.size());
+            for (size_t n : lined_chunks) {
+                if (n > line_chunks) fail("a lined attention tier has more chunks than a query record has lines for");
+                lined.emplace_back(device, mode.kernel.group_id(1),
+                                   root / ("singleton-lined-attention-" + std::to_string(n) + ".bin"), n, query_column,
+                                   mode.output_column, record.bytes(), record.static_bytes());
+            }
             q_bytes = std::max(q_bytes, kv_heads * query_column);
             out_values = std::max(out_values, kv_heads * mode.output_column);
         }
@@ -1799,11 +1856,141 @@ struct Controller {
 };
 } // namespace controller_layout
 
+// A Q8_0 row (blocks of 32 codes with an FP16 scale) as an IQ4_NL row. For each block: ten starting scales (five of
+// each sign around peak / 120; the table is not symmetric), the nearest table value for each code at that scale,
+// then the least-squares scale for those values; the candidate with the least squared error is kept, the first one
+// on a tie. The scale is stored as the BF16 value the kernels read. Over the late layers' expert planes the result is
+// 7.3% from the Q8_0 weights (relative L2; 26 candidates give 7.2%, the nearest value at the block's own scale 8.5%).
+struct RequantIq4 {
+    static constexpr std::array<int8_t, 16> values{-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    static constexpr size_t factors = 5, candidates = 2 * factors;
+    // code[candidate][peak][q + 128]
+    std::vector<uint8_t> code;
+
+    RequantIq4() : code(candidates * 128 * 256) {
+        for (size_t c = 0; c < candidates; ++c)
+            for (int peak = 1; peak < 128; ++peak) {
+                const double scale = (c < factors ? 1.0 : -1.0) * peak / (120.0 * (0.86 + 0.1 * static_cast<double>(c % factors)));
+                for (int q = -128; q < 128; ++q) {
+                    const double target = q / scale;
+                    size_t best = 0;
+                    for (size_t v = 1; v < values.size(); ++v)
+                        if (std::fabs(values[v] - target) < std::fabs(values[best] - target)) best = v;
+                    code[(c * 128 + static_cast<size_t>(peak)) * 256 + static_cast<size_t>(q + 128)] = static_cast<uint8_t>(best);
+                }
+            }
+    }
+
+    // `blocks` Q8_0 blocks of 34 bytes to IQ4_NL blocks of 18.
+    void row(const uint8_t* source, size_t blocks, uint8_t* destination) const {
+        for (size_t b = 0; b < blocks; ++b) {
+            const auto* q = reinterpret_cast<const int8_t*>(source + b * 34 + 2);
+            auto* out = destination + b * 18;
+            uint16_t raw;
+            std::memcpy(&raw, source + b * 34, sizeof(raw));
+            int peak = 0;
+            for (size_t i = 0; i < 32; ++i) peak = std::max(peak, std::min(std::abs(static_cast<int>(q[i])), 127));
+            std::memset(out, 0, 18);
+            if (!peak) continue;  // a scale of 0: every weight is 0
+            double best_score = -1;
+            long best_dot = 0, best_square = 1;
+            const uint8_t* best_codes = nullptr;
+            for (size_t c = 0; c < candidates; ++c) {
+                const auto* codes = code.data() + (c * 128 + static_cast<size_t>(peak)) * 256 + 128;
+                long dot = 0, square = 0;
+                for (size_t i = 0; i < 32; ++i) {
+                    const int v = values[codes[q[i]]];
+                    dot += q[i] * v;
+                    square += v * v;
+                }
+                // The squared error is the block's own square less dot^2 / square.
+                const double score = static_cast<double>(dot) * static_cast<double>(dot) / static_cast<double>(square);
+                if (score > best_score) {
+                    best_score = score;
+                    best_dot = dot;
+                    best_square = square;
+                    best_codes = codes;
+                }
+            }
+            const float scale = fp16_to_f32(raw) * static_cast<float>(static_cast<double>(best_dot) / static_cast<double>(best_square));
+            const uint16_t stored = f32_to_fp16(bf16_to_f32(f32_to_bf16(scale)));
+            std::memcpy(out, &stored, sizeof(stored));
+            // The GGUF's IQ4_NL block: value i in the low nibble of byte i, value 16 + i in its high nibble.
+            for (size_t i = 0; i < 16; ++i)
+                out[2 + i] = static_cast<uint8_t>(best_codes[q[i]] | (best_codes[q[16 + i]] << 4));
+        }
+    }
+};
+
+// Test-only, off unless INKLING2_TEST_THREAD_SPREAD is set: each thread of the host's team but the first on a
+// processor core of its own (both of the core's hardware threads). A team that sleeps between loops
+// (OMP_WAIT_POLICY=PASSIVE) is otherwise put back wherever there is room when it wakes, and a thread that moves
+// finds none of its rows or of the weights in its core's cache. The first thread, which also launches and makes
+// other threads, stays free. Linux; cores from the topology in sysfs, within the process's allowed set. A team
+// larger than the cores shares them in turn. On a quiet machine a 1K prefill with every thread bound
+// (GOMP_CPU_AFFINITY) took 2,461 ms against 2,585 (one run each), the loop controllers 137 ms against 221; with
+// the machine oversubscribed a bound thread cannot leave a busy core, so it is not the default.
+void spread_host_threads() {
+#if defined(__linux__) && defined(_OPENMP)
+    static bool done = false;
+    if (done || !std::getenv("INKLING2_TEST_THREAD_SPREAD")) return;
+    done = true;
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed)) return;
+    std::vector<cpu_set_t> cores;
+    cpu_set_t seen;
+    CPU_ZERO(&seen);
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed) || CPU_ISSET(cpu, &seen)) continue;
+        cpu_set_t core;
+        CPU_ZERO(&core);
+        CPU_SET(cpu, &core);
+        // "0,16" or "0-1": the hardware threads of this core.
+        std::ifstream list("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list");
+        std::string text;
+        if (list && std::getline(list, text)) {
+            size_t at = 0;
+            while (at < text.size()) {
+                size_t used = 0;
+                int first = 0, last = 0;
+                try {
+                    first = last = std::stoi(text.substr(at), &used);
+                    at += used;
+                    if (at < text.size() && text[at] == '-') {
+                        last = std::stoi(text.substr(at + 1), &used);
+                        at += used + 1;
+                    }
+                } catch (const std::exception&) {
+                    break;
+                }
+                for (int sibling = first; sibling <= last && sibling < CPU_SETSIZE; ++sibling)
+                    if (sibling >= 0 && CPU_ISSET(sibling, &allowed)) CPU_SET(sibling, &core);
+                if (at < text.size() && text[at] == ',') ++at;
+                else break;
+            }
+        }
+        CPU_OR(&seen, &seen, &core);
+        cores.push_back(core);
+    }
+    if (cores.size() < 2) return;
+#pragma omp parallel
+    {
+        const int thread = omp_get_thread_num();
+        // Core 0 is left to the first thread when the team leaves room for it.
+        const size_t team = static_cast<size_t>(omp_get_num_threads());
+        const size_t core = team <= cores.size() ? static_cast<size_t>(thread) : static_cast<size_t>(thread) % cores.size();
+        if (thread) sched_setaffinity(0, sizeof(cpu_set_t), &cores[core % cores.size()]);
+    }
+#endif
+}
+
 class NpuExperts final : public Inkling2ExpertProjector {
 public:
     NpuExperts(const std::filesystem::path& root, unsigned timeout_ms)
         : device_(0u), root_(root), timeout_(timeout_ms) {
         if (!timeout_ms) fail("dispatch timeout must be positive");
+        spread_host_threads();
         std::ifstream manifest(root / "manifest.json");
         if (!manifest) fail("could not open the routed bundle manifest");
         const auto info = nlohmann::json::parse(manifest);
@@ -2024,7 +2211,9 @@ public:
         if (relative_attention) {
             attention_ = std::make_unique<attention_layout::Attention>(device_, root_, attention_tiers,
                                                                     shared_attention ? &decode_formats_ : nullptr, singleton_ != nullptr,
-                                                                    kv_record_, kv_static_chunks_);
+                                                                    kv_record_, kv_static_chunks_,
+                                                                    singleton_ ? singleton_->lined_attention
+                                                                               : std::vector<size_t>{});
         }
         if (head) head_ = std::make_unique<Head>(device_, root, "head", 1);
         if (dense) dense_ = std::make_unique<dense_layout::Dense>(device_, root);
@@ -2058,7 +2247,7 @@ public:
         if (failed_) fail("the previous dispatch failed; recreate the projector");
         const size_t cols = down ? expert_width : width, padded_k = down ? 1280 : width;
         const auto& info = file.tensor(tensor);
-        const bool iq4 = info.type == GgufFile::Type::IQ4_NL;
+        const bool iq4 = expert_iq4(info);
         if ((!iq4 && info.type != GgufFile::Type::Q8_0) ||
             info.dims != std::vector<uint64_t>{cols, width, experts} || layer >= layers)
             fail("unsupported weight tensor " + tensor);
@@ -2107,13 +2296,14 @@ public:
     }
 
     bool grouped_overlap() const override { return grouped_rows_ && prefill_overlap_available(); }
+    bool grouped_queue() const override { return elf_ && prefill_bfp_ && queue_ahead_; }
 
     void stage_grouped(const GgufFile& file, const std::string& tensor, size_t layer, bool down, size_t index,
                        const ExpertIds& group, const ExpertRows& counts, const float* input) override {
         if (failed_) fail("the previous dispatch failed; recreate the projector");
         const size_t cols = down ? expert_width : width;
         const auto& info = file.tensor(tensor);
-        const bool iq4 = info.type == GgufFile::Type::IQ4_NL;
+        const bool iq4 = expert_iq4(info);
         if (!grouped_rows_ || index > 1 || (!iq4 && info.type != GgufFile::Type::Q8_0) ||
             info.dims != std::vector<uint64_t>{cols, width, experts} || layer >= layers || !counts.front())
             fail("unsupported overlapped expert group for " + tensor);
@@ -2124,13 +2314,13 @@ public:
         for (size_t slot = 0; slot < slots && !cold; ++slot)
             cold = counts[slot] && (group[slot] >= experts || !pool.packed[group[slot]]);
         // Create contexts and buffers, and upload weights, with nothing in flight.
-        if (cold) settle();
+        if (cold) settle_all();
         if (!format)
             format = std::make_unique<CompactFormat>(device_, root_, "prefill", slots * grouped_rows_, iq4, true, nullptr, split,
                                                      grouped_fused_, prefill_bfp_);
         auto& stream = format->streams[down];
         auto& lane = lane_at((down ? 2 : 0) + index);
-        if (&lane == overlap_flight_ || lane.done) fail("an overlapped expert lane is still in use");
+        if (in_flight(lane) || lane.done) fail("an overlapped expert lane is still in use");
         ElfSets::Route* const route =
             elf_ && prefill_bfp_
                 ? elf_->find(std::string("prefill-") + (iq4 ? "iq4" : "q8") + (down ? "-down.bin" : "-up.bin"))
@@ -2415,7 +2605,7 @@ public:
                               const ExpertRows& counts, const float* input) override {
         if (failed_) fail("the previous dispatch failed; recreate the projector");
         const auto& up_info = gate_up_file.tensor(gate_up);
-        const bool iq4 = up_info.type == GgufFile::Type::IQ4_NL;
+        const bool iq4 = expert_iq4(up_info);
         if (index > 1 || layer >= layers || !counts.front() || up_info.dims != std::vector<uint64_t>{width, width, experts} ||
             down_file.tensor(down).dims != std::vector<uint64_t>{expert_width, width, experts})
             fail("unsupported fused expert group for " + gate_up);
@@ -2428,13 +2618,13 @@ public:
         for (size_t slot = 0; slot < slots && !cold; ++slot)
             cold = counts[slot] && (group[slot] >= experts || !up_pool.packed[group[slot]] || !down_pool.packed[group[slot]]);
         // Create contexts and buffers, and upload weights, with nothing in flight.
-        if (cold) settle();
+        if (cold) settle_all();
         if (!format)
             format = std::make_unique<CompactFormat>(device_, root_, "prefill", slots * grouped_rows_, iq4, true, nullptr,
                                                      split, true);
         auto& stream = *format->fused;
         auto& lane = lane_at(index);
-        if (&lane == overlap_flight_ || lane.done) fail("an overlapped expert lane is still in use");
+        if (in_flight(lane) || lane.done) fail("an overlapped expert lane is still in use");
         const size_t a_bytes = block_layout::input_bytes(grouped_rows_, width);
         ExpertIds ids = group;
         auto* activation = lane.input.map<uint8_t*>();
@@ -2647,13 +2837,16 @@ public:
         // bias in a pass of any width.
         Inkling2AttentionView lined = view;
         if (row_mode) lined.bias_lines = attn.bias_lines(view);
+        // `in_query`: the launch's bias goes into the query records (a lined tier), so the tile's records keep
+        // the bias they have; cleared when the keys are not in a resident tile, whose records are written whole.
         const auto upload_keys = [&](size_t position, size_t rows, size_t first, size_t last,
-                                     const Tier& tier) -> xrt::bo& {
+                                     const Tier& tier, bool* in_query = nullptr) -> xrt::bo& {
             const size_t used = used_chunks(first, last), bytes = attn.record.bytes();
             if (auto* tile = row_mode ? resident_tile(view, first, tier_keys, tier) : nullptr) {
                 const size_t lowest = pack_kv_rows_resident(lined, position, rows, first, last, tier.chunks,
                                                             tile->bo.map<uint8_t*>(), tile->packed, tile->fixed,
-                                                            decode_rows, attn.record, tile->zeros);
+                                                            decode_rows, attn.record, tile->zeros,
+                                                            !(in_query && *in_query));
                 if (lowest < used) {
                     if (!lowest && used == tier.chunks) tile->bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, kv_heads * used * bytes, 0);
                     else for (size_t head = 0; head < kv_heads; ++head)
@@ -2662,6 +2855,7 @@ public:
                 }
                 return tile->bo;
             }
+            if (in_query) *in_query = false;
             const auto* archive = wide_old_ && wide_old_->packed_keys.has_retired() ? &wide_old_->packed_keys : nullptr;
             if (q8) pack_kv_rows_q8(lined, position, rows, first, last, tier.chunks, attn.kv.map<uint8_t*>(), attn.record);
             else if (row_mode) pack_kv_rows(lined, position, rows, first, last, tier.chunks, attn.kv.map<uint16_t*>());
@@ -2671,17 +2865,31 @@ public:
                 attn.kv.sync(XCL_BO_SYNC_BO_TO_DEVICE, used * bytes, head * tier.chunks * bytes);
             return attn.kv;
         };
+        // `in_query`: the tier's lined stream runs, with the row's bias in the query records.
         const auto attend_tile = [&](size_t token, size_t rows, size_t first, size_t last, bool sink, const Tier& tier,
-                                     const xrt::bo& kv, bool fixed = false) {
+                                     const xrt::bo& kv, bool fixed = false, const Tier* in_query = nullptr) {
             const QueryHeader header{static_cast<int32_t>(view.position + token), static_cast<int32_t>(first),
                                      static_cast<int32_t>(last), static_cast<int32_t>(view.window), sink,
                                      0, row_mode ? static_cast<int32_t>(rows) : 0, aligned_chunks_};
             if (q8) {
                 // The codes of a row group are packed once; later tiles of the group rewrite the headers.
                 if (resident_query == token && resident_rows == rows)
-                    pack_query_header_q8(header, fixed, query, mode.stride, mode.rows_per_column);
-                else pack_query_q8(view, token, rows, header, fixed, query, mode.stride, mode.rows_per_column);
+                    pack_query_header_q8(header, fixed, query, mode.stride, mode.rows_per_column, in_query != nullptr);
+                else
+                    pack_query_q8(view, token, rows, header, fixed, query, mode.stride, mode.rows_per_column,
+                                  in_query != nullptr);
                 resident_rows = rows;
+                if (in_query) {
+                    // The row's bias of each head for the tile's chunks, as pack_row_bias writes it into a record.
+                    const size_t used = used_chunks(first, last);
+                    for (size_t head = 0; head < heads; ++head) {
+                        auto* lines = reinterpret_cast<float*>(
+                            query_record(query, head, mode.stride, mode.rows_per_column) + q8_line_at);
+                        for (size_t chunk = 0; chunk < used; ++chunk)
+                            line_bias(lined, view.position + token, token, head, first + chunk * key_rows, last,
+                                      lines + chunk * key_rows);
+                    }
+                }
             } else if (resident_query != token && !shared_end) {
                 pack_query(view, token, rows, header, query, mode.stride, mode.rows_per_column);
             } else {
@@ -2696,7 +2904,8 @@ public:
                     reinterpret_cast<int32_t*>(query_record(query, head, mode.stride, mode.rows_per_column))[5] =
                         static_cast<int32_t>(head % group);
             attn.query.sync(XCL_BO_SYNC_BO_TO_DEVICE, query_size, 0);
-            const auto* partial = dispatch(mode.kernel, tier.insts, tier.count, attn.query, kv, attn.result,
+            const Tier& stream = in_query ? *in_query : tier;
+            const auto* partial = dispatch(mode.kernel, stream.insts, stream.count, attn.query, kv, attn.result,
                                            kv_heads * mode.output_column, "relative attention");
             if (attn.shared)
                 merge_attention_tile<true>(partial, token, rows, out.data(), peaks.data(), masses.data(), q8);
@@ -2749,8 +2958,11 @@ public:
                 const size_t chunks = (last - first + key_rows - 1) / key_rows;
                 const auto& tier = *std::lower_bound(mode.tiers.begin(), mode.tiers.end(), chunks,
                     [](const Tier& t, size_t n) { return t.chunks < n; });
-                const auto& kv = upload_keys(position, rows, first, last, tier);
-                attend_tile(token, rows, first, last, first == first_key, tier, kv);
+                // One decode row of a quantized cache takes the tier's lined stream when the bundle has one.
+                const Tier* lined_tier = q8 && rows == 1 && !lined_off_ ? attn.lined_for(tier.chunks) : nullptr;
+                bool in_query = lined_tier != nullptr;
+                const auto& kv = upload_keys(position, rows, first, last, tier, &in_query);
+                attend_tile(token, rows, first, last, first == first_key, tier, kv, false, in_query ? lined_tier : nullptr);
                 first = last;
             }
         }
@@ -2774,7 +2986,7 @@ public:
         if (failed_) fail("the previous dispatch failed; recreate the projector");
         const size_t cols = down ? expert_width : width;
         const auto& info = file.tensor(tensor);
-        const bool iq4 = info.type == GgufFile::Type::IQ4_NL;
+        const bool iq4 = expert_iq4(info);
         if ((!iq4 && info.type != GgufFile::Type::Q8_0) || info.dims != std::vector<uint64_t>{cols, width, experts} ||
             layer >= layers || expert >= experts)
             fail("unsupported block weight tensor or expert ID for " + tensor);
@@ -2809,7 +3021,7 @@ public:
         if (prefill_bfp_) fail("the bfp16 grouped experts run on the overlapped route only");
         const size_t cols = down ? expert_width : width;
         const auto& info = file.tensor(tensor);
-        const bool iq4 = info.type == GgufFile::Type::IQ4_NL;
+        const bool iq4 = expert_iq4(info);
         if ((!iq4 && info.type != GgufFile::Type::Q8_0) || info.dims != std::vector<uint64_t>{cols, width, experts} ||
             layer >= layers || !counts.front())
             fail("unsupported grouped block tensor or empty batch for " + tensor);
@@ -3266,17 +3478,30 @@ private:
         size_t pair = 0;
         encode(0, *inputs[0]);
         xrt::run flight = begin(*inputs[0], *outputs[0]);
+        auto flight_started = std::chrono::steady_clock::now();
+        // As a kernel of the prefill ELF the next block's launch is started before this one has landed and waits
+        // its turn on the device (overlap_flights_); the two use the two pairs of buffers.
+        const bool ahead = route && queue_ahead_;
         for (size_t base = 0; base < count; base += rows) {
             const bool more = base + rows < count;
             if (more) encode(base + rows, *inputs[pair ^ 1]);
+            xrt::run next;
+            if (more && ahead) next = begin(*inputs[pair ^ 1], *outputs[pair ^ 1]);
+            if (poll_us_) poll_for(flight, &stream, flight_started, true);
             const auto status = flight.wait(timeout_);
             if (status != ERT_CMD_STATE_COMPLETED) {
                 if (status == ERT_CMD_STATE_TIMEOUT) flight.abort();
+                if (next) {
+                    try { next.abort(); } catch (...) {}
+                }
                 fail("dispatch failed for " + prefix + shape.name + " (state " + std::to_string(status) + ")");
             }
             failed_ = false;
             if (route) ElfSets::give(*route, flight);
-            if (more) flight = begin(*inputs[pair ^ 1], *outputs[pair ^ 1]);
+            if (more) {
+                flight = ahead ? std::move(next) : begin(*inputs[pair ^ 1], *outputs[pair ^ 1]);
+                flight_started = std::chrono::steady_clock::now();
+            }
             collect(base, *outputs[pair]);
             pair ^= 1;
         }
@@ -3335,7 +3560,7 @@ private:
             const size_t waves = (count + rows - 1) / rows;
             const auto stage_wave = [&](size_t wave) {
                 auto& lane = lane_at(wave & 1);
-                if (&lane == overlap_flight_ || lane.done) fail("an overlapped dense lane is still in use");
+                if (in_flight(lane) || lane.done) fail("an overlapped dense lane is still in use");
                 const size_t at = wave * rows;
                 pack(at, std::min(rows, count - at), lane.input.map<uint8_t*>(), lane.row_shifts.data());
                 lane.input.sync(XCL_BO_SYNC_BO_TO_DEVICE, input_bytes, 0);
@@ -3410,6 +3635,17 @@ private:
         pack_expert(pool, stream.bytes, stream.stride, file, tensor, iq4, cols, expert, split_scale);
     }
 
+    // The format an expert tensor runs in: IQ4_NL as stored, and Q8_0 (the late layers of the ggml-org file) as
+    // IQ4_NL too, requantized when an expert's plane is first packed (RequantIq4). A decode token then reads half
+    // the bytes for those visits, and their prefill launches are bound by the cores and not by twice the stream.
+    // llama.cpp with those tensors requantized the same way is 0.0004 nats (mean KL over 65 rows after a 1,024-token
+    // prefix; the same top token on all) from itself with the file's weights.
+    // Test-only: INKLING2_TEST_Q8_EXPERTS=1 keeps the Q8_0 planes.
+    bool expert_iq4(const GgufFile::TensorInfo& info) const {
+        return info.type == GgufFile::Type::IQ4_NL || (requant_q8_experts_ && info.type == GgufFile::Type::Q8_0);
+    }
+    const bool requant_q8_experts_ = std::getenv("INKLING2_TEST_Q8_EXPERTS") == nullptr;
+
     // Every stream that reads a pool uses the same stride, so the first one to pack an expert sizes the pool.
     void pack_expert(Pool& pool, size_t packed_bytes, size_t stride, const GgufFile& file, const std::string& tensor,
                      bool iq4, size_t cols, size_t expert, bool split_scale) {
@@ -3417,16 +3653,29 @@ private:
         if (pool.packed[expert]) return;
         size_t bytes = 0;
         const auto* src = file.raw(tensor, &bytes);
-        const size_t plane_bytes = block_layout::weight_bytes(iq4, width, cols);
-        if (bytes != experts * plane_bytes) fail("unexpected compact expert weight size for " + tensor);
+        const bool stored_iq4 = file.tensor(tensor).type == GgufFile::Type::IQ4_NL;
+        const size_t stored_bytes = block_layout::weight_bytes(stored_iq4, width, cols);
+        if (bytes != experts * stored_bytes || (stored_iq4 && !iq4))
+            fail("unexpected compact expert weight size for " + tensor);
+        const uint8_t* plane = src + expert * stored_bytes;
+        std::vector<uint8_t> requantized;
+        if (iq4 && !stored_iq4) {
+            static const RequantIq4 requant;
+            const size_t blocks = cols / block_layout::tile_k;
+            requantized.resize(block_layout::weight_bytes(true, width, cols));
+#pragma omp parallel for schedule(static)
+            for (long long r = 0; r < static_cast<long long>(width); ++r)
+                requant.row(plane + static_cast<size_t>(r) * blocks * 34, blocks,
+                            requantized.data() + static_cast<size_t>(r) * blocks * 18);
+            plane = requantized.data();
+        }
         if (!pool.bo) pool.bo = xrt::ext::bo(device_, padded_bo(experts * stride));
         const size_t offset = expert * stride;
-        block_layout::pack_weights(src + expert * plane_bytes, iq4, width, cols, pool.bo.map<uint8_t*>() + offset,
+        block_layout::pack_weights(plane, iq4, width, cols, pool.bo.map<uint8_t*>() + offset,
                                    split_scale, paired_gate_up_ && cols == width);
         pool.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, packed_bytes, offset);
         if (prefill_int_sums_)
-            pool.shift[expert] = static_cast<int16_t>(
-                block_layout::scale_shift(src + expert * plane_bytes, iq4, width, cols));
+            pool.shift[expert] = static_cast<int16_t>(block_layout::scale_shift(plane, iq4, width, cols));
         pool.packed.set(expert);
     }
 
@@ -3446,7 +3695,7 @@ private:
         if (failed_) fail("the previous dispatch failed; recreate the projector");
         const auto& up_info = gate_up_file.tensor(gate_up);
         const auto& down_info = down_file.tensor(down);
-        const bool iq4 = up_info.type == GgufFile::Type::IQ4_NL;
+        const bool iq4 = expert_iq4(up_info);
         if (down_info.type != up_info.type) return false;
         if ((!iq4 && up_info.type != GgufFile::Type::Q8_0) || layer >= layers ||
             up_info.dims != std::vector<uint64_t>{width, width, experts} ||
@@ -3659,11 +3908,14 @@ private:
         xrt::bo flying_output;
         // The route of the launch in flight (its run goes back to it when it lands) and of the next.
         ElfSets::Route* flying_route = nullptr;
+        const void* flying_key = nullptr;
+        std::chrono::steady_clock::time_point flying_started;
         ElfSets::Route* route = near_route();
         // The set's configure kernel runs on the device while the host packs the first block.
         if (route) elf_->enter(route->set, timeout_);
         // Waits for the launch in flight and returns its tile; the caller merges it after starting the next one.
         const auto land = [&]() -> const float* {
+            if (poll_us_) poll_for(run, flying_key, flying_started, true);
             const auto landed_state = run.wait(timeout_);
             if (landed_state != ERT_CMD_STATE_COMPLETED) {
                 if (landed_state == ERT_CMD_STATE_TIMEOUT) run.abort();
@@ -3713,8 +3965,11 @@ private:
             attention.pack_query(view, attention.chunks - stream.chunks);
             attention.set_meta(view, start, std::max(start, 0L));
             attention.pack_kv(view, start, std::max(start, 0L), true, stream.chunks);
-            const float* landed = flying ? land() : nullptr;
             route = near_route(stream.chunks);
+            // As kernels of the prefill ELF this launch is started before the one in flight has landed and waits
+            // its turn on the device (overlap_flights_); the two use the two sets of buffers.
+            const bool ahead = flying && route && flying_route && queue_ahead_;
+            const float* landed = flying && !ahead ? land() : nullptr;
             if (route) elf_->enter(route->set, timeout_);
             else leave_elf();
             xrt::run next = route ? ElfSets::take(*route) : xrt::run(attention.kernel);
@@ -3728,13 +3983,25 @@ private:
             next.set_arg(base + 1, attention.kv);
             next.set_arg(base + 2, table);
             next.set_arg(base + 3, attention.output);
+            const xrt::bo output = attention.output;
             failed_ = true;
             next.start();
+            if (ahead) {
+                try {
+                    landed = land();
+                } catch (...) {
+                    try { next.abort(); } catch (...) {}
+                    throw;
+                }
+                failed_ = true;
+            }
+            flying_started = std::chrono::steady_clock::now();
+            flying_key = stream.insts.map<const void*>();
             // The launch that landed is merged while this one runs.
             if (landed) finish(landed, std::move(flying));
             run = next;
             flying_route = route;
-            flying_output = attention.output;
+            flying_output = output;
             flying = std::move(block);
         }
         if (flying) finish(land(), std::move(flying));
@@ -3906,7 +4173,7 @@ private:
             waiting_work_ = nullptr;
             work();
         }
-        if (poll_us_) poll_for(run, instruction, started);
+        if (poll_us_) poll_for(run, instruction.map<const void*>(), started);
         const auto state = run.wait(timeout_);
         if (state != ERT_CMD_STATE_COMPLETED) {
             if (state == ERT_CMD_STATE_TIMEOUT) run.abort();
@@ -3980,8 +4247,12 @@ private:
     // A stream's usual launch time in microseconds, by its instruction buffer.
     std::vector<std::pair<const void*, float>> usual_us_;
 
-    void poll_for(const xrt::run& run, const xrt::bo& instruction, std::chrono::steady_clock::time_point started) {
-        const void* key = instruction.map<const void*>();
+    // `key` names the stream (its usual duration is kept by it). `team`: the host's team of threads polls along
+    // from team_lead_us before the launch is due, so that the loops that follow the launch start on cores that are
+    // awake (prefill blocks; see team_lead_us). `steady` false: the stream's launches differ in length (the expert
+    // legs, whose slots empty through a visit), so there is no nap and the thread polls from the start.
+    void poll_for(const xrt::run& run, const void* key, std::chrono::steady_clock::time_point started,
+                  bool team = false, bool steady = true) {
         auto entry = std::find_if(usual_us_.begin(), usual_us_.end(), [key](const auto& e) { return e.first == key; });
         if (entry == usual_us_.end()) {
             usual_us_.emplace_back(key, 0.0f);
@@ -3991,24 +4262,69 @@ private:
             return std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - started).count();
         };
         const float margin = static_cast<float>(poll_us_);
-        const float nap = entry->second - margin - elapsed();
-        if (nap > 50.0f) std::this_thread::sleep_for(std::chrono::microseconds(static_cast<long>(nap)));
-        // Poll up to the usual time and the margin again; a launch that takes longer falls back to the wait.
-        const float until = std::max(entry->second, margin) + margin;
-        for (;;) {
-            const auto state = run.state();
-            if (state != ERT_CMD_STATE_NEW && state != ERT_CMD_STATE_QUEUED && state != ERT_CMD_STATE_RUNNING &&
-                state != ERT_CMD_STATE_SUBMITTED) {
-                const float took = elapsed();
-                entry->second = entry->second ? 0.875f * entry->second + 0.125f * took : took;
-                return;
-            }
-            if (elapsed() > until) break;
-            for (int i = 0; i < 8; ++i) _mm_pause();
+#ifdef _OPENMP
+        team = team && team_lead_us > 0 && !omp_in_parallel() && omp_get_max_threads() > 1;
+#else
+        team = false;
+#endif
+        const float lead = team ? std::max(margin, team_lead_us) : margin;
+        if (steady) {
+            const float nap = entry->second - lead - elapsed();
+            if (nap > 50.0f) std::this_thread::sleep_for(std::chrono::microseconds(static_cast<long>(nap)));
         }
-        // Late: the next launches of this stream start polling later.
-        entry->second = std::max(entry->second, elapsed());
+        // Poll up to the usual time and the margin again; a launch that takes longer falls back to the wait.
+        const float until = steady ? std::max(entry->second, margin) + margin : unsteady_poll_us;
+        const auto poll = [&] {
+            // A launch that had landed before the first look says only that it took no longer than that: it may
+            // shorten the next nap (the nap was too long) and never lengthens it (the host was busy past its end).
+            bool seen_flying = false;
+            for (;;) {
+                const auto state = run.state();
+                if (state != ERT_CMD_STATE_NEW && state != ERT_CMD_STATE_QUEUED && state != ERT_CMD_STATE_RUNNING &&
+                    state != ERT_CMD_STATE_SUBMITTED) {
+                    const float took = elapsed();
+                    if (seen_flying || took < entry->second)
+                        entry->second = entry->second ? 0.875f * entry->second + 0.125f * took : took;
+                    return;
+                }
+                seen_flying = true;
+                if (elapsed() > until) break;
+                for (int i = 0; i < 8; ++i) _mm_pause();
+            }
+            // Late: the next launches of this stream start polling later.
+            entry->second = std::max(entry->second, elapsed());
+        };
+        if (!team) {
+            poll();
+            return;
+        }
+#ifdef _OPENMP
+        std::atomic<bool> over{false};
+#pragma omp parallel
+        {
+            if (omp_get_thread_num() == 0) {
+                poll();
+                over.store(true, std::memory_order_release);
+            } else {
+                while (!over.load(std::memory_order_acquire)) _mm_pause();
+            }
+        }
+#endif
     }
+
+    // Test-only, 0 (off) unless INKLING2_TEST_TEAM_LEAD_US=<microseconds> is set. A prefill block's launch is
+    // followed by loops over its rows on every thread, and with OMP_WAIT_POLICY=PASSIVE (what Phlegm sets) the
+    // team sleeps through the launch: its cores then leave an idle state first (up to 350 us for the deepest one
+    // of a Ryzen AI Max) and the loop starts late. Waking the team this long before the launch is due costs each
+    // thread that long a spin for a launch. The region that keeps the team awake ends only when every thread has
+    // run, so with the machine oversubscribed it stalls the launch thread (a 1K prefill 30 s against 9.5): not a
+    // default without a guard for that.
+    static inline const float team_lead_us = [] {
+        const char* text = std::getenv("INKLING2_TEST_TEAM_LEAD_US");
+        return text ? std::max(0.0f, static_cast<float>(std::atof(text))) : 0.0f;
+    }();
+    // How long a launch of no steady length is polled before the blocking wait.
+    static constexpr float unsteady_poll_us = 3000.0f;
     xrt::device device_;
     xrt::hw_context context_;
     xrt::kernel kernel_;
@@ -4077,8 +4393,6 @@ private:
     std::chrono::milliseconds timeout_;
     // The prefill streams in one hardware context, when the bundle has the ELF (manifest prefill_elf).
     std::unique_ptr<ElfSets> elf_;
-    // The ELF kernel of the overlapped launch in flight, whose run goes back to it in settle().
-    ElfSets::Route* overlap_route_ = nullptr;
     std::map<std::pair<const void*, size_t>, xrt::bo> planes_;
     bool failed_ = false;
     bool aligned_chunks_ = false;
@@ -4090,6 +4404,8 @@ private:
     const bool resident_kv_off_ = std::getenv("INKLING2_TEST_NO_RESIDENT_KV") != nullptr;
     // Test-only: INKLING2_TEST_NO_STATIC_KV keeps every chunk in the ordinary tiles.
     const bool static_kv_off_ = std::getenv("INKLING2_TEST_NO_STATIC_KV") != nullptr;
+    // Test-only: INKLING2_TEST_NO_LINED_ATTENTION=1 keeps a decode row's bias in the chunk records.
+    const bool lined_off_ = std::getenv("INKLING2_TEST_NO_LINED_ATTENTION") != nullptr;
     const size_t resident_kv_budget_ = [] {
         const char* value = std::getenv("INKLING2_RESIDENT_KV_MIB");
         return (value ? std::strtoull(value, nullptr, 10) : 8192ull) << 20;
@@ -4181,15 +4497,19 @@ private:
     }
 
     void launch(OverlapLane& lane) {
-        if (overlap_flight_) fail("an overlapped launch is already in flight");
-        if (!lane.staged || lane.done) fail("an overlapped lane is not ready to launch");
+        const bool kernel = lane.route && lane.patch && !lane.fused;
+        // A second launch waits its turn on the device only as an ELF kernel behind an ELF kernel (see
+        // overlap_flights_).
+        if (!overlap_flights_.empty() &&
+            !(queue_ahead_ && kernel && overlap_flights_.size() == 1 && overlap_flights_.back().route))
+            fail("an overlapped launch is already in flight");
+        if (!lane.staged || lane.done || in_flight(lane)) fail("an overlapped lane is not ready to launch");
         xrt::run next;
         if (lane.route && lane.patch && !lane.fused) {
             // The ELF kernel of an expert leg: each slot's plane of the pool as an argument, then the operand
             // and the sums.
             elf_->enter(lane.route->set, timeout_);
             next = ElfSets::take(*lane.route);
-            overlap_route_ = lane.route;
             for (size_t slot = 0; slot < slots; ++slot)
                 next.set_arg(static_cast<int>(slot), plane(*lane.weights, lane.ids[slot], lane.patch->stride));
             next.set_arg(static_cast<int>(slots), lane.input);
@@ -4214,31 +4534,48 @@ private:
             next.set_arg(lane.down_weights ? 6 : 5, lane.output);
         }
         lane.staged = false;
-        overlap_run_ = std::move(next);
-        overlap_flight_ = &lane;
+        overlap_flights_.push_back({&lane, std::move(next), kernel ? lane.route : nullptr});
         failed_ = true;
-        overlap_run_.start();
+        overlap_flights_.back().run.start();
         failed_ = false;
     }
 
-    // Wait for the launch in flight. A second queued launch gave different bits from run to run
-    // in the block GEMM route (OPEN-PREFILL-BATCH), so this route never queues one.
+    // Wait for the oldest launch in flight.
     void settle() {
-        if (!overlap_flight_) return;
-        auto& lane = *overlap_flight_;
+        if (overlap_flights_.empty()) return;
+        Flight flight = std::move(overlap_flights_.front());
+        overlap_flights_.pop_front();
+        auto& lane = *flight.lane;
         failed_ = true;
-        const auto state = overlap_run_.wait(timeout_);
+        // An expert leg's launches shorten through a visit, so the thread polls from here.
+        if (poll_us_) poll_for(flight.run, &lane, std::chrono::steady_clock::now(), false, false);
+        const auto state = flight.run.wait(timeout_);
         if (state != ERT_CMD_STATE_COMPLETED) {
-            if (state == ERT_CMD_STATE_TIMEOUT) overlap_run_.abort();
-            overlap_flight_ = nullptr;
-            overlap_route_ = nullptr;
+            if (state == ERT_CMD_STATE_TIMEOUT) flight.run.abort();
+            abort_flights();
             fail("dispatch failed for " + lane.tensor + " (state " + std::to_string(state) + ")");
         }
-        overlap_flight_ = nullptr;
-        if (overlap_route_) ElfSets::give(*overlap_route_, overlap_run_);
-        overlap_route_ = nullptr;
+        if (flight.route) ElfSets::give(*flight.route, flight.run);
         failed_ = false;
         lane.done = lane.fresh = true;
+    }
+
+    void settle_all() {
+        while (!overlap_flights_.empty()) settle();
+    }
+
+    // The launches still queued are given up after a failure.
+    void abort_flights() noexcept {
+        for (auto& flight : overlap_flights_) {
+            try { flight.run.abort(); } catch (...) {}
+        }
+        overlap_flights_.clear();
+    }
+
+    bool in_flight(const OverlapLane& lane) const {
+        for (const auto& flight : overlap_flights_)
+            if (flight.lane == &lane) return true;
+        return false;
     }
 
     void read_back(OverlapLane& lane) {
@@ -4249,7 +4586,7 @@ private:
     }
 
     const float* fetch(OverlapLane& lane) {
-        if (&lane == overlap_flight_ || !lane.done) fail("an overlapped result is not ready");
+        if (in_flight(lane) || !lane.done) fail("an overlapped result is not ready");
         read_back(lane);
         const auto* result = lane.output.map<const float*>();
         // Integer sums have no non-finite pattern. A bfp16 launch is checked row by row as it is unpacked.
@@ -4263,17 +4600,14 @@ private:
     }
 
     void release_lanes() noexcept {
-        if (overlap_flight_) {
+        if (!overlap_flights_.empty()) {
             const bool previously_failed = failed_;
             try {
-                settle();
+                settle_all();
                 failed_ = previously_failed;
             } catch (...) {
                 failed_ = true;
-                if (overlap_flight_) {
-                    try { overlap_run_.abort(); } catch (...) {}
-                    overlap_flight_ = nullptr;
-                }
+                abort_flights();
             }
         }
         for (auto& lane : lanes_) lane.staged = lane.done = lane.fresh = false;
@@ -4281,8 +4615,20 @@ private:
 
     // Lanes 0 and 1 serve gate/up and dense waves. Lanes 2 and 3 serve down.
     std::array<OverlapLane, 4> lanes_;
-    xrt::run overlap_run_;
-    OverlapLane* overlap_flight_ = nullptr;
+    // The overlapped launches on the device, oldest first: one, or two when both are kernels of the prefill ELF.
+    // Its context runs its commands in order, and a kernel's control code and buffers are its own, so the second
+    // starts when the first ends and not a round trip to the host later (about 60 us of an idle device a launch,
+    // and a 1K prompt has some 2,300). A stream of an xclbin context is patched between launches, and a second
+    // queued launch gave different bits from run to run in the block GEMM route (OPEN-PREFILL-BATCH), so those
+    // stay one at a time.
+    // Test-only: INKLING2_TEST_NO_QUEUE_AHEAD=1 keeps one launch at a time everywhere.
+    struct Flight {
+        OverlapLane* lane;
+        xrt::run run;
+        ElfSets::Route* route;
+    };
+    std::deque<Flight> overlap_flights_;
+    const bool queue_ahead_ = std::getenv("INKLING2_TEST_NO_QUEUE_AHEAD") == nullptr;
 };
 
 }  // namespace

@@ -19,6 +19,9 @@ HERE = Path(__file__).resolve().parent
 DESIGNS = HERE / "designs"
 # 36 covers a decode or verify window (1,024 keys plus up to 8 rows, chunk-aligned) without padding to 64.
 ATTENTION_CHUNKS = (1, 4, 16, 32, 36, 64, 128)
+# Tiers also built for one decode row with its bias in the query records (shared_decode.py `lined`; a record holds
+# the lines of 55 chunks): a decode step's window is 33 chunks at most.
+LINED_ATTENTION_CHUNKS = (1, 4, 16, 32, 36)
 SPECIALIZATION_PREFIXES = ("INKLING2_", "LMHEAD_", "AF_", "GB_")
 
 
@@ -72,6 +75,10 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
             yield "singleton-static-attention", "inkling2/shared_decode.py", dict(
                 INKLING2_SHARED_SINGLETON=1, INKLING2_SHARED_FORMAT="q8", INKLING2_SHARED_K=0,
                 INKLING2_SHARED_CHUNKS=static_kv_chunks(*KV_FORMATS[kv_format]), INKLING2_SHARED_STATIC=1)
+            for chunks in LINED_ATTENTION_CHUNKS:
+                yield f"singleton-lined-attention-{chunks}", "inkling2/shared_decode.py", dict(
+                    INKLING2_SHARED_SINGLETON=1, INKLING2_SHARED_FORMAT="q8", INKLING2_SHARED_K=0,
+                    INKLING2_SHARED_CHUNKS=chunks, INKLING2_SHARED_LINED=1)
         # The screening head in this image (half the padded vocabulary a launch), so that decode stays in its context.
         if head_screen:
             yield "singleton-head", "inkling2/shared_decode.py", dict(
