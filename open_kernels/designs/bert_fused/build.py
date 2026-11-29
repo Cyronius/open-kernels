@@ -17,6 +17,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--layers', type=int, default=6)
     p.add_argument('--slots', type=int, default=1, help='256-token slots a dispatch; 2 builds bert_slots.py (512 tokens)')
+    p.add_argument('--wide', action='store_true', help='build bert_wide.py: width 768, 128 tokens a dispatch')
     p.add_argument('--stub', default='', help="'all', or comma-separated kernels (pre,step,out) that return immediately")
     p.add_argument('--bdepth', type=int, choices=(1, 2, 3), default=2, help='Broadcast FIFO depth')
     p.add_argument('--defs', default='', help='Comma-separated kernel macros')
@@ -31,14 +32,16 @@ def main():
     import aie.iron as iron
     from aie.iron.device import from_name
     iron.set_current_device(from_name('npu2', n_cols=8))
-    if a.slots > 1:
+    if a.wide:
+        import bert_wide as d
+    elif a.slots > 1:
         import bert_slots as d
     else:
         import bert_design as d
     # Keep failed compiler products for diagnosing the 16 KiB core budget.
     import aie.utils.compile.jit.compilabledesign as compiler_module
     compiler_module._cleanup_failed_compilation = lambda path: None
-    tag = ((f'S{a.slots}_' if a.slots > 1 else '') + f'L{a.layers}_d{a.bdepth}' + ''.join('_' + m.replace('=', '').lower() for m in a.defs.split(',') if m)
+    tag = (('W768_' if a.wide else f'S{a.slots}_' if a.slots > 1 else '') + f'L{a.layers}_d{a.bdepth}' + ''.join('_' + m.replace('=', '').lower() for m in a.defs.split(',') if m)
            + (f"_stub-{a.stub.replace(',', '+')}" if a.stub else ''))
     out = ROOT / ('build' if tag == 'L6_d2' else f'build_{tag}')
     out.mkdir(exist_ok=True)
@@ -51,9 +54,10 @@ def main():
     sections = subprocess.check_output([str(size_tool), '-A', str(work / 'elfs_main_core_0_2/elfs_main_core_0_2.elf')], text=True)
     size = {name: int(value) for name, value in re.findall(r'^\.(text|data|bss|rodata\S*)\s+(\d+)', sections, re.MULTILINE)}
     report = {'tag': tag, 'stub': a.stub, 'broadcast_depth': a.bdepth, 'defs': [m for m in a.defs.split(',') if m],
-              'layers': a.layers, 'slots': a.slots, 'tokens': 256 * a.slots, 'cores': 32, 'element_bytes': d.ESZ,
+              'layers': a.layers, 'slots': a.slots, 'width': 768 if a.wide else 384,
+              'tokens': 128 if a.wide else 256 * a.slots, 'cores': 16 if a.wide else 32, 'element_bytes': d.ESZ,
               'elements_per_layer': d.ELEMS, 'weight_bytes': (1 + a.layers * d.ELEMS) * d.ESZ,
-              'kv_bytes': 12 * a.slots * 8 * 4096, 'out_bytes': 2 * d.NC * d.NR * d.OSZ,
+              'kv_bytes': 12 * a.slots * 8 * 4096, 'out_bytes': 2 * 32 * 6912,
               'x_bytes': 256 * 384 * 4 if a.slots == 1 else a.slots * d.NC * d.NR * d.CORE,
               'program_text_bytes': size.get('text'), 'sections': size, 'stack_bytes_per_core': d.STACK,
               'mlir_aie': importlib.metadata.version('mlir_aie'), 'llvm_aie': importlib.metadata.version('llvm-aie'),

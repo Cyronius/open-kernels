@@ -45,7 +45,7 @@ def main():
     publisher = cases['publisher'][:len(ids)] if full and 'publisher' in cases.files else None
     report = {'build': npu.meta['tag'], 'layers': layers, 'texts': len(ids)}
 
-    single = np.zeros((len(ids), 384), np.float32)
+    single = np.zeros((len(ids), npu.model.g.d), np.float32)
     times = []
     for n, text in enumerate(ids):
         single[n] = npu.encode([text], cls)[0][0]

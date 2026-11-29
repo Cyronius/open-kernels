@@ -8,8 +8,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT.parent.parent / 'harness'))
-from bert_ref import (ELEMENT, TOKENS, Model, layout, pack_slot_states, pack_states, pool, slot_control,  # noqa: E402
-                      unpack_out, unpack_slot_states)
+from bert_ref import (ELEMENT, Model, layout, pack_slot_states, pack_states, pool, slot_control,  # noqa: E402
+                      unpack_out, unpack_slot_states, unpack_wide_out)
 
 
 class BertNpu:
@@ -55,7 +55,8 @@ class BertNpu:
         if state != self.completed:
             raise RuntimeError(f'incomplete dispatch: {state}')
         if self.slots == 1:
-            return unpack_out(self.out.read(np.uint8)).copy()
+            unpack = unpack_wide_out if self.meta.get('width') == 768 else unpack_out
+            return unpack(self.out.read(np.uint8)).copy()
         return unpack_slot_states(self.x.read(np.uint8)).copy()
 
     def encode(self, texts, cls=False):

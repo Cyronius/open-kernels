@@ -60,7 +60,8 @@ def test_weight_packet_layout():
     scale = R.bf16(rng.uniform(0.001, 0.01, 384).astype(np.float32))
     bias = rng.standard_normal(384).astype(np.float32)
     packets = R.Model.weight_packets(codes, scale, bias)
-    assert packets.shape == (48, 4096)
+    assert packets.shape == (48, 1, 4096)
+    packets = packets[:, 0]
     for p, kb, k, n in ((0, 0, 0, 0), (5, 47, 7, 7), (47, 13, 2, 6)):
         assert packets[p, kb * 64 + k * 8 + n].view(np.int8) == codes[8 * p + n, 8 * kb + k]
     assert np.array_equal(packets[9, 3072:3328].view(np.float32).reshape(8, 8), np.tile(bias[72:80], (8, 1)))
@@ -102,3 +103,28 @@ def test_states_layout_round_trip():
     out = np.zeros((2, 32, R.OUT // 4), np.float32)
     out[:, :, :1536] = x.reshape(32, 2, 4, R.D).transpose(1, 0, 2, 3).reshape(2, 32, 1536)
     assert np.array_equal(R.unpack_out(out.tobytes()), x)
+
+
+def test_wide_weight_packet_is_an_element_pair():
+    rng = np.random.default_rng(4)
+    codes = rng.integers(-127, 128, (768, 768)).astype(np.int8)
+    scale = R.bf16(rng.uniform(0.001, 0.01, 768).astype(np.float32))
+    bias = rng.standard_normal(768).astype(np.float32)
+    packets = R.Model.weight_packets(codes, scale, bias)
+    assert packets.shape == (96, 2, 4096)
+    for p, kb, k, n in ((0, 0, 0, 0), (7, 63, 7, 7), (95, 64, 0, 3), (40, 95, 5, 6)):
+        element, at = (0, kb * 64) if kb < 64 else (1, (kb - 64) * 64)
+        assert packets[p, element, at + k * 8 + n].view(np.int8) == codes[8 * p + n, 8 * kb + k]
+    assert np.array_equal(packets[9, 1, 3072:3328].view(np.float32).reshape(8, 8), np.tile(bias[72:80], (8, 1)))
+    assert np.array_equal(packets[9, 1, 3328:3456].view(np.uint16).reshape(8, 8), np.tile(R.bf16_bits(scale[72:80]), (8, 1)))
+    assert not packets[:, 1, 2048:3072].any() and not packets[:, 1, 3456:].any()
+
+
+def test_wide_states_layout_round_trip():
+    g = R.WIDE
+    x = np.arange(g.tokens * g.d, dtype=np.float32).reshape(g.tokens, g.d)
+    cores = R.pack_states(x).reshape(g.cores, -1).view(np.uint8)
+    out = np.zeros((2, g.cores, g.out), np.uint8)
+    out[0] = cores[:, :g.out]
+    out[1, :, :cores.shape[1] - g.out] = cores[:, g.out:]
+    assert np.array_equal(R.unpack_wide_out(out.tobytes()), x)

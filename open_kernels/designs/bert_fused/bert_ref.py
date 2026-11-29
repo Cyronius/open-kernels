@@ -4,10 +4,25 @@ from pathlib import Path
 import numpy as np
 
 F32 = np.float32
-D, HEADS, DH, FFN = 384, 12, 32, 1536
-TOKENS, CORES, ROWS = 256, 32, 8
+ROWS = 8                        # token rows a core
 PACKET, ELEMENT = 4096, 8192
-OUT = 12 * 576                 # a core's output packet (bert_design.OSZ)
+
+
+class Geometry:
+    """A model width's graph: 384 on 32 cores (bert_design.py), or 768 on 16 cores (bert_wide.py)."""
+
+    def __init__(self, d, heads, cores):
+        self.d, self.heads, self.dh, self.ffn, self.cores = d, heads, d // heads, 4 * d, cores
+        self.tokens = ROWS * cores          # tokens of a dispatch (of a slot in bert_slots.py)
+        self.head_bytes = 18 * self.dh      # a head's K, V and their exponents in a core's output packet
+        self.out = 12 * self.head_bytes     # a core's output packet
+        self.wide = d > 384
+
+
+NARROW, WIDE = Geometry(384, 12, 32), Geometry(768, 12, 16)
+D, HEADS, FFN, TOKENS, OUT = NARROW.d, NARROW.heads, NARROW.ffn, NARROW.tokens, NARROW.out
+GROUPS = 4                      # FFN groups: a group's up channels equal the width
+PROJECTIONS = ('q', 'k', 'v', 'o') + tuple(f'{n}{g}' for g in range(GROUPS) for n in ('up', 'down'))
 
 GGUF_TOP = {
     'token_embd.weight': 'word', 'position_embd.weight': 'position', 'token_types.weight': 'type',
@@ -56,7 +71,7 @@ def quantize_rows(w):
 
 
 def quant16(v):
-    """bert_fused.h quant: per token (row) hi and lo digits [T, D] and the scale exponent e [T]."""
+    """The kernels' quant: per token (row) hi and lo digits [T, D] and the scale exponent e [T]."""
     v = np.asarray(v, F32)
     bits = np.maximum(np.abs(v).max(1).view(np.int32), 0x3727c5ac)
     e = (bits >> 23) - 141 + ((bits & 0x7fffff) > 0x7e0000)
@@ -73,12 +88,8 @@ def gelu_pieces():
     return np.asarray(slopes, F32), np.asarray(offsets, F32)
 
 
-GROUPS = FFN // D
-PROJECTIONS = ('q', 'k', 'v', 'o') + tuple(f'{n}{g}' for g in range(GROUPS) for n in ('up', 'down'))
-
-
 class Linear:
-    """A [384, 384] projection: int8 codes, a bf16 scale per output row, an fp32 bias."""
+    """A square projection: int8 codes, a bf16 scale per output row, an fp32 bias."""
 
     def __init__(self, codes, scale, bias):
         self.codes, self.scale, self.bias = codes, scale, np.asarray(bias, F32)
@@ -88,7 +99,7 @@ class Linear:
         return cls(*quantize_rows(weight), bias)
 
     def __call__(self, hi, lo, e):
-        """The projection of quant16's codes, [T, N] fp32 (bert_fused.h project)."""
+        """The projection of quant16's codes, [T, N] fp32 (the kernels' project)."""
         w = self.codes.astype(np.float64).T        # float64 holds these integer sums exactly
         ah, al = hi.astype(np.float64) @ w, lo.astype(np.float64) @ w
         assert max(np.abs(ah).max(), np.abs(al).max()) < 1 << 22
@@ -104,7 +115,7 @@ class Model:
         """tensors: fp32 arrays by name ('word', 'norm.weight', '0.q.weight', ...) or load()'s quantized ones."""
         self.t = t = dict(tensors)
         self.layers = 1 + max(int(k.split('.')[0]) for k in t if k[0].isdigit())
-        assert t['word'].shape[1] == D
+        self.g = g = {384: NARROW, 768: WIDE}[t['word'].shape[1]]
         self.lin = []
         for i in range(self.layers):
             if f'{i}.q.codes' in t:
@@ -113,12 +124,12 @@ class Model:
                 row = {n: Linear.quantize(t.pop(f'{i}.{n}.weight'), t.pop(f'{i}.{n}.bias')) for n in ('q', 'k', 'v', 'o')}
                 up, down = t.pop(f'{i}.up.weight'), t.pop(f'{i}.down.weight')
                 up_bias, down_bias = t.pop(f'{i}.up.bias'), t.pop(f'{i}.down.bias')
-                assert up.shape == (FFN, D) and down.shape == (D, FFN)
-                for g in range(GROUPS):
-                    # An FFN group: 384 up channels and their down columns, with row scales of their own.
-                    part = slice(g * D, (g + 1) * D)
-                    row[f'up{g}'] = Linear.quantize(up[part], up_bias[part])
-                    row[f'down{g}'] = Linear.quantize(down[:, part], down_bias if g == 0 else np.zeros(D, F32))
+                assert up.shape == (g.ffn, g.d) and down.shape == (g.d, g.ffn)
+                for n in range(GROUPS):
+                    # An FFN group: as many up channels as the width, and their down columns with row scales of their own.
+                    part = slice(n * g.d, (n + 1) * g.d)
+                    row[f'up{n}'] = Linear.quantize(up[part], up_bias[part])
+                    row[f'down{n}'] = Linear.quantize(down[:, part], down_bias if n == 0 else np.zeros(g.d, F32))
             self.lin.append(row)
         self.gelu = gelu_pieces()
 
@@ -159,30 +170,49 @@ class Model:
 
     @staticmethod
     def parameter_packet(weight, bias):
-        """A LayerNorm packet: gamma as bf16 hi and lo halves at bytes 0 and 768, beta fp32 at 2048."""
+        """A width-384 LayerNorm packet: gamma as bf16 hi and lo halves at bytes 0 and 768, beta fp32 at 2048."""
         g = np.asarray(weight, F32)
         gh = bf16_bits(g)
         gl = bf16_bits(g - (gh.astype(np.uint32) << 16).view(F32))
         p = np.zeros(PACKET // 4, F32)
-        p[512:512 + D] = bias
+        p[512:512 + len(g)] = bias
         u = p.view(np.uint16)
-        u[:D], u[D:2 * D] = gh, gl
+        u[:len(g)], u[len(g):2 * len(g)] = gh, gl
         return p.view(np.uint8)
 
     @staticmethod
+    def wide_parameter_pair(weight, bias):
+        """A wide LayerNorm pair: gamma hi and lo (bf16, lo at word D) in one element, beta fp32 in the other."""
+        g = np.asarray(weight, F32)
+        gh = bf16_bits(g)
+        gl = bf16_bits(g - (gh.astype(np.uint32) << 16).view(F32))
+        pair = np.zeros((2, PACKET), np.uint8)
+        pair[0].view(np.uint16)[:2 * len(g)] = np.concatenate([gh, gl])
+        pair[1].view(F32)[:len(g)] = bias
+        return pair
+
+    @staticmethod
     def weight_packets(codes, scale, bias):
-        """48 packets of a [384, 384] projection, 8 output channels each (README.md, Weight packet)."""
-        assert codes.shape == (D, D)
-        out = np.zeros((D // 8, PACKET), np.uint8)
-        out[:, :3072] = codes.reshape(D // 8, 8, D // 8, 8).transpose(0, 2, 3, 1).reshape(D // 8, 3072).view(np.uint8)
-        out[:, 3072:3328] = np.tile(np.asarray(bias, F32).reshape(D // 8, 1, 8), (1, 8, 1)).reshape(D // 8, 64).view(np.uint8)
-        out[:, 3328:3456] = np.tile(bf16_bits(scale).reshape(D // 8, 1, 8), (1, 8, 1)).reshape(D // 8, 64).view(np.uint8)
+        """A projection's packets of 8 output channels (README.md, Weight packet): one element each at width 384,
+        an element pair at width 768 (K blocks 0 to 63, then the rest with the bias and scale)."""
+        d = codes.shape[1]
+        assert codes.shape == (d, d)
+        blocks = codes.reshape(d // 8, 8, d // 8, 8).transpose(0, 2, 3, 1).reshape(d // 8, d * 8).view(np.uint8)
+        wide = d > 384
+        out = np.zeros((d // 8, 2 if wide else 1, PACKET), np.uint8)
+        out[:, 0, :min(d * 8, PACKET)] = blocks[:, :PACKET]
+        out[:, -1, :d * 8 - PACKET if wide else 0] = blocks[:, PACKET:] if wide else 0
+        out[:, -1, 3072:3328] = np.tile(np.asarray(bias, F32).reshape(d // 8, 1, 8), (1, 8, 1)).reshape(d // 8, 64).view(np.uint8)
+        out[:, -1, 3328:3456] = np.tile(bf16_bits(scale).reshape(d // 8, 1, 8), (1, 8, 1)).reshape(d // 8, 64).view(np.uint8)
         return out
 
     def weight_stream(self):
-        """The input LayerNorm's element, then 290 elements a layer in the order bf_step consumes them."""
-        pad = np.zeros(PACKET, np.uint8)
-        norm = lambda name: [self.parameter_packet(self.t[name + '.weight'], self.t[name + '.bias']), pad]
+        """The input LayerNorm's element pair, then a layer's pairs in the order the step kernel consumes them."""
+        if self.g.wide:
+            norm = lambda name: [self.wide_parameter_pair(self.t[name + '.weight'], self.t[name + '.bias'])]
+        else:
+            pad = np.zeros(PACKET, np.uint8)
+            norm = lambda name: [self.parameter_packet(self.t[name + '.weight'], self.t[name + '.bias']), pad]
         parts = norm('norm')
         for i, lin in enumerate(self.lin):
             order = ('k', 'v', 'q', 'o', None) + PROJECTIONS[4:]
@@ -211,25 +241,26 @@ class Model:
 
     @staticmethod
     def exp2(x):
-        """bert_fused.h exp2_64 without its saturation: 2^round(x) times a cubic in the bf16 fraction."""
+        """The kernels' exp2_64 without its saturation: 2^round(x) times a cubic in the bf16 fraction."""
         r = np.rint(x)
         f = bf16((x - r).astype(F32)).astype(np.float64)
         return np.exp2(r) * (1 + 0.69328289 * f + f * f * (0.24221029 + 0.05500855 * f))
 
     def attention(self, q, k, v, seg):
-        """q bf16, k and v fp32, [T, 384]; seg [T]. Returns the heads' outputs, bf16 [T, 384]."""
+        """q bf16, k and v fp32, [T, D]; seg [T]. Returns the heads' outputs, bf16 [T, D]."""
+        g = self.g
         allowed = (seg[:, None] == seg[None, :]) & (seg[None, :] != 0)
         bias = np.where(allowed, 0.0, -1000.0)
         tokens = len(seg)
-        out = np.zeros((tokens, D), F32)
-        for h in range(HEADS):
-            sl = slice(h * DH, (h + 1) * DH)
-            scale = F32(1.4426950408889634 / np.sqrt(DH))   # the score scale and log2(e), as kScoreLog2
+        out = np.zeros((tokens, g.d), F32)
+        for h in range(g.heads):
+            sl = slice(h * g.dh, (h + 1) * g.dh)
+            scale = F32(1.4426950408889634 / np.sqrt(g.dh))   # the score scale and log2(e), as kScoreLog2
             kh = bf16(scale)
             qs = bfp((q[:, sl] * kh).astype(F32) + q[:, sl] * bf16(scale - kh))
             kb = bfp(k[:, sl])                                              # blocks: a token's 8 dims
-            vb = bfp(v[:, sl].reshape(-1, ROWS, DH).transpose(0, 2, 1))     # blocks: a core's 8 tokens of a dim
-            vb = vb.transpose(0, 2, 1).reshape(tokens, DH)
+            vb = bfp(v[:, sl].reshape(-1, ROWS, g.dh).transpose(0, 2, 1))   # blocks: a core's 8 tokens of a dim
+            vb = vb.transpose(0, 2, 1).reshape(tokens, g.dh)
             s = (qs.astype(np.float64) @ kb.T.astype(np.float64) + bias).astype(F32)
             p = bfp(self.exp2(s - np.rint(s.max(1, keepdims=True))).astype(F32)).astype(np.float64)   # blocks: a core's 8 keys
             out[:, sl] = (p @ vb.astype(np.float64)) / np.maximum(p.sum(1, keepdims=True), 1e-20)
@@ -243,28 +274,30 @@ class Model:
         x = self.norm(x + lin['o'](*quant16(a)), t[f'{i}.norm1.weight'], t[f'{i}.norm1.bias'])
         code = quant16(x)
         y = x
-        for g in range(GROUPS):
-            hidden = self.gelu_table(lin[f'up{g}'](*code))
-            y = (y + lin[f'down{g}'](*quant16(hidden))).astype(F32)
+        for n in range(GROUPS):
+            hidden = self.gelu_table(lin[f'up{n}'](*code))
+            y = (y + lin[f'down{n}'](*quant16(hidden))).astype(F32)
         return self.norm(y, t[f'{i}.norm2.weight'], t[f'{i}.norm2.bias'])
 
     def states(self, x, seg, layers=None):
-        """A dispatch: input states [T, 384] (the embedding sums) and segment IDs -> final states."""
+        """A dispatch: input states [T, D] (the embedding sums) and segment IDs -> final states."""
         x = self.norm(x, self.t['norm.weight'], self.t['norm.bias'])
         for i in range(self.layers if layers is None else layers):
             x = self.layer(i, x, seg)
         return x
 
-    def encode(self, texts, layers=None, cls=False, tokens=TOKENS):
-        """Token-id lists (one dispatch) -> unit vectors [n, 384] and the final states [tokens, 384]."""
+    def encode(self, texts, layers=None, cls=False, tokens=None):
+        """Token-id lists (one dispatch) -> unit vectors [n, D] and the final states [tokens, D]."""
         x, seg, spans = layout(self, texts, tokens)
         final = self.states(x, seg, layers)
         return pool(final, spans, cls), final
 
 
-def layout(model, texts, tokens=TOKENS):
-    """Input states [tokens, 384], segment IDs and (start, end) spans, laid out as the worker does (README.md)."""
-    x, seg, spans, at = np.zeros((tokens, D), F32), np.zeros(tokens, np.int32), [], 0
+def layout(model, texts, tokens=None):
+    """Input states [tokens, D], segment IDs and (start, end) spans, laid out as the worker does (README.md)."""
+    g = getattr(model, 'g', NARROW)
+    tokens = tokens or g.tokens
+    x, seg, spans, at = np.zeros((tokens, g.d), F32), np.zeros(tokens, np.int32), [], 0
     for n, ids in enumerate(texts):
         end = at + len(ids)
         if end > tokens:
@@ -284,14 +317,22 @@ def pool(states, spans, cls=False):
 
 
 def pack_states(x):
-    """[256, 384] fp32 -> the cores' layout, [core][k/8][token][8] (bf_pre)."""
-    return np.ascontiguousarray(x.reshape(CORES, ROWS, D // 8, 8).transpose(0, 2, 1, 3))
+    """[T, D] fp32 -> the cores' layout, [core][k/8][token][8]."""
+    return np.ascontiguousarray(x.reshape(-1, ROWS, x.shape[1] // 8, 8).transpose(0, 2, 1, 3))
 
 
 def unpack_out(raw):
-    """The output buffer ([half][column][row][OUT] bytes) -> final states [256, 384]."""
-    t = np.frombuffer(raw, F32).reshape(2, CORES, OUT // 4)[:, :, :4 * D].reshape(2, CORES, 4, D)
+    """bert_design's output buffer ([half][core][OUT] bytes, tokens in natural order) -> final states [256, 384]."""
+    t = np.frombuffer(raw, F32).reshape(2, NARROW.cores, OUT // 4)[:, :, :4 * D].reshape(2, NARROW.cores, 4, D)
     return t.transpose(1, 0, 2, 3).reshape(TOKENS, D)
+
+
+def unpack_wide_out(raw):
+    """bert_wide's output buffer ([half][core][OUT] bytes: a core's states in its own layout, split) -> [128, 768]."""
+    g = WIDE
+    halves = np.frombuffer(raw, np.uint8).reshape(2, g.cores, g.out)
+    cores = np.concatenate([halves[0], halves[1, :, :ROWS * g.d * 4 - g.out]], axis=1)
+    return np.ascontiguousarray(cores).view(F32).reshape(g.cores, g.d // 8, ROWS, 8).transpose(0, 2, 1, 3).reshape(g.tokens, g.d)
 
 
 SLOT_CORE = 2 * OUT            # a core's place in the slots design's states buffer (bert_slots.CORE)
