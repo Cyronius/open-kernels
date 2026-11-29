@@ -5,14 +5,25 @@ struct Seg { uint16 start; uint8 op,kind,flags; };
 static constexpr int kP=kChunks+kParams,kAtt=BW_HEADS*4*BW_SLOTS,kHeadShift=BW_SLOTS==4 ? 4 : 3;
 // Both phases start with the input LayerNorm's pair, which acts in the first layer only.
 static constexpr Seg kSegs0[]={{0,kFirstNorm,0,0},{1,kProject,1,kQuantX},{1+kP,kProject,2,0},{1+2*kP,kNorm,0,0}};
-static constexpr Seg kSegs1[]={
-  {0,kFirstNorm,0,0},{1,kProject,0,kQuantX},{1+kP,kAttend,0,0},
-  {1+kP+kAtt,kProject,3,kFromQ|kQuantQ},{1+2*kP+kAtt,kNorm,0,0},
-  {2+2*kP+kAtt,kProject,4,kQuantX},{2+3*kP+kAtt,kProject,3,kFromQ|kQuantQ},
-  {2+4*kP+kAtt,kProject,4,0},{2+5*kP+kAtt,kProject,3,kFromQ|kQuantQ},
-  {2+6*kP+kAtt,kProject,4,0},{2+7*kP+kAtt,kProject,3,kFromQ|kQuantQ},
-  {2+8*kP+kAtt,kProject,4,0},{2+9*kP+kAtt,kProject,3,kFromQ|kQuantQ},
-  {2+10*kP+kAtt,kNorm,0,0},{3+10*kP+kAtt,kNorm,0,0}};
+// Phase 1: Q, attention, O, LayerNorm, the FFN groups (a gated group is gate, up, down), LayerNorm.
+struct Plan {
+  Seg v[20];
+  constexpr Plan() : v() {
+    int n=0,at=0;
+    auto add=[&](uint8 op,uint8 kind,uint8 flags,int length) { v[n++]={(uint16)at,op,kind,flags}; at+=length; };
+    add(kFirstNorm,0,0,1);add(kProject,0,kQuantX,kP);add(kAttend,0,0,kAtt);
+    add(kProject,3,kFromQ|kQuantQ,kP);add(kNorm,0,0,1);
+    for(int g=0;g<4;++g) {
+      if(BW_GATE) add(kProject,5,g==0 ? kQuantX : 0,kP);
+      add(kProject,4,!BW_GATE && g==0 ? kQuantX : 0,kP);
+      add(kProject,3,kFromQ|kQuantQ,kP);
+    }
+    add(kNorm,0,0,1);
+    v[n]={(uint16)at,kNorm,0,0};
+  }
+};
+static constexpr Plan kPlan1;
+static constexpr const Seg *kSegs1=kPlan1.v;
 
 // tag = 2 * core + phase; st[0] counts the phase's steps (bws_load resets it), st[2] is the slot, st[3] the first-layer flag.
 extern "C" void bws_step(const uint8 *a,const uint8 *b,float *x,bfloat16 *q,float *w,float *ml,

@@ -82,10 +82,36 @@ def quant16(v):
     return hi, lo, e
 
 
-def gelu_pieces():
+def gelu_pieces(silu=False):
     import gelu_lut
-    slopes, offsets, _ = gelu_lut.pieces()
+    slopes, offsets, _ = gelu_lut.pieces(gelu_lut.silu, True) if silu else gelu_lut.pieces()
     return np.asarray(slopes, F32), np.asarray(offsets, F32)
+
+
+def row_positions(seg):
+    """A row's position in its text: texts are runs of one odd segment ID (layout)."""
+    pos = np.zeros(len(seg), np.int64)
+    for i in range(1, len(seg)):
+        if seg[i] % 2 and seg[i] == seg[i - 1]:
+            pos[i] = pos[i - 1] + 1
+    return pos
+
+
+def rope_angles(seg, base, dh=64):
+    return row_positions(seg)[:, None] * (float(base) ** (-np.arange(dh // 2) * 2 / dh))[None, :]
+
+
+def rope_table(seg, base):
+    """The cores' rotary tables, [core][4096] bytes, in the layout that bert_wide.h project reads (README.md)."""
+    ang = rope_angles(seg, base).reshape(-1, ROWS, 4, 8).transpose(0, 2, 1, 3)       # [core][chunk][token][8]
+    parts = []
+    for v in (np.cos(ang), np.sin(ang), -np.sin(ang)):
+        hi = bf16(v.astype(F32))
+        parts += [bf16_bits(hi), bf16_bits((v - hi.astype(np.float64)).astype(F32))]
+    table = np.stack(parts, axis=2).reshape(len(ang), 4 * 6 * 64)                    # [core][chunk][part][64]
+    out = np.zeros((len(ang), PACKET // 2), np.uint16)
+    out[:, :table.shape[1]] = table
+    return out.view(np.uint8)
 
 
 class Linear:
@@ -116,10 +142,13 @@ class Model:
         self.t = t = dict(tensors)
         self.layers = 1 + max(int(k.split('.')[0]) for k in t if k[0].isdigit())
         self.g = g = {384: NARROW, 768: WIDE, 1024: LARGE}[t['word'].shape[1]]
+        self.rope = float(t['rope_base']) if 'rope_base' in t else None      # rotary positions on Q and K
+        self.gate = str(t['gate']) if 'gate' in t else None                  # gated FFN: 'silu' or 'gelu'
+        self.projections = PROJECTIONS + (tuple(f'gate{n}' for n in range(GROUPS)) if self.gate else ())
         self.lin = []
         for i in range(self.layers):
             if f'{i}.q.codes' in t:
-                row = {n: Linear(*(t.pop(f'{i}.{n}.{part}') for part in ('codes', 'scale', 'bias'))) for n in PROJECTIONS}
+                row = {n: Linear(*(t.pop(f'{i}.{n}.{part}') for part in ('codes', 'scale', 'bias'))) for n in self.projections}
             else:
                 row = {n: Linear.quantize(t.pop(f'{i}.{n}.weight'), t.pop(f'{i}.{n}.bias')) for n in ('q', 'k', 'v', 'o')}
                 up, down = t.pop(f'{i}.up.weight'), t.pop(f'{i}.down.weight')
@@ -130,25 +159,50 @@ class Model:
                     part = slice(n * g.d, (n + 1) * g.d)
                     row[f'up{n}'] = Linear.quantize(up[part], up_bias[part])
                     row[f'down{n}'] = Linear.quantize(down[:, part], down_bias if n == 0 else np.zeros(g.d, F32))
+                if self.gate:
+                    gate, gate_bias = t.pop(f'{i}.gate.weight'), t.pop(f'{i}.gate.bias')
+                    for n in range(GROUPS):
+                        row[f'gate{n}'] = Linear.quantize(gate[n * g.d:(n + 1) * g.d], gate_bias[n * g.d:(n + 1) * g.d])
             self.lin.append(row)
-        self.gelu = gelu_pieces()
+        self.gelu = gelu_pieces(self.gate == 'silu')
 
     @classmethod
     def from_gguf(cls, path):
         import gguf
         reader = gguf.GGUFReader(str(path))
         src = {t.name: t for t in reader.tensors}
-        names = dict(GGUF_TOP)
-        layers = 1 + max(int(n.split('.')[1]) for n in src if n.startswith('blk.'))
-        for i in range(layers):
-            names.update((f'blk.{i}.{a}.{p}', f'{i}.{b}.{p}') for a, b in GGUF_LAYER.items() for p in ('weight', 'bias'))
-        out = {}
-        for name, key in names.items():
+
+        def tensor(name):
             t = src[name]
             if t.tensor_type.name not in ('Q8_0', 'F16', 'F32'):
                 raise ValueError(f'unsupported tensor type for {name}')
-            out[key] = gguf.dequantize(t.data, t.tensor_type).reshape(tuple(reversed(t.shape))).astype(F32)
-        return cls(out)
+            return gguf.dequantize(t.data, t.tensor_type).reshape(tuple(reversed(t.shape))).astype(F32)
+
+        layers = 1 + max(int(n.split('.')[1]) for n in src if n.startswith('blk.'))
+        if 'blk.0.attn_qkv.weight' in src:
+            return cls(cls.nomic_tensors(tensor, layers))
+        names = dict(GGUF_TOP)
+        for i in range(layers):
+            names.update((f'blk.{i}.{a}.{p}', f'{i}.{b}.{p}') for a, b in GGUF_LAYER.items() for p in ('weight', 'bias'))
+        return cls({key: tensor(name) for name, key in names.items()})
+
+    @staticmethod
+    def nomic_tensors(tensor, layers):
+        """Nomic v1.5: one fused QKV tensor, no biases and no position table, a SiLU-gated FFN, rotary base 1000."""
+        out = {'word': tensor('token_embd.weight'), 'type': tensor('token_types.weight'),
+               'norm.weight': tensor('token_embd_norm.weight'), 'norm.bias': tensor('token_embd_norm.bias'),
+               'rope_base': np.float64(1000.0), 'gate': np.str_('silu')}
+        d = out['word'].shape[1]
+        for i in range(layers):
+            p = f'blk.{i}.'
+            qkv = tensor(p + 'attn_qkv.weight')
+            weights = {'q': qkv[:d], 'k': qkv[d:2 * d], 'v': qkv[2 * d:], 'o': tensor(p + 'attn_output.weight'),
+                       'up': tensor(p + 'ffn_up.weight'), 'gate': tensor(p + 'ffn_gate.weight'), 'down': tensor(p + 'ffn_down.weight')}
+            for n, w in weights.items():
+                out[f'{i}.{n}.weight'], out[f'{i}.{n}.bias'] = w, np.zeros(len(w), F32)
+            for a, b in (('attn_output_norm', 'norm1'), ('layer_output_norm', 'norm2')):
+                out[f'{i}.{b}.weight'], out[f'{i}.{b}.bias'] = tensor(p + a + '.weight'), tensor(p + a + '.bias')
+        return out
 
     @classmethod
     def load(cls, directory):
@@ -221,8 +275,8 @@ class Model:
             norm = lambda name: [self.parameter_packet(self.t[name + '.weight'], self.t[name + '.bias']), pad]
         parts = norm('norm')
         for i, lin in enumerate(self.lin):
-            order = ('k', 'v', 'q', 'o', None) + PROJECTIONS[4:]
-            for n in order:
+            ffn = [f'{n}{g}' for g in range(GROUPS) for n in (('gate', 'up', 'down') if self.gate else ('up', 'down'))]
+            for n in ['k', 'v', 'q', 'o', None] + ffn:
                 parts += norm(f'{i}.norm1') if n is None else [self.weight_packets(lin[n].codes, lin[n].scale, lin[n].bias)]
             parts += norm(f'{i}.norm2')
         return np.concatenate([p.reshape(-1) for p in parts])
@@ -230,7 +284,18 @@ class Model:
     # The arithmetic.
 
     def embed(self, ids, positions):
+        if 'position' not in self.t:
+            return (self.t['word'][ids] + self.t['type'][0]).astype(F32)
         return (self.t['word'][ids] + self.t['position'][positions] + self.t['type'][0]).astype(F32)
+
+    def rotate(self, x, seg):
+        """Rotary positions on a projection's output: each head's dims in pairs (i, i + dh / 2)."""
+        g = self.g
+        ang = rope_angles(seg, self.rope, g.dh)[:, None, :]
+        c, s = np.cos(ang).astype(F32), np.sin(ang).astype(F32)
+        h = x.reshape(len(x), g.heads, g.dh)
+        a, b = h[..., :g.dh // 2], h[..., g.dh // 2:]
+        return np.concatenate([a * c - b * s, b * c + a * s], axis=2).reshape(x.shape).astype(F32)
 
     @staticmethod
     def norm(x, weight, bias):
@@ -275,13 +340,18 @@ class Model:
     def layer(self, i, x, seg):
         t, lin = self.t, self.lin[i]
         code = quant16(x)
-        q, k, v = bf16(lin['q'](*code)), lin['k'](*code), lin['v'](*code)
-        a = self.attention(q, k, v, seg)
+        q, k, v = lin['q'](*code), lin['k'](*code), lin['v'](*code)
+        if self.rope:
+            q, k = self.rotate(q, seg), self.rotate(k, seg)
+        a = self.attention(bf16(q), k, v, seg)
         x = self.norm(x + lin['o'](*quant16(a)), t[f'{i}.norm1.weight'], t[f'{i}.norm1.bias'])
         code = quant16(x)
         y = x
         for n in range(GROUPS):
-            hidden = self.gelu_table(lin[f'up{n}'](*code))
+            if self.gate:
+                hidden = bf16(lin[f'up{n}'](*code) * self.gelu_table(lin[f'gate{n}'](*code)))
+            else:
+                hidden = self.gelu_table(lin[f'up{n}'](*code))
             y = (y + lin[f'down{n}'](*quant16(hidden))).astype(F32)
         return self.norm(y, t[f'{i}.norm2.weight'], t[f'{i}.norm2.bias'])
 
@@ -317,8 +387,10 @@ def layout(model, texts, tokens=None):
 
 
 def pool(states, spans, cls=False):
-    """Unit vectors: each span's mean state, or its first (CLS) state."""
-    v = np.stack([states[a:a + 1 if cls else b].astype(np.float64).mean(0) for a, b in spans])
+    """Unit vectors: each span's mean state, or its first (CLS) state; cls='nomic' normalizes the mean first."""
+    v = np.stack([states[a:a + 1 if cls is True else b].astype(np.float64).mean(0) for a, b in spans])
+    if cls == 'nomic':
+        v = (v - v.mean(1, keepdims=True)) / np.sqrt(v.var(1, keepdims=True) + 1e-5)
     return (v / np.linalg.norm(v, axis=1, keepdims=True)).astype(F32)
 
 

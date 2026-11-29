@@ -22,6 +22,8 @@ BDEPTH = int(os.environ.get('BERT_FUSED_BDEPTH', '2'))
 DEFS = [s for s in os.environ.get('BERT_FUSED_DEFS', '').split(',') if s]
 D = int(os.environ.get('BERT_FUSED_WIDTH', '768'))
 HEADS = D // 64
+ROPE = int(os.environ.get('BERT_FUSED_ROPE', '0'))    # rotary positions on Q and K (Nomic, GTE)
+GATE = int(os.environ.get('BERT_FUSED_GATE', '0'))    # gated FFN: 1 = SiLU gate (Nomic), 2 = GELU gate (GTE)
 ESZ = 8192          # an element pair: one 8-channel packet, or two K/V elements
 HSZ = ESZ // 2      # stream element
 HEAD = 1152         # bert_wide.h kHeadBytes
@@ -32,8 +34,8 @@ CORES = 2 * NC      # compute cores: rows 2 and 4 of each column; rows 3 and 5 l
 PROJECTION = D // 8 + (D == 1024)                 # element pairs of a projection: one packet of 8 output channels each
 QKV = 3 * PROJECTION
 ATTENTION = HEADS * 4               # element pairs of a layer's K/V: 8 elements of 2 cores a head
-ELEMS = 12 * PROJECTION + 2         # weight pairs a layer: Q K V O, LayerNorm, FFN up and down by group, LayerNorm
-PREAMBLE = 2 + D // 32              # mask, the half's input states, the input LayerNorm (bw_pre)
+ELEMS = (16 if GATE else 12) * PROJECTION + 2   # weight pairs a layer: Q K V O, LayerNorm, the FFN groups, LayerNorm
+PREAMBLE = 2 + D // 32 + 4 * ROPE   # mask, the half's input states, rotary tables, the input LayerNorm (bw_pre)
 STEPS = ELEMS + ATTENTION           # bw_step calls a layer
 KV_STEPS = 2 * PROJECTION + 2       # steps a core holds its output packet: K, V and two Q steps
 STATE = D * 8 * 4                   # a core's states in bytes
@@ -51,15 +53,17 @@ def encoder(wts: In, mask: In, x: In, kv: InOut, out: Out, *, depth: CompileTime
     ML = np.ndarray[(32,), np.dtype[np.float32]]
     B = np.ndarray[(1024,), np.dtype[bfloat16]]
     ST = np.ndarray[(16,), np.dtype[np.int32]]
-    PC = np.ndarray[(6144,), np.dtype[np.uint8]]
+    # bert_wide.h aux: the width-1024 cache, the rotary table and parked chunks, the gate's activations.
+    PC = np.ndarray[(max(64, 6144 * (D == 1024) + 5120 * ROPE + D * 16 * (GATE > 0)),), np.dtype[np.uint8]]
     i32 = np.int32
 
     def kernel(name, args):
         return ExternalFunction(name, source_file=str(ROOT / f'{name}.cc'), arg_types=args,
                                 include_dirs=[str(ROOT)] + include_dirs(),
-                                compile_flags=[f'-DBW_D={D}', f'-DBW_HEADS={HEADS}'] + (['-DBF_STUB'] if STUB & {'all', name[3:]} else [])
+                                compile_flags=[f'-DBW_D={D}', f'-DBW_HEADS={HEADS}', f'-DBW_ROPE={ROPE}', f'-DBW_GATE={GATE}']
+                                + (['-DBF_STUB'] if STUB & {'all', name[3:]} else [])
                                 + [f'-D{m}' for m in DEFS])
-    pre = kernel('bw_pre', [H, H, X, B, ST, i32])
+    pre = kernel('bw_pre', [H, H, X, B, ST, PC, i32])
     step = kernel('bw_step', [H, H, X, Q, P, ML, B, AQ, PAT, O, ST, PC])
     xo = kernel('bw_out', [X, O, i32])
     streams = [(ObjectFifo(H, name=f'stream_a{s}', depth=BDEPTH), ObjectFifo(H, name=f'stream_b{s}', depth=BDEPTH))
@@ -69,7 +73,7 @@ def encoder(wts: In, mask: In, x: In, kv: InOut, out: Out, *, depth: CompileTime
     def make_body(core):
         def body(ca, cb, oy, xv, q, par, aq, pat, ml, bias, st, pc, pref, stepf, outf):
             for _ in range_(PREAMBLE):
-                a = ca.acquire(1); b = cb.acquire(1); pref(a, b, xv, bias, st, core); ca.release(1); cb.release(1)
+                a = ca.acquire(1); b = cb.acquire(1); pref(a, b, xv, bias, st, pc, core); ca.release(1); cb.release(1)
             for _ in range_(depth):
                 # K, V and two Q steps hold the output packet; K and V then cross the cores while Q computes.
                 dest = oy.acquire(1)
@@ -99,6 +103,7 @@ def encoder(wts: In, mask: In, x: In, kv: InOut, out: Out, *, depth: CompileTime
     KV = HEADS * 8 * 4096            # K/V: [head][element][2 cores][2048]
     XO = 2 * CORES * OSZ             # final states: [half][core][OSZ]
     XB = CORES * STATE
+    MB = ESZ + ROPE * CORES * HSZ    # the segment IDs' pair, then a rotary table of 4096 bytes a core
 
     def halves(total, offset, n, half):
         """n 4096-byte halves of consecutive 8192-byte pairs from offset: half 0 (stream A) or 1 (B)."""
@@ -112,8 +117,10 @@ def encoder(wts: In, mask: In, x: In, kv: InOut, out: Out, *, depth: CompileTime
         pipe = Pipeline(inflight=3)
         for s in range(2):
             for h, ep in enumerate(eps[s]):
-                pipe.fill(ep, m, halves(ESZ, 0, 1, h))
+                pipe.fill(ep, m, halves(MB, 0, 1, h))
                 pipe.fill(ep, xs, halves(XB, s * (XB // 2), XB // 2 // ESZ, h))
+                if ROPE:
+                    pipe.fill(ep, m, halves(MB, ESZ + s * 4 * ESZ, 4, h))
                 pipe.fill(ep, w, halves(WT, 0, 1, h))
         for layer in range(depth):
             base = (1 + layer * ELEMS) * ESZ
@@ -139,7 +146,7 @@ def encoder(wts: In, mask: In, x: In, kv: InOut, out: Out, *, depth: CompileTime
         to.finish()
         pipe.finish()
 
-    rt = Runtime(sequence, [np.ndarray[(WT,), np.dtype[np.uint8]], np.ndarray[(ESZ,), np.dtype[np.uint8]],
+    rt = Runtime(sequence, [np.ndarray[(WT,), np.dtype[np.uint8]], np.ndarray[(MB,), np.dtype[np.uint8]],
                             np.ndarray[(XB,), np.dtype[np.uint8]],
                             np.ndarray[(KV,), np.dtype[np.uint8]], np.ndarray[(XO,), np.dtype[np.uint8]],
                             streams[0][0].prod(tile=Tile(0, 0)), streams[0][1].prod(tile=Tile(1, 0)),
@@ -148,6 +155,6 @@ def encoder(wts: In, mask: In, x: In, kv: InOut, out: Out, *, depth: CompileTime
 
 
 DESIGN = encoder
-SOURCES = ['bert_wide.h', 'gelu_lut.h', 'bert_wide.py', '../../include/vecmath.h'] + sorted(p.name for p in ROOT.glob('bw_*.cc'))
+SOURCES = ['bert_wide.h', 'silu_lut.h' if GATE == 1 else 'gelu_lut.h', 'bert_wide.py', '../../include/vecmath.h'] + sorted(p.name for p in ROOT.glob('bw_*.cc'))
 SPECIALIZE = {'depth': LAYERS, 'srchash': int(hashlib.sha256(b''.join(
-    (ROOT / name).read_bytes() for name in SOURCES) + f'{sorted(STUB)}{BDEPTH}{DEFS}{STACK}{D}'.encode()).hexdigest()[:8], 16)}
+    (ROOT / name).read_bytes() for name in SOURCES) + f'{sorted(STUB)}{BDEPTH}{DEFS}{STACK}{D}{ROPE}{GATE}'.encode()).hexdigest()[:8], 16)}

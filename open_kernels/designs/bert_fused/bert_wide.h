@@ -8,9 +8,17 @@
 #define BW_HEADS 12
 #endif
 // Geometry: chunks of 8 channels, a head's chunks, a packet's K blocks in its first element (bert_wide.py).
-static constexpr int kD=BW_D,kChunks=kD/8,kHeadChunks=8,kBlocksA=64,kStatePairs=kD/32,kPreamble=2+kStatePairs;
+static constexpr int kD=BW_D,kChunks=kD/8,kHeadChunks=8,kBlocksA=64,kStatePairs=kD/32;
+#ifndef BW_ROPE
+#define BW_ROPE 0
+#endif
+#ifndef BW_GATE
+#define BW_GATE 0
+#endif
 // At width 1024 a packet fills its pair, so a projection starts with a pair of its biases and scales.
 static constexpr int kParams=BW_D==1024,kPacketFloats=BW_HEADS*288;
+// The core's aux buffer: the width-1024 cache, the rotary table and its parked chunks, the gate's activations.
+static constexpr int kAuxRope=kParams ? 6144 : 0,kAuxPark=kAuxRope+(BW_ROPE ? 4096 : 0),kAuxGate=kAuxPark+(BW_ROPE ? 1024 : 0);
 // A head's K/V in a core's output packet: K, V, their exponents; a producer's place in a K/V element.
 static constexpr int kVOff=kHeadChunks*64,kKExp=2*kVOff,kVExp=kKExp+kHeadChunks*8,kHeadBytes=kVExp+kHeadChunks*8,kPlace=2048;
 // Attention work (floats): outputs, row sums, scores of two producers, queries and probabilities as bfp16.
@@ -95,7 +103,11 @@ inline __attribute__((noinline)) void quant(const void *a,int8 *q,int32 *pat,int
   else quant_codes((const float*)a,q,mf,mi);
 }
 
+#if BW_GATE==1
+#include "silu_lut.h"
+#else
 #include "gelu_lut.h"
+#endif
 // erf GELU by a 128-piece table: linear_approx without its delay line, which Peano spills at each call.
 static inline v16bfloat16 gelu16(v16bfloat16 x) {
   const int8 *ab=(const int8*)gelu_lut_ab+(kGeluPieces/2)*16,*cd=(const int8*)gelu_lut_cd+(kGeluPieces/2)*16;
@@ -113,15 +125,60 @@ static inline bf64 gelu64(acc64f y) {
                      aie::vector<bfloat16,16>(gelu16(x.extract<16>(2))),aie::vector<bfloat16,16>(gelu16(x.extract<16>(3))));
 }
 
+static constexpr int kPreamble=2+kStatePairs+(BW_ROPE ? 4 : 0);
 // A projection's biases (fp32 [packet][8]) and scales (bf16, at byte 4096) into the core's cache.
 inline __attribute__((noinline)) void params(const uint8 *a,const uint8 *b,uint8 *pc) {
   AIE_LOOP_MIN_ITERATION_COUNT(32)
   for(int k=0;k<6144;k+=64) aie::store_v(pc+k,aie::load_v<64>(k<4096 ? a+k : b+k-4096));
 }
 
-// One 8-channel weight packet (two elements: w, then w2) against the codes; pc is the width-1024 cache.
+// A packet's 64 outputs to their place: Q and activations to q, K and V to the head slot, the residual to x.
+inline __attribute__((noinline)) void emit(const acc64f &y,float *__restrict x,bfloat16 *__restrict q,uint8 *__restrict kv,
+    uint8 *__restrict pc,int j,int kind) {
+  uint8 *head=kv+(j/kHeadChunks)*kHeadBytes;
+  const int c=j%kHeadChunks;
+  switch(kind) {
+  case 0:
+    aie::store_v(q+j*64,y.to_vector<bfloat16>());
+    break;
+  case 1:
+    store_bfp((int8*)head+c*64,(uint32*)(head+kKExp)+c*2,bfp64(y));
+    break;
+  case 2: {
+    // V transposed: [8 dims][8 tokens].
+    const aie::vector<float,64> f=y.to_vector<float>();
+    auto [t0,t1]=aie::interleave_zip(aie::transpose(f.extract<32>(0),4,8),aie::transpose(f.extract<32>(1),4,8),4);
+    acc64f k;
+    k.from_vector(aie::concat(t0,t1));
+    store_bfp((int8*)head+kVOff+c*64,(uint32*)(head+kVExp)+c*2,bfp64(k));
+    break;
+  }
+  case 3: {
+    acc64f r;
+    r.from_vector(aie::load_v<64>(x+j*64));
+    aie::store_v(x+j*64,aie::add(r,y).to_vector<float>());
+    break;
+  }
+#if BW_GATE
+  case 5:
+    aie::store_v((bfloat16*)(pc+kAuxGate)+j*64,gelu64(y));
+    break;
+  default: {
+    // Gated FFN: the up path times the gate's activation.
+    const bf64 g=aie::load_v<64>((const bfloat16*)(pc+kAuxGate)+j*64);
+    const bf64 yh=y.to_vector<bfloat16>(),yl=aie::sub(y,yh).to_vector<bfloat16>();
+    aie::store_v(q+j*64,aie::mac(aie::mul(yh,g),yl,g).to_vector<bfloat16>());
+  }
+#else
+  default:
+    aie::store_v(q+j*64,gelu64(y));
+#endif
+  }
+}
+
+// One 8-channel weight packet (two elements: w, then w2) against the codes; pc is the core's aux buffer.
 inline __attribute__((noinline)) void project(const int8 *__restrict w,const int8 *__restrict w2,const int8 *__restrict aq,
-    const int32 *__restrict pat,float *__restrict x,bfloat16 *__restrict q,uint8 *__restrict kv,const uint8 *__restrict pc,int j,int kind) {
+    const int32 *__restrict pat,float *__restrict x,bfloat16 *__restrict q,uint8 *__restrict kv,uint8 *__restrict pc,int j,int kind) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   v64acc32 h=aie::zeros<acc32,64>(),l=aie::zeros<acc32,64>();
   AIE_LOOP_MIN_ITERATION_COUNT(32)
@@ -157,33 +214,32 @@ inline __attribute__((noinline)) void project(const int8 *__restrict w,const int
 #endif
   y=aie::mac(y,uh,ws);
   y=aie::mac(y,ul,ws);
-  uint8 *head=kv+(j/kHeadChunks)*kHeadBytes;
-  const int c=j%kHeadChunks;
-  switch(kind) {
-  case 0:
-    aie::store_v(q+j*64,y.to_vector<bfloat16>());
-    break;
-  case 1:
-    store_bfp((int8*)head+c*64,(uint32*)(head+kKExp)+c*2,bfp64(y));
-    break;
-  case 2: {
-    // V transposed: [8 dims][8 tokens].
-    const aie::vector<float,64> f=y.to_vector<float>();
-    auto [t0,t1]=aie::interleave_zip(aie::transpose(f.extract<32>(0),4,8),aie::transpose(f.extract<32>(1),4,8),4);
-    acc64f k;
-    k.from_vector(aie::concat(t0,t1));
-    store_bfp((int8*)head+kVOff+c*64,(uint32*)(head+kVExp)+c*2,bfp64(k));
-    break;
+#if BW_ROPE
+  if(kind<2) {
+    // Rotary positions: a head's dims rotate in pairs (i, i + 32), so chunk c waits for chunk c + 4.
+    const int c=j%kHeadChunks;
+    float *park=(float*)(pc+kAuxPark)+(c&3)*64;
+    if(c<4) {
+      aie::store_v(park,y.to_vector<float>());
+      return;
+    }
+    // Table per chunk: cos hi, cos lo, sin hi, sin lo, -sin hi, -sin lo (bf16 [t][8] each).
+    const bfloat16 *r=(const bfloat16*)(pc+kAuxRope)+(c-4)*384;
+    acc64f x1;
+    x1.from_vector(aie::load_v<64>(park));
+    const bf64 ah=x1.to_vector<bfloat16>(),al=aie::sub(x1,ah).to_vector<bfloat16>();
+    const bf64 bh=y.to_vector<bfloat16>(),bl=aie::sub(y,bh).to_vector<bfloat16>();
+    const bf64 kh=aie::load_v<64>(r),kl=aie::load_v<64>(r+64),sh=aie::load_v<64>(r+128),sl=aie::load_v<64>(r+192);
+    const bf64 nh=aie::load_v<64>(r+256),nl=aie::load_v<64>(r+320);
+    acc64f o1=aie::mul(ah,kh),o2=aie::mul(bh,kh);
+    o1=aie::mac(o1,ah,kl);o1=aie::mac(o1,al,kh);o1=aie::mac(o1,bh,nh);o1=aie::mac(o1,bh,nl);o1=aie::mac(o1,bl,nh);
+    o2=aie::mac(o2,bh,kl);o2=aie::mac(o2,bl,kh);o2=aie::mac(o2,ah,sh);o2=aie::mac(o2,ah,sl);o2=aie::mac(o2,al,sh);
+    emit(o1,x,q,kv,pc,j-4,kind);
+    emit(o2,x,q,kv,pc,j,kind);
+    return;
   }
-  case 3: {
-    acc64f r;
-    r.from_vector(aie::load_v<64>(x+j*64));
-    aie::store_v(x+j*64,aie::add(r,y).to_vector<float>());
-    break;
-  }
-  default:
-    aie::store_v(q+j*64,gelu64(y));
-  }
+#endif
+  emit(y,x,q,kv,pc,j,kind);
 }
 
 inline __attribute__((noinline)) v16f rsqrt(v16f x) {

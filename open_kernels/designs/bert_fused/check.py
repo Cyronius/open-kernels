@@ -33,13 +33,13 @@ def main():
     p.add_argument('--build', type=Path, default=ROOT / 'build')
     p.add_argument('--reference', type=int, default=4, help='dispatches to compare with the CPU model (slow)')
     p.add_argument('--limit', type=int, help='use only the first texts')
-    p.add_argument('--pooling', choices=('mean', 'cls'), default='mean')
+    p.add_argument('--pooling', choices=('mean', 'cls', 'nomic'), default='mean')
     p.add_argument('--out', type=Path)
     a = p.parse_args()
     cases = np.load(a.cases)
     ids = [cases['ids'][s:e] for s, e in zip(cases['offsets'][:-1], cases['offsets'][1:])][:a.limit]
     npu = BertNpu(a.build, a.packed)
-    cls = a.pooling == 'cls'
+    cls = {'mean': False, 'cls': True, 'nomic': 'nomic'}[a.pooling]
     layers = npu.meta['layers']
     full = layers == npu.model.layers
     publisher = cases['publisher'][:len(ids)] if full and 'publisher' in cases.files else None

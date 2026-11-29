@@ -2,16 +2,28 @@
 // A layer, one element pair a call (README.md, Wide): a pair is one 8-channel packet, two K/V elements or a LayerNorm.
 enum : uint8 { kProject=0,kAttend=1,kNorm=2, kQuantX=1,kQuantQ=2,kFromQ=4 };
 struct Seg { uint16 start; uint8 op,kind,flags; };
-static constexpr int kP=kChunks+kParams,kAtt=4*BW_HEADS,kSteps=12*kP+kAtt+2;
-// The layer's segments in step order; a segment's flags act at its first step.
-static constexpr Seg kSegs[]={
-  {0,kProject,1,kQuantX},{kP,kProject,2,0},{2*kP,kProject,0,0},{3*kP,kAttend,0,0},
-  {3*kP+kAtt,kProject,3,kFromQ|kQuantQ},{4*kP+kAtt,kNorm,0,0},
-  {4*kP+kAtt+1,kProject,4,kQuantX},{5*kP+kAtt+1,kProject,3,kFromQ|kQuantQ},
-  {6*kP+kAtt+1,kProject,4,0},{7*kP+kAtt+1,kProject,3,kFromQ|kQuantQ},
-  {8*kP+kAtt+1,kProject,4,0},{9*kP+kAtt+1,kProject,3,kFromQ|kQuantQ},
-  {10*kP+kAtt+1,kProject,4,0},{11*kP+kAtt+1,kProject,3,kFromQ|kQuantQ},
-  {12*kP+kAtt+1,kNorm,0,0},{kSteps,kNorm,0,0}};
+static constexpr int kP=kChunks+kParams,kAtt=4*BW_HEADS;
+// The layer's segments in step order; a segment's flags act at its first step. A gated FFN group is gate, up, down.
+struct Plan {
+  Seg v[20];
+  int steps;
+  constexpr Plan() : v(),steps(0) {
+    int n=0;
+    auto add=[&](uint8 op,uint8 kind,uint8 flags,int length) { v[n++]={(uint16)steps,op,kind,flags}; steps+=length; };
+    add(kProject,1,kQuantX,kP);add(kProject,2,0,kP);add(kProject,0,0,kP);add(kAttend,0,0,kAtt);
+    add(kProject,3,kFromQ|kQuantQ,kP);add(kNorm,0,0,1);
+    for(int g=0;g<4;++g) {
+      if(BW_GATE) add(kProject,5,g==0 ? kQuantX : 0,kP);
+      add(kProject,4,!BW_GATE && g==0 ? kQuantX : 0,kP);
+      add(kProject,3,kFromQ|kQuantQ,kP);
+    }
+    add(kNorm,0,0,1);
+    v[n]={(uint16)steps,kNorm,0,0};
+  }
+};
+static constexpr Plan kPlan;
+static constexpr int kSteps=kPlan.steps;
+static constexpr const Seg *kSegs=kPlan.v;
 
 extern "C" void bw_step(const uint8 *a,const uint8 *b,float *x,bfloat16 *q,float *w,float *ml,
                         const bfloat16 *bias,int8 *aq,int32 *pat,uint8 *kv,int32 *st,uint8 *pc) {
