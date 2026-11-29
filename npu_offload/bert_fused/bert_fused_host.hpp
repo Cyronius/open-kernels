@@ -11,8 +11,11 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -21,6 +24,7 @@
 
 #include "npue.hpp"
 #include "tokenizer.hpp"
+#include "tokenizer_xlmr.hpp"
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_hw_context.h"
@@ -31,11 +35,16 @@ namespace npue::fused {
 
 inline constexpr int kRows = 8, kMaxWidth = 1024, kMaxTokens = 512;
 inline constexpr size_t kElement = 8192;
+// A core's rotary table: 4096 bytes. A position's part of it: [chunk 4][part 6][8] bf16 (README.md, Rotary).
+inline constexpr size_t kRopeCore = 4096, kRopeRow = 4 * 6 * 8;
 
 struct Timing {
     double prepare_s = 0, sync_s = 0, npu_s = 0, pooling_s = 0;
     int dispatches = 0;
 };
+
+// A text's index, its final states [tokens][hidden] and its token IDs.
+using Inspect = std::function<void(size_t, std::span<const float>, std::span<const int32_t>)>;
 
 inline bool is_design(const std::filesystem::path& design) {
     return std::filesystem::exists(design / "bert_fused" / "design.json");
@@ -54,8 +63,12 @@ class Encoder {
     };
 
     npue::File pack_;
-    npue::Tokenizer tokenizer_;
+    std::unique_ptr<npue::Tokenizer> wordpiece_;
+    std::unique_ptr<npue::XlmrTokenizer> xlmr_;
     const float *word_ = nullptr, *position_ = nullptr, *type_ = nullptr;
+    std::vector<uint16_t> rope_;     // [position][kRopeRow], empty without rotary positions
+    size_t control_bytes_ = 0;       // the mask buffer's bytes before the rotary tables
+    std::string repo_;
     int64_t vocab_ = 0;
     // Width 384: 32 cores, 256 tokens a slot. Width 768 and 1024: 16 cores, 128 tokens a slot (bert_wide.py).
     int width_ = 384, heads_ = 12, cores_ = 32, slot_ = 256, slots_ = 1, capacity_ = 256, context_ = 256;
@@ -68,6 +81,14 @@ class Encoder {
     xrt::kernel kernel_;
     xrt::bo instructions_, weights_;
     std::vector<Set> sets_;
+
+    std::string config_or_empty(const std::string& key) const {
+        try {
+            return pack_.config_string(key);
+        } catch (const std::exception&) {
+            return {};      // the pack has no such key
+        }
+    }
 
     static double now_s() {
         return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -94,23 +115,84 @@ class Encoder {
 
     void write_row(float* x, int r, int32_t id, int position) const {
         const float* w = word_ + size_t(id) * width_;
-        const float* p = position_ + size_t(position) * width_;
         float* base = row_base(x, r);
+        if (!position_) {
+            for (int g = 0; g < width_ / 8; ++g)
+                for (int j = 0; j < 8; ++j) base[g * 64 + j] = w[g * 8 + j] + type_[g * 8 + j];
+            return;
+        }
+        const float* p = position_ + size_t(position) * width_;
         for (int g = 0; g < width_ / 8; ++g)
             for (int j = 0; j < 8; ++j)
                 base[g * 64 + j] = w[g * 8 + j] + p[g * 8 + j] + type_[g * 8 + j];
+    }
+
+    static uint16_t bf16_bits(float value) {
+        uint32_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return static_cast<uint16_t>((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+    }
+
+    // cos, sin and -sin of each position and frequency as bf16 high and low parts.
+    void build_rope(const float* frequencies) {
+        rope_.resize(size_t(context_) * kRopeRow);
+        for (int position = 0; position < context_; ++position)
+            for (int f = 0; f < 32; ++f) {
+                const double angle = position * static_cast<double>(frequencies[f]);
+                const double parts[3] = {std::cos(angle), std::sin(angle), -std::sin(angle)};
+                uint16_t* chunk = rope_.data() + size_t(position) * kRopeRow + (f / 8) * 48;
+                for (int k = 0; k < 3; ++k) {
+                    const uint16_t high = bf16_bits(static_cast<float>(parts[k]));
+                    const uint32_t wide = uint32_t(high) << 16;
+                    float rounded;
+                    std::memcpy(&rounded, &wide, sizeof(rounded));
+                    chunk[2 * k * 8 + f % 8] = high;
+                    chunk[(2 * k + 1) * 8 + f % 8] = bf16_bits(static_cast<float>(parts[k] - rounded));
+                }
+            }
+    }
+
+    // Row r's rotary values into its core's table, laid out [chunk][part][token][8].
+    void write_rope(uint16_t* tables, int r, int position) const {
+        uint16_t* core = tables + size_t(r / kRows) * (kRopeCore / sizeof(uint16_t));
+        const uint16_t* row = rope_.data() + size_t(position) * kRopeRow;
+        for (int part = 0; part < 24; ++part) std::memcpy(core + part * 64 + (r % kRows) * 8, row + part * 8, 16);
+    }
+
+    // Row r of the final states in natural order.
+    void read_row(const float* out, int r, float* state) const {
+        const size_t packet_floats = out_ / sizeof(float);
+        if (slots_ > 1) {
+            const float* base = row_base(out, r);
+            for (int g = 0; g < width_ / 8; ++g) std::copy(base + g * 64, base + g * 64 + 8, state + g * 8);
+        } else if (width_ == 384) {
+            // Output packets [half][core]: tokens 4 * half .. + 3 of the core, [4][384].
+            const size_t packet = size_t(r % kRows / 4) * cores_ + r / kRows;
+            const float* from = out + packet * packet_floats + (r % 4) * width_;
+            std::copy(from, from + width_, state);
+        } else {
+            // Output packets [half][core]: the core's states in their own layout, split after one packet.
+            for (int g = 0; g < width_ / 8; ++g) {
+                const size_t at = size_t(g) * 64 + (r % kRows) * 8;
+                const size_t half = at >= packet_floats;
+                const float* from = out + (half * cores_ + r / kRows) * packet_floats + at - half * packet_floats;
+                std::copy(from, from + 8, state + g * 8);
+            }
+        }
     }
 
     void start(Set& set, const std::vector<Placed>& texts, const std::vector<std::vector<int32_t>>& ids) {
         const auto begin = now_s();
         std::array<int32_t, kMaxTokens> segment{};
         auto* x = set.x.map<float*>();
+        auto* tables = reinterpret_cast<uint16_t*>(set.mask.map<uint8_t*>() + control_bytes_);
         int rows = 0;
         for (size_t k = 0; k < texts.size(); ++k) {
             const auto& text = texts[k];
             for (int t = 0; t < text.length; ++t) {
                 segment[text.offset + t] = static_cast<int32_t>(2 * k + 1);
                 write_row(x, text.offset + t, ids[text.index][t], t);
+                if (!rope_.empty()) write_rope(tables, text.offset + t, t);
             }
             // The spare rows of a text's last core are zero states in their own segment (README.md, Dataflow).
             rows = (text.offset + text.length + kRows - 1) / kRows * kRows;
@@ -118,6 +200,7 @@ class Encoder {
                 segment[r] = static_cast<int32_t>(2 * k + 2);
                 float* base = row_base(x, r);
                 for (int g = 0; g < width_ / 8; ++g) std::fill(base + g * 64, base + g * 64 + 8, 0.0f);
+                if (!rope_.empty()) write_rope(tables, r, 0);
             }
         }
         auto* mask = set.mask.map<int32_t*>();
@@ -144,7 +227,7 @@ class Encoder {
         ++timing.dispatches;
     }
 
-    void finish(Set& set, float* vectors) {
+    void finish(Set& set, float* vectors, const Inspect& inspect, const std::vector<std::vector<int32_t>>& ids) {
         const auto begin = now_s();
         if (set.run.wait(std::chrono::milliseconds(20000)) != ERT_CMD_STATE_COMPLETED)
             throw std::runtime_error("fused BERT dispatch failed");
@@ -157,30 +240,19 @@ class Encoder {
         }
         const auto synced = now_s();
         const auto* out = slots_ == 1 ? set.out.map<const float*>() : set.x.map<const float*>();
+        std::vector<float> hidden;
         for (const auto& text : set.texts) {
             std::array<double, kMaxWidth> sum{};
+            std::array<float, kMaxWidth> state;
             const int rows = cls_ ? 1 : text.length;
-            const size_t packet_floats = out_ / sizeof(float);
             for (int t = 0; t < rows; ++t) {
-                const int r = text.offset + t;
-                if (slots_ > 1) {
-                    const float* base = row_base(out, r);
-                    for (int g = 0; g < width_ / 8; ++g)
-                        for (int j = 0; j < 8; ++j) sum[g * 8 + j] += base[g * 64 + j];
-                } else if (width_ == 384) {
-                    // Output packets [half][core]: tokens 4 * half .. + 3 of the core, [4][384].
-                    const size_t packet = size_t(r % kRows / 4) * cores_ + r / kRows;
-                    const float* state = out + packet * packet_floats + (r % 4) * width_;
-                    for (int c = 0; c < width_; ++c) sum[c] += state[c];
-                } else {
-                    // Output packets [half][core]: the core's states in their own layout, split after one packet.
-                    for (int g = 0; g < width_ / 8; ++g) {
-                        const size_t at = size_t(g) * 64 + (r % kRows) * 8;
-                        const size_t half = at >= packet_floats;
-                        const float* state = out + (half * cores_ + r / kRows) * packet_floats + at - half * packet_floats;
-                        for (int j = 0; j < 8; ++j) sum[g * 8 + j] += state[j];
-                    }
-                }
+                read_row(out, text.offset + t, state.data());
+                for (int c = 0; c < width_; ++c) sum[c] += state[c];
+            }
+            if (inspect) {
+                hidden.resize(size_t(text.length) * width_);
+                for (int t = 0; t < text.length; ++t) read_row(out, text.offset + t, hidden.data() + size_t(t) * width_);
+                inspect(text.index, hidden, ids[text.index]);
             }
             double norm = 0;
             for (int c = 0; c < width_; ++c) norm += sum[c] * sum[c];
@@ -219,12 +291,14 @@ class Encoder {
 public:
     Timing timing;
 
-    Encoder(const std::string& pack, const std::filesystem::path& design, size_t sets = 3)
-        : pack_(pack),
-          tokenizer_([this] {
-              const auto vocab = pack_.raw("tokenizer.vocab");
-              return npue::Tokenizer::from_vocab_bytes(vocab.as<char>(), vocab.bytes);
-          }()) {
+    Encoder(const std::string& pack, const std::filesystem::path& design, size_t sets = 3) : pack_(pack) {
+        if (pack_.has("tokenizer.xlmr_table")) {
+            const auto table = pack_.raw("tokenizer.xlmr_table");
+            xlmr_ = std::make_unique<npue::XlmrTokenizer>(npue::XlmrTokenizer::from_table_bytes(table.as<char>(), table.bytes));
+        } else {
+            const auto vocab = pack_.raw("tokenizer.vocab");
+            wordpiece_ = std::make_unique<npue::Tokenizer>(npue::Tokenizer::from_vocab_bytes(vocab.as<char>(), vocab.bytes));
+        }
         const auto directory = design / "bert_fused";
         std::ifstream file(directory / "design.json");
         if (!file) throw std::runtime_error("no fused BERT design in " + design.string());
@@ -236,6 +310,12 @@ public:
         if (width_ != 384) cores_ = 16, slot_ = 128, out_ = size_t(heads_) * 1152;
         capacity_ = slots_ * slot_;
         const size_t pairs = meta.at("elements_per_layer");
+        const bool rotary = meta.value("rope", false);
+        const std::string gate = meta.contains("gate") && meta.at("gate").is_string() ? meta.at("gate").get<std::string>() : "";
+        if (rotary != pack_.has("rope.frequencies") || gate != config_or_empty("ffn_gate") ||
+            (rotary && width_ != 768))
+            throw std::runtime_error("the embedding pack and the fused BERT design disagree on rotary positions or the FFN gate");
+        repo_ = pack_.config_string("source_repo");
         if (pack_.config_string("arch") != "bert_fused_int8" || pack_.config_int("hidden") != width_ ||
             (width_ != 384 && width_ != 768 && width_ != 1024) || heads_ * 64 != (width_ == 384 ? 768 : width_) ||
             (slots_ != 1 && slots_ != 2 && slots_ != 4) ||
@@ -247,24 +327,30 @@ public:
         if (pooling != "mean" && pooling != "cls") throw std::runtime_error("unsupported pooling " + pooling);
         cls_ = pooling == "cls";
         const auto& word = pack_.info("embeddings.word");
-        const auto& position = pack_.info("embeddings.position");
         vocab_ = word.logical_shape.at(0);
-        if (word.logical_shape.at(1) != width_ || position.logical_shape.at(1) != width_ ||
-            position.logical_shape.at(0) < context_ || static_cast<size_t>(vocab_) != tokenizer_.vocab_size() ||
+        // The XLM-R embedding table has spare rows after the tokenizer's pieces.
+        const bool vocabulary = wordpiece_ ? static_cast<size_t>(vocab_) == wordpiece_->vocab_size() :
+                                             static_cast<size_t>(vocab_) >= xlmr_->vocab_size();
+        if (word.logical_shape.at(1) != width_ || !vocabulary ||
             pack_.raw("embeddings.token_type").bytes != width_ * sizeof(float))
             throw std::runtime_error("the embedding pack has unexpected embedding tables");
         word_ = pack_.raw("embeddings.word").as<float>();
-        position_ = pack_.raw("embeddings.position").as<float>();
         type_ = pack_.raw("embeddings.token_type").as<float>();
-        std::string prompts;
-        try {
-            prompts = pack_.config_string("prompts");
-        } catch (const std::exception&) {
-            // A pack with no prompts key has no task prefixes.
+        if (rotary) {
+            const auto frequencies = pack_.raw("rope.frequencies");
+            if (frequencies.bytes != 32 * sizeof(float)) throw std::runtime_error("the embedding pack has unexpected rotary frequencies");
+            build_rope(frequencies.as<float>());
+        } else {
+            const auto& position = pack_.info("embeddings.position");
+            if (position.logical_shape.at(1) != width_ || position.logical_shape.at(0) < context_)
+                throw std::runtime_error("the embedding pack has an unexpected position table");
+            position_ = pack_.raw("embeddings.position").as<float>();
         }
-        if (!prompts.empty())
-            for (const auto& [name, prefix] : nlohmann::json::parse(prompts).items())
-                prompts_[name] = prefix.get<std::string>();
+        const auto prompts = config_or_empty("prompts");
+        if (!prompts.empty()) {
+            const auto table = nlohmann::json::parse(prompts);
+            for (const auto& [name, prefix] : table.items()) prompts_[name] = prefix.get<std::string>();
+        }
 
         const auto stream = pack_.raw("fused.weights");
         if (stream.bytes != (1 + layers * pairs) * kElement || stream.bytes != meta.at("weight_bytes"))
@@ -279,9 +365,10 @@ public:
         weights_ = xrt::bo(device_, stream.bytes, xrt::bo::flags::host_only, kernel_.group_id(3));
         std::memcpy(weights_.map<void*>(), stream.data, stream.bytes);
         weights_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        control_bytes_ = slots_ == 1 ? kElement : slots_ * kElement;
         for (size_t s = 0; s < sets; ++s) {
             auto& set = sets_.emplace_back();
-            set.mask = buffer(slots_ == 1 ? kElement : slots_ * kElement, 4);
+            set.mask = buffer(control_bytes_ + (rotary ? slots_ * cores_ * kRopeCore : 0), 4);
             set.x = buffer(slots_ * cores_ * core_floats_ * sizeof(float), 5);
             set.kv = buffer(size_t(heads_) * slots_ * 8 * 4096, 6);
             set.run = xrt::run(kernel_);
@@ -301,6 +388,13 @@ public:
 
     int64_t hidden() const { return width_; }
     int64_t context() const { return context_; }
+    const std::string& source_repo() const { return repo_; }
+    const npue::File& packed_model() const { return pack_; }
+
+    std::array<int32_t, 4> unigram_special_ids() const {
+        if (!xlmr_) throw std::runtime_error("expected an XLM-R tokenizer");
+        return {xlmr_->bos_id, xlmr_->eos_id, xlmr_->pad_id, xlmr_->unk_id};
+    }
 
     std::vector<std::string> prompt_names() const {
         std::vector<std::string> names;
@@ -327,19 +421,35 @@ public:
         std::vector<std::vector<int32_t>> ids;
         ids.reserve(texts.size());
         for (size_t i = 0; i < texts.size(); ++i) {
-            auto encoded = tokenizer_.encode(prefix.empty() ? texts[i] : prefix + texts[i], context_);
-            if (encoded.truncated) {
-                if (!fits) throw npue::InputTooLong(i, encoded.n_tokens_full, context_);
+            const auto text = prefix.empty() ? texts[i] : prefix + texts[i];
+            std::vector<int32_t> row;
+            size_t full = 0;
+            if (wordpiece_) {
+                auto encoded = wordpiece_->encode(text, context_);
+                full = encoded.truncated ? encoded.n_tokens_full : encoded.n_tokens;
+                encoded.input_ids.resize(encoded.n_tokens);
+                row = std::move(encoded.input_ids);
+            } else {
+                // The XLM-R tokenizer returns the whole <s> ... </s> sequence; a cut one keeps </s> last.
+                row = xlmr_->encode(text);
+                full = row.size();
+                if (full > static_cast<size_t>(context_)) {
+                    row.resize(context_);
+                    row.back() = xlmr_->eos_id;
+                }
+            }
+            if (full > static_cast<size_t>(context_)) {
+                if (!fits) throw npue::InputTooLong(i, full, context_);
                 *fits = false;
             }
-            encoded.input_ids.resize(encoded.n_tokens);
-            ids.push_back(std::move(encoded.input_ids));
+            ids.push_back(std::move(row));
         }
         return ids;
     }
 
     // Unit vectors [ids.size()][hidden()] of token sequences of 1 to context() valid IDs each.
-    std::vector<float> embed(const std::vector<std::vector<int32_t>>& ids, int64_t* tokens = nullptr) {
+    std::vector<float> embed(const std::vector<std::vector<int32_t>>& ids, int64_t* tokens = nullptr,
+                             const Inspect& inspect = {}) {
         for (size_t i = 0; i < ids.size(); ++i) {
             if (ids[i].size() > static_cast<size_t>(context_)) throw npue::InputTooLong(i, ids[i].size(), context_);
             if (ids[i].empty() || std::any_of(ids[i].begin(), ids[i].end(),
@@ -353,14 +463,14 @@ public:
         size_t next = 0;
         for (const auto& slot : plan(ids)) {
             if (running.size() == sets_.size()) {
-                finish(*running.front(), vectors.data());
+                finish(*running.front(), vectors.data(), inspect, ids);
                 running.pop_front();
             }
             auto& set = sets_[next++ % sets_.size()];
             start(set, slot, ids);
             running.push_back(&set);
         }
-        for (auto* set : running) finish(*set, vectors.data());
+        for (auto* set : running) finish(*set, vectors.data(), inspect, ids);
         return vectors;
     }
 };

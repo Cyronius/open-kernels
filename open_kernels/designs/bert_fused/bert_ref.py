@@ -97,13 +97,18 @@ def row_positions(seg):
     return pos
 
 
-def rope_angles(seg, base, dh=64):
-    return row_positions(seg)[:, None] * (float(base) ** (-np.arange(dh // 2) * 2 / dh))[None, :]
+def rope_frequencies(theta, factor=1.0, dh=64):
+    """A head's rotary frequencies as the publishers hold them (fp32): theta^(-2j / dh), over a linear scale factor."""
+    return (float(theta) ** (-np.arange(dh // 2) * 2 / dh) / float(factor)).astype(F32)
 
 
-def rope_table(seg, base):
+def rope_angles(seg, frequencies):
+    return row_positions(seg)[:, None] * np.asarray(frequencies, np.float64)[None, :]
+
+
+def rope_table(seg, frequencies):
     """The cores' rotary tables, [core][4096] bytes, in the layout that bert_wide.h project reads (README.md)."""
-    ang = rope_angles(seg, base).reshape(-1, ROWS, 4, 8).transpose(0, 2, 1, 3)       # [core][chunk][token][8]
+    ang = rope_angles(seg, frequencies).reshape(-1, ROWS, 4, 8).transpose(0, 2, 1, 3)    # [core][chunk][token][8]
     parts = []
     for v in (np.cos(ang), np.sin(ang), -np.sin(ang)):
         hi = bf16(v.astype(F32))
@@ -142,7 +147,7 @@ class Model:
         self.t = t = dict(tensors)
         self.layers = 1 + max(int(k.split('.')[0]) for k in t if k[0].isdigit())
         self.g = g = {384: NARROW, 768: WIDE, 1024: LARGE}[t['word'].shape[1]]
-        self.rope = float(t['rope_base']) if 'rope_base' in t else None      # rotary positions on Q and K
+        self.rope = t.get('rope_frequencies')                                # rotary positions on Q and K
         self.gate = str(t['gate']) if 'gate' in t else None                  # gated FFN: 'silu' or 'gelu'
         self.projections = PROJECTIONS + (tuple(f'gate{n}' for n in range(GROUPS)) if self.gate else ())
         self.lin = []
@@ -179,8 +184,14 @@ class Model:
             return gguf.dequantize(t.data, t.tensor_type).reshape(tuple(reversed(t.shape))).astype(F32)
 
         layers = 1 + max(int(n.split('.')[1]) for n in src if n.startswith('blk.'))
-        if 'blk.0.attn_qkv.weight' in src:
+        arch = reader.fields['general.architecture'].contents()
+        if arch == 'nomic-bert':
             return cls(cls.nomic_tensors(tensor, layers))
+        if arch == 'new':
+            rope = [reader.fields[f'new.rope.{key}'].contents() for key in ('scaling.type', 'freq_base', 'scaling.factor')]
+            if rope[0] != 'linear':
+                raise ValueError('GTE rotary positions must use linear scaling')
+            return cls(cls.gte_tensors(tensor, layers, *rope[1:]))
         names = dict(GGUF_TOP)
         for i in range(layers):
             names.update((f'blk.{i}.{a}.{p}', f'{i}.{b}.{p}') for a, b in GGUF_LAYER.items() for p in ('weight', 'bias'))
@@ -191,7 +202,7 @@ class Model:
         """Nomic v1.5: one fused QKV tensor, no biases and no position table, a SiLU-gated FFN, rotary base 1000."""
         out = {'word': tensor('token_embd.weight'), 'type': tensor('token_types.weight'),
                'norm.weight': tensor('token_embd_norm.weight'), 'norm.bias': tensor('token_embd_norm.bias'),
-               'rope_base': np.float64(1000.0), 'gate': np.str_('silu')}
+               'rope_frequencies': rope_frequencies(1000.0), 'gate': np.str_('silu')}
         d = out['word'].shape[1]
         for i in range(layers):
             p = f'blk.{i}.'
@@ -200,6 +211,27 @@ class Model:
                        'up': tensor(p + 'ffn_up.weight'), 'gate': tensor(p + 'ffn_gate.weight'), 'down': tensor(p + 'ffn_down.weight')}
             for n, w in weights.items():
                 out[f'{i}.{n}.weight'], out[f'{i}.{n}.bias'] = w, np.zeros(len(w), F32)
+            for a, b in (('attn_output_norm', 'norm1'), ('layer_output_norm', 'norm2')):
+                out[f'{i}.{b}.weight'], out[f'{i}.{b}.bias'] = tensor(p + a + '.weight'), tensor(p + a + '.bias')
+        return out
+
+    @staticmethod
+    def gte_tensors(tensor, layers, theta, factor):
+        """GTE multilingual base: fused QKV and up-then-gate tensors, a GELU gate, scaled rotary positions, a sparse head."""
+        out = {'word': tensor('token_embd.weight'), 'type': tensor('token_types.weight'),
+               'norm.weight': tensor('token_embd_norm.weight'), 'norm.bias': tensor('token_embd_norm.bias'),
+               'rope_frequencies': rope_frequencies(theta, factor), 'gate': np.str_('gelu'),
+               'sparse.weight': tensor('cls.output.weight'), 'sparse.bias': tensor('cls.output.bias')}
+        d = out['word'].shape[1]
+        for i in range(layers):
+            p = f'blk.{i}.'
+            qkv, bias, up = tensor(p + 'attn_qkv.weight'), tensor(p + 'attn_qkv.bias'), tensor(p + 'ffn_up.weight')
+            for k, n in enumerate('qkv'):
+                out[f'{i}.{n}.weight'], out[f'{i}.{n}.bias'] = qkv[k * d:(k + 1) * d], bias[k * d:(k + 1) * d]
+            out[f'{i}.o.weight'], out[f'{i}.o.bias'] = tensor(p + 'attn_output.weight'), tensor(p + 'attn_output.bias')
+            out[f'{i}.up.weight'], out[f'{i}.gate.weight'] = up[:len(up) // 2], up[len(up) // 2:]
+            out[f'{i}.up.bias'] = out[f'{i}.gate.bias'] = np.zeros(len(up) // 2, F32)
+            out[f'{i}.down.weight'], out[f'{i}.down.bias'] = tensor(p + 'ffn_down.weight'), tensor(p + 'ffn_down.bias')
             for a, b in (('attn_output_norm', 'norm1'), ('layer_output_norm', 'norm2')):
                 out[f'{i}.{b}.weight'], out[f'{i}.{b}.bias'] = tensor(p + a + '.weight'), tensor(p + a + '.bias')
         return out
@@ -291,7 +323,7 @@ class Model:
     def rotate(self, x, seg):
         """Rotary positions on a projection's output: each head's dims in pairs (i, i + dh / 2)."""
         g = self.g
-        ang = rope_angles(seg, self.rope, g.dh)[:, None, :]
+        ang = rope_angles(seg, self.rope)[:, None, :]
         c, s = np.cos(ang).astype(F32), np.sin(ang).astype(F32)
         h = x.reshape(len(x), g.heads, g.dh)
         a, b = h[..., :g.dh // 2], h[..., g.dh // 2:]
@@ -341,7 +373,7 @@ class Model:
         t, lin = self.t, self.lin[i]
         code = quant16(x)
         q, k, v = lin['q'](*code), lin['k'](*code), lin['v'](*code)
-        if self.rope:
+        if self.rope is not None:
             q, k = self.rotate(q, seg), self.rotate(k, seg)
         a = self.attention(bf16(q), k, v, seg)
         x = self.norm(x + lin['o'](*quant16(a)), t[f'{i}.norm1.weight'], t[f'{i}.norm1.bias'])

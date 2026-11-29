@@ -27,8 +27,11 @@
 namespace {
 using Json = nlohmann::json;
 
+const char* const kNomic = "nomic-ai/nomic-embed-text-v1.5";
+const char* const kGte = "Alibaba-NLP/gte-multilingual-base";
+
 bool is_nomic_v15(const npue::enc::Embedder& model) {
-    return model.source_repo() == "nomic-ai/nomic-embed-text-v1.5";
+    return model.source_repo() == kNomic;
 }
 
 void reply(std::FILE* out, const Json& response) {
@@ -36,6 +39,51 @@ void reply(std::FILE* out, const Json& response) {
     if (std::fputs(record.c_str(), out) == EOF || std::fputc('\n', out) == EOF ||
         std::fflush(out) == EOF)
         throw std::runtime_error("write to the embedding client failed");
+}
+
+// The requested output width: a Nomic Matryoshka width, a GTE prefix, or the model width.
+size_t requested_dimensions(const Json& request, size_t width, bool nomic, bool gte) {
+    if (!request.contains("dimensions")) return width;
+    const auto& requested = request.at("dimensions");
+    const bool nomic_width = nomic && (requested == 64 || requested == 128 ||
+                                       requested == 256 || requested == 512);
+    const bool gte_width = gte && requested >= 128 && requested <= width;
+    if (!requested.is_number_integer() || (requested != width && !nomic_width && !gte_width)) {
+        const auto supported = nomic ? "64, 128, 256, 512 or 768" :
+            gte ? "128 through 768" : std::to_string(width);
+        throw std::invalid_argument("supported dimensions are " + supported);
+    }
+    return requested.get<size_t>();
+}
+
+Json reduced_vectors(const std::vector<float>& values, size_t width, size_t dimensions, bool nomic) {
+    auto vectors = Json::array();
+    for (size_t offset = 0; offset < values.size(); offset += width) {
+        const float* row = values.data() + offset;
+        if (dimensions == width) {
+            vectors.push_back(std::vector<float>(row, row + width));
+            continue;
+        }
+        vectors.push_back(nomic ? npue::enc::nomic_matryoshka({row, width}, dimensions) :
+                                 npue::enc::normalize_embedding_prefix({row, width}, dimensions));
+    }
+    return vectors;
+}
+
+// A callback that stores the GTE sparse vector of each input from its final states.
+auto sparse_collector(const npue::enc::GteSparseHead& head, std::vector<Json>& sparse) {
+    return [&head, &sparse](size_t index, std::span<const float> hidden, std::span<const int32_t> ids) {
+        auto scores = head.score(hidden, ids);
+        std::vector<int32_t> indices;
+        std::vector<float> values;
+        indices.reserve(scores.size());
+        values.reserve(scores.size());
+        for (const auto& [id, score] : scores) {
+            indices.push_back(id);
+            values.push_back(score);
+        }
+        sparse[index] = {{"indices", std::move(indices)}, {"values", std::move(values)}};
+    };
 }
 
 Json embed(npue::enc::Embedder& model, const Json& request,
@@ -59,35 +107,12 @@ Json embed(npue::enc::Embedder& model, const Json& request,
     npue::enc::EmbedService::InspectRows inspect;
     if (return_sparse) {
         sparse.resize(inputs.size());
-        inspect = [&](size_t index, std::span<const float> hidden, std::span<const int32_t> ids) {
-            auto scores = sparse_head->score(hidden, ids);
-            std::vector<int32_t> indices;
-            std::vector<float> values;
-            indices.reserve(scores.size());
-            values.reserve(scores.size());
-            for (const auto& [id, score] : scores) {
-                indices.push_back(id);
-                values.push_back(score);
-            }
-            sparse[index] = {{"indices", std::move(indices)}, {"values", std::move(values)}};
-        };
+        inspect = sparse_collector(*sparse_head, sparse);
     }
     const auto width = static_cast<size_t>(model.hidden());
     const bool nomic = width == 768 && is_nomic_v15(model);
-    const bool gte = width == 768 && model.source_repo() == "Alibaba-NLP/gte-multilingual-base";
-    auto dimensions = width;
-    if (request.contains("dimensions")) {
-        const auto& requested = request.at("dimensions");
-        const bool nomic_width = nomic && (requested == 64 || requested == 128 ||
-                                           requested == 256 || requested == 512);
-        const bool gte_width = gte && requested >= 128 && requested <= width;
-        if (!requested.is_number_integer() || (requested != width && !nomic_width && !gte_width)) {
-            const auto supported = nomic ? "64, 128, 256, 512 or 768" :
-                gte ? "128 through 768" : std::to_string(width);
-            throw std::invalid_argument("supported dimensions are " + supported);
-        }
-        dimensions = requested.get<size_t>();
-    }
+    const bool gte = width == 768 && model.source_repo() == kGte;
+    const auto dimensions = requested_dimensions(request, width, nomic, gte);
 
     int64_t tokens = 0;
     double encode_ms = 0.0;
@@ -132,17 +157,8 @@ Json embed(npue::enc::Embedder& model, const Json& request,
     if (values.size() != inputs.size() * width ||
         !std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); }))
         throw std::runtime_error("encoder returned an invalid embedding");
-    auto vectors = Json::array();
-    for (size_t offset = 0; offset < values.size(); offset += width) {
-        const float* row = values.data() + offset;
-        if (dimensions == width) {
-            vectors.push_back(std::vector<float>(row, row + width));
-            continue;
-        }
-        vectors.push_back(nomic ? npue::enc::nomic_matryoshka({row, width}, dimensions) :
-                                 npue::enc::normalize_embedding_prefix({row, width}, dimensions));
-    }
-    Json output = {{"ok", true}, {"tokens", tokens}, {"vectors", std::move(vectors)}};
+    Json output = {{"ok", true}, {"tokens", tokens},
+                   {"vectors", reduced_vectors(values, width, dimensions, nomic)}};
     if (return_sparse) output["sparse_vectors"] = std::move(sparse);
     if (profile) {
         const auto& device = model.last_request_timing();
@@ -170,7 +186,8 @@ Json embed(npue::enc::Embedder& model, const Json& request,
     return output;
 }
 
-Json embed_fused(npue::fused::Encoder& model, const Json& request) {
+Json embed_fused(npue::fused::Encoder& model, const Json& request,
+                 const std::optional<npue::enc::GteSparseHead>& sparse_head) {
     const bool text_input = request.contains("texts");
     if (!request.is_object() || text_input == request.contains("token_ids"))
         throw std::invalid_argument("provide either texts or token_ids");
@@ -182,11 +199,12 @@ Json embed_fused(npue::fused::Encoder& model, const Json& request) {
     const bool profile = request.value("profile", false);
     if (length_only && !text_input)
         throw std::invalid_argument("length_only requires text inputs");
-    if (request.value("return_sparse", false))
+    const bool return_sparse = request.value("return_sparse", false);
+    if (return_sparse && !sparse_head)
         throw std::invalid_argument("this embedding pack does not provide GTE sparse output");
     const auto width = static_cast<size_t>(model.hidden());
-    if (request.contains("dimensions") && request.at("dimensions") != width)
-        throw std::invalid_argument("supported dimensions are " + std::to_string(width));
+    const bool nomic = model.source_repo() == kNomic;
+    const auto dimensions = requested_dimensions(request, width, nomic, model.source_repo() == kGte);
     std::vector<std::vector<int32_t>> ids;
     if (text_input) {
         bool fits = true;
@@ -210,12 +228,14 @@ Json embed_fused(npue::fused::Encoder& model, const Json& request) {
     }
     int64_t tokens = 0;
     const auto start = npue::enc::now_s();
-    const auto values = model.embed(ids, &tokens);
+    std::vector<Json> sparse(return_sparse ? ids.size() : 0);
+    npue::fused::Inspect inspect;
+    if (return_sparse) inspect = sparse_collector(*sparse_head, sparse);
+    const auto values = model.embed(ids, &tokens, inspect);
     const auto encode_ms = (npue::enc::now_s() - start) * 1000;
-    auto vectors = Json::array();
-    for (size_t offset = 0; offset < values.size(); offset += width)
-        vectors.push_back(std::vector<float>(values.begin() + offset, values.begin() + offset + width));
-    Json output = {{"ok", true}, {"tokens", tokens}, {"vectors", std::move(vectors)}};
+    Json output = {{"ok", true}, {"tokens", tokens},
+                   {"vectors", reduced_vectors(values, width, dimensions, nomic)}};
+    if (return_sparse) output["sparse_vectors"] = std::move(sparse);
     if (profile) {
         const auto& timing = model.timing;
         output["stage_timings"] = {
@@ -268,11 +288,15 @@ int main(int argc, char** argv) {
         if (npue::fused::is_design(argv[2])) {
             if (argc != 3) throw std::invalid_argument("the fused BERT design takes no attention directory");
             npue::fused::Encoder fused(argv[1], argv[2]);
+            std::optional<npue::enc::GteSparseHead> sparse;
+            const auto& packed = fused.packed_model();
+            if (packed.has("sparse.weight") || packed.has("sparse.bias"))
+                sparse.emplace(packed, fused.unigram_special_ids());
             reply(protocol, {{"ok", true}, {"protocol", 1}, {"dimensions", fused.hidden()},
                              {"context", fused.context()}, {"npu_attention", false},
-                             {"prompt_names", fused.prompt_names()}, {"sparse", false},
+                             {"prompt_names", fused.prompt_names()}, {"sparse", bool(sparse)},
                              {"length_probe", true}});
-            serve([&](const Json& request) { return embed_fused(fused, request); });
+            serve([&](const Json& request) { return embed_fused(fused, request, sparse); });
             return 0;
         }
         std::optional<npue::npu::BertAttentionFiles> files;

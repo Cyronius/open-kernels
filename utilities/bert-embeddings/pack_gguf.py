@@ -161,40 +161,70 @@ def design_file(design):
     return fused if fused.exists() else design / "gemm_rtp" / "design.json"
 
 
-def pack_fused(data, gguf_path, design, output, expected_hash):
-    """One .npue for open_kernels/designs/bert_fused: its weight stream, the embedding tables and the vocabulary."""
+NOMIC_PROMPTS = {name: f"{name}: " for name in ("search_document", "search_query", "clustering", "classification")}
+
+
+def xlmr_table(data, packer):
+    """The XLM-R tokenizer table that the packer tool makes from the GGUF's tokenizer.json."""
+    with TemporaryDirectory() as directory:
+        source, table = Path(directory) / "tokenizer.json", Path(directory) / "table.bin"
+        source.write_text(field(data, gguf.Keys.Tokenizer.HF_JSON), encoding="utf-8")
+        subprocess.run([str(packer.resolve(strict=True)), "xlmr-table", str(source), str(table)], check=True)
+        return np.fromfile(table, np.uint8)
+
+
+def pack_fused(data, gguf_path, design, packer, output, expected_hash):
+    """One .npue for open_kernels/designs/bert_fused: its weight stream, the embedding tables and the tokenizer."""
     sys.path.insert(0, str(FUSED))
     from bert_ref import Model
 
     name = field(data, "general.name")
     arch, repo, limit = MODELS.get(name, (None, None, 0))
-    width, heads, ffn = (field(data, f"bert.{key}") for key in ("embedding_length", "attention.head_count", "feed_forward_length"))
-    if arch != "bert" or (width, heads) not in ((384, 12), (768, 12), (1024, 16)) or ffn != 4 * width:
-        raise ValueError("the fused encoder supports the width-384, 768 and 1024 BERT embedding GGUFs")
-    pool = {1: "mean", 2: "cls"}.get(field(data, "bert.pooling_type"))
+    width, heads, ffn = (field(data, f"{arch}.{key}") for key in ("embedding_length", "attention.head_count", "feed_forward_length"))
+    widths = ((384, 12), (768, 12), (1024, 16)) if arch == "bert" else ((768, 12),)
+    if (width, heads) not in widths or ffn != 4 * width:
+        raise ValueError("the fused encoder supports the width-384, 768 and 1024 BERT, the Nomic v1.5 and the GTE embedding GGUFs")
+    pool = {1: "mean", 2: "cls"}.get(field(data, f"{arch}.pooling_type"))
     if pool is None:
         raise ValueError("unsupported embedding pooling")
     meta = json.loads(design.read_text(encoding="utf-8"))
     model = Model.from_gguf(gguf_path)
     stream = model.weight_stream()
-    if meta["layers"] != model.layers or meta["weight_bytes"] != stream.size or meta.get("width", 384) != width:
+    rotary = model.rope is not None
+    if (meta["layers"] != model.layers or meta["weight_bytes"] != stream.size or meta.get("width", 384) != width
+            or bool(meta.get("rope")) != rotary or meta.get("gate") != model.gate):
         raise ValueError("fused encoder geometry disagrees with the GGUF")
-    context = min(limit, field(data, "bert.context_length"), len(model.t["position"]))
-    vocab = [wordpiece_token(token) for token in field(data, "tokenizer.ggml.tokens")]
-    if field(data, "tokenizer.ggml.model") != "bert" or len(vocab) != len(model.t["word"]):
-        raise ValueError("GGUF vocabulary does not match the WordPiece embedding tensor")
-    text = "".join(token + "\n" for token in vocab).encode("utf-8")
-    writer = Writer({
+    config = {
         "arch": "bert_fused_int8", "source_repo": repo, "source_sha256": expected_hash,
         "num_layers": model.layers, "num_heads": heads, "hidden": width, "head_dim": width // heads, "intermediate": ffn,
-        "vocab_size": len(vocab), "max_seq_len": context, "pooling": pool, "l2_normalize": True,
-    }, flags=0)
+        "vocab_size": len(model.t["word"]), "pooling": pool, "l2_normalize": True,
+        # A rotary model has no position table: the design's token count is its limit on this route.
+        "max_seq_len": limit if rotary else min(limit, field(data, "bert.context_length"), len(model.t["position"])),
+    }
+    if model.gate:
+        config["ffn_gate"] = model.gate
+    if arch == "nomic-bert":
+        config.update(prompts=NOMIC_PROMPTS, prompt_default="search_document")
+    writer = Writer(config, flags=0)
     writer.add("fused.weights", stream, "U8", "fused", [stream.size])
     writer.add("embeddings.word", model.t["word"], "F32", "embedding", list(model.t["word"].shape))
-    position = model.t["position"][:context]
-    writer.add("embeddings.position", position, "F32", "embedding", list(position.shape))
+    if rotary:
+        writer.add("rope.frequencies", model.rope, "F32", "embedding", [len(model.rope)])
+    else:
+        position = model.t["position"][:config["max_seq_len"]]
+        writer.add("embeddings.position", position, "F32", "embedding", list(position.shape))
     writer.add("embeddings.token_type", model.t["type"][0], "F32", "embedding", [width])
-    writer.add("tokenizer.vocab", np.frombuffer(text, np.uint8), "U8", "tokenizer", [len(text)])
+    if arch == "new":
+        table = xlmr_table(data, packer)
+        writer.add("tokenizer.xlmr_table", table, "U8", "tokenizer", [table.size])
+        writer.add("sparse.weight", model.t["sparse.weight"], "F32", "sparse", [1, width])
+        writer.add("sparse.bias", model.t["sparse.bias"], "F32", "sparse", [1])
+    else:
+        vocab = [wordpiece_token(token) for token in field(data, "tokenizer.ggml.tokens")]
+        if field(data, "tokenizer.ggml.model") != "bert" or len(vocab) != len(model.t["word"]):
+            raise ValueError("GGUF vocabulary does not match the WordPiece embedding tensor")
+        text = "".join(token + "\n" for token in vocab).encode("utf-8")
+        writer.add("tokenizer.vocab", np.frombuffer(text, np.uint8), "U8", "tokenizer", [len(text)])
     writer.write(output)
 
 
@@ -217,12 +247,15 @@ def pack(gguf_path, design, packer, output, expected_hash, *, log=None):
     if name not in MODELS:
         raise ValueError(f"unsupported embedding GGUF {name!r}")
     arch, repo, max_context = MODELS[name]
+    fused = design_file(design).parent.name == "bert_fused"
+    # The fused encoder makes its own int8 rows, so an F16 or F32 source skips one quantization step.
+    types = {gguf.LlamaFileType.MOSTLY_Q8_0} | ({gguf.LlamaFileType.MOSTLY_F16, gguf.LlamaFileType.ALL_F32} if fused else set())
     if (field(data, "general.architecture") != arch or
-            field(data, "general.file_type") != int(gguf.LlamaFileType.MOSTLY_Q8_0) or
+            field(data, "general.file_type") not in {int(t) for t in types} or
             field(data, f"{arch}.attention.causal")):
         raise ValueError("expected the supported noncausal Q8_0 embedding GGUF")
-    if design_file(design).parent.name == "bert_fused":
-        return pack_fused(data, gguf_path, design_file(design), output, expected_hash)
+    if fused:
+        return pack_fused(data, gguf_path, design_file(design), packer, output, expected_hash)
     config = json.loads((design / "gemm_rtp" / "design.json").read_text(encoding="utf-8"))
     layout = config["b_layout"]
     length = config["seq"]
