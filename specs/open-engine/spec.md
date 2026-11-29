@@ -6478,7 +6478,10 @@ The optional `near_attention` field (`format: inkling2-near-v3`, `chunks: 80`) n
 one prefill block of up to 256 rows for all heads over 1,280 keys in one dispatch: the 1,024-key relative range
 before the block plus the block. The reader uses it for blocks of 17 to 256 rows that start on a 16-key position.
 Older full-attention keys go through the same stream in 1,280-key segments, or through the wide older-key route
-when the bundle has one. The host applies the sink and merges each segment's FP32 numerator, row maxima (log2
+when the bundle has one. Its optional `short` map names streams of the segment's last 16, 32, 48 or 64 chunks
+(`near-attention-<n>.bin`, the same image): a block less than 1,024 keys into the sequence runs the shortest one that
+holds every key from 0, with its key base 16 (80 - n) keys later; the strip table keeps its 80-chunk layout and the
+stream reads its last n chunks. The chunks left out hold no key, so the sums are the full stream's bits. The host applies the sink and merges each segment's FP32 numerator, row maxima (log2
 units) and masses. In v3 (2026-11-27) QK and PV run on the bfp16 matrix multiply and the operands are 8 x 8
 bfp16 sub-tiles (72 bytes) in two panels, hi and lo = x - hi: Q as [row octet][dim octet][panel] with query rows as
 a sub-tile's rows, a 16-key chunk of K as [key octet][dim octet][panel] with keys as rows, and of V as

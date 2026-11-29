@@ -1292,7 +1292,14 @@ struct NearAttention {
     size_t chunks, span;
     xrt::hw_context context;
     xrt::kernel kernel;
-    xrt::bo insts, query, kv, output;
+    xrt::bo query, kv, output;
+    // The full segment's stream, then the streams of its last chunks (manifest near_attention "short"), shortest
+    // first: a segment that would start before the sequence runs as the shortest that holds all of its keys.
+    struct Stream {
+        size_t chunks = 0, count = 0;
+        xrt::bo insts;
+    };
+    std::vector<Stream> streams;
     // A second set of launch buffers: one launch is packed while the other set's launch is on the device.
     xrt::bo query_other, kv_other, output_other;
     size_t count = 0;
@@ -1322,19 +1329,43 @@ struct NearAttention {
         for (auto& e : encoded) e.index.clear();
     }
 
-    NearAttention(xrt::device& device, const std::filesystem::path& root, size_t chunk_count)
+    NearAttention(xrt::device& device, const std::filesystem::path& root, size_t chunk_count,
+                  const std::vector<size_t>& short_chunks)
         : chunks(chunk_count), span(chunk_count * chunk) {
         const xrt::xclbin image((root / "near-attention.xclbin").string());
         context = xrt::hw_context(device, device.register_xclbin(image));
         kernel = xrt::kernel(context, "MLIR_AIE");
-        const auto words = read_stream(root / "near-attention.bin");
-        count = words.size();
-        insts = xrt::bo(device, count * sizeof(uint32_t), xrt::bo::flags::cacheable, kernel.group_id(1));
-        std::memcpy(insts.map<void*>(), words.data(), count * sizeof(uint32_t));
-        insts.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        const auto load = [&](size_t count_of_chunks, const std::filesystem::path& path) {
+            auto& stream = streams.emplace_back();
+            const auto words = read_stream(path);
+            stream.chunks = count_of_chunks;
+            stream.count = words.size();
+            stream.insts = xrt::bo(device, stream.count * sizeof(uint32_t), xrt::bo::flags::cacheable, kernel.group_id(1));
+            std::memcpy(stream.insts.map<void*>(), words.data(), stream.count * sizeof(uint32_t));
+            stream.insts.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        };
+        load(chunks, root / "near-attention.bin");
+        // Test-only: INKLING2_TEST_NO_SHORT_NEAR=1 runs every segment as all its chunks.
+        if (!std::getenv("INKLING2_TEST_NO_SHORT_NEAR"))
+            for (const size_t count_of_chunks : short_chunks)
+                load(count_of_chunks, root / ("near-attention-" + std::to_string(count_of_chunks) + ".bin"));
         query = xrt::ext::bo(device, padded_bo(query_bytes));
         kv = xrt::ext::bo(device, padded_bo(2 * kv_heads * chunks * key_bytes));
         output = xrt::ext::bo(device, padded_bo(output_values * sizeof(float)));
+    }
+
+    const Stream& full() const { return streams.front(); }
+
+    // The stream for the segment whose first chunk is at `kbase`: the full one, or, when keys before the
+    // sequence start would fill its first chunks, the shortest one that holds every key from 0. A short stream of
+    // n chunks is the full segment's last n: chunk c of it is chunk c + chunks - n of the full one, and its keys
+    // start at kbase + 16 (chunks - n). The chunks it leaves out hold no key, which the kernel skips anyway.
+    const Stream& shorter(long kbase) const {
+        if (kbase >= 0) return full();
+        const size_t empty = static_cast<size_t>(-kbase) / chunk;
+        for (size_t at = 1; at < streams.size(); ++at)
+            if (streams[at].chunks + empty >= chunks) return streams[at];
+        return full();
     }
 
     // Strip (chunk c, core i) holds table rows for distances 1024 + 32i - 16c - 15 + x, x < 47; the frame of
@@ -1365,7 +1396,8 @@ struct NearAttention {
         return bo;
     }
 
-    void pack_query(const Inkling2AttentionView& view) {
+    // `skipped`: the chunks a short stream leaves out (its chunk 0 is chunk `skipped` of the strip geometry).
+    void pack_query(const Inkling2AttentionView& view, size_t skipped = 0) {
         constexpr float scale = 0.08838834764831844f * 1.4426950408889634f, log2e = 1.4426950408889634f;
         auto* base = query.map<uint8_t*>();
 #pragma omp parallel for schedule(static)
@@ -1379,7 +1411,7 @@ struct NearAttention {
                 auto* prime = reinterpret_cast<uint16_t*>(q + q_bytes + meta_bytes);
                 std::fill_n(prime, prime_words, uint16_t{0});
                 for (size_t y = 0; y + fresh + 1 < strip; ++y) {
-                    const long distance = strip_distance(0, w, y + fresh);
+                    const long distance = strip_distance(skipped, w, y + fresh);
                     if (distance < 0 || distance >= static_cast<long>(extent)) continue;
                     for (size_t d = 0; d < relative_dim; ++d)
                         prime[d * prime_columns + y] = f32_to_bf16(view.table[distance * relative_dim + d]);
@@ -1418,7 +1450,8 @@ struct NearAttention {
     // K then V planes of [kv head][chunk] bfp16 chunks (hi and lo panels). Keys outside [low, position + rows)
     // are zero. K sub-tiles are [key octet][dim octet] with keys as rows; V sub-tiles are [dim octet][key octet]
     // with dims as rows, eight keys each.
-    void pack_kv(const Inkling2AttentionView& view, long kbase, long low, bool reuse) {
+    void pack_kv(const Inkling2AttentionView& view, long kbase, long low, bool reuse, size_t count = 0) {
+        const size_t chunks = count ? count : this->chunks;
         auto* dst = kv.map<uint8_t*>();
         const long end = static_cast<long>(view.position + view.rows);
         const long long jobs = static_cast<long long>(2 * kv_heads * chunks);
@@ -1824,6 +1857,17 @@ public:
                         block->at("chunks").get<size_t>() != 80)
                         fail("unsupported near attention bundle");
                     near_chunks_ = block->at("chunks").get<size_t>();
+                    // Streams of the segment's last chunks (16, 32, 48 or 64 of 80), for blocks less than the
+                    // relative extent into the sequence; their image is the full stream's.
+                    if (const auto short_streams = block->find("short"); short_streams != block->end())
+                        for (const auto& [chunks, file] : short_streams->items()) {
+                            const size_t count = std::stoul(chunks);
+                            if (!count || count >= near_chunks_ || count % 16 ||
+                                file.get<std::string>() != "near-attention-" + chunks + ".bin")
+                                fail("unsupported short near attention stream");
+                            near_short_.push_back(count);
+                        }
+                    std::sort(near_short_.begin(), near_short_.end());
                 }
                 const auto check_tier = [&](const std::string& name) {
                     if (kernels.at(name).at("insts") != name + ".bin") fail("invalid relative attention stream path");
@@ -3404,7 +3448,7 @@ private:
     std::vector<float> project_near(const Inkling2AttentionView& view) {
         using namespace attention_layout;
         using Near = NearAttention;
-        if (!near_) near_ = std::make_unique<Near>(device_, root_, near_chunks_);
+        if (!near_) near_ = std::make_unique<Near>(device_, root_, near_chunks_, near_short_);
         auto& attention = *near_;
         std::vector<float> out(view.rows * q_width, 0.0f), peaks(view.rows * heads), masses(view.rows * heads);
         std::copy_n(view.sinks, peaks.size(), peaks.begin());
@@ -3423,16 +3467,20 @@ private:
             return fallback;
         }
         const auto& strips = attention.layer_strips(device_, view);
-        attention.pack_query(view);
+        // A segment that would start before the sequence does runs as its last chunks only (Near::shorter).
+        const auto& last = attention.shorter(kbase);
+        attention.pack_query(view, attention.chunks - last.chunks);
         const long span = static_cast<long>(attention.span);
         long first = view.window ? kbase : kbase - (kbase > covered ? (kbase - covered + span - 1) / span * span : 0);
         for (; first <= kbase; first += span) {
-            const long low = std::max(first, std::max(covered, 0L));
-            attention.set_meta(view, first, low);
-            attention.pack_kv(view, first, low, first == kbase);
-            const auto* state = dispatch(attention.kernel, attention.insts, attention.count, attention.query,
+            const auto& stream = first == kbase ? last : attention.full();
+            const long start = first + static_cast<long>((attention.chunks - stream.chunks) * Near::chunk);
+            const long low = std::max(start, std::max(covered, 0L));
+            attention.set_meta(view, start, low);
+            attention.pack_kv(view, start, low, first == kbase, stream.chunks);
+            const auto* state = dispatch(attention.kernel, stream.insts, stream.count, attention.query,
                                          attention.kv, &strips, attention.output, Near::output_values,
-                                         "near attention", true, near_route());
+                                         "near attention", true, near_route(stream.chunks));
             Near::merge(state, out.data(), peaks.data(), masses.data(), view.rows);
         }
         for (size_t lane = 0; lane < masses.size(); ++lane) {
@@ -3457,7 +3505,7 @@ private:
             std::getenv("INKLING2_TEST_NEAR_CHECK"))
             return false;
         if (failed_) fail("the previous dispatch failed; recreate the projector");
-        if (!near_) near_ = std::make_unique<Near>(device_, root_, near_chunks_);
+        if (!near_) near_ = std::make_unique<Near>(device_, root_, near_chunks_, near_short_);
         auto& attention = *near_;
         struct Block {
             size_t index = 0, rows = 0;
@@ -3467,7 +3515,9 @@ private:
         std::unique_ptr<Block> flying;
         xrt::run run;
         xrt::bo flying_output;
-        ElfSets::Route* const route = near_route();
+        // The route of the launch in flight (its run goes back to it when it lands) and of the next.
+        ElfSets::Route* flying_route = nullptr;
+        ElfSets::Route* route = near_route();
         // The set's configure kernel runs on the device while the host packs the first block.
         if (route) elf_->enter(route->set, timeout_);
         // Waits for the launch in flight and returns its tile; the caller merges it after starting the next one.
@@ -3477,7 +3527,7 @@ private:
                 if (landed_state == ERT_CMD_STATE_TIMEOUT) run.abort();
                 fail("dispatch failed for near attention (state " + std::to_string(landed_state) + ")");
             }
-            if (route) ElfSets::give(*route, run);
+            if (flying_route) ElfSets::give(*flying_route, run);
             flying_output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, Near::output_values * sizeof(float), 0);
             NpuExperts::read_fence();
             const auto* tile = flying_output.map<const float*>();
@@ -3513,21 +3563,24 @@ private:
             block->peaks.assign(view.sinks, view.sinks + view.rows * heads);
             block->masses.assign(view.rows * heads, 1.0f);
             const xrt::bo& table = attention.layer_strips(device_, view);
-            // Pack this block's one launch (the segment that ends at the block) into the set that is not on the
-            // device.
+            // Pack this block's one launch (the segment that ends at the block, its last chunks only when it
+            // would start before the sequence) into the set that is not on the device.
             if (flying) attention.flip(device_);
-            attention.pack_query(view);
-            attention.set_meta(view, kbase, std::max(kbase, 0L));
-            attention.pack_kv(view, kbase, std::max(kbase, 0L), true);
+            const auto& stream = attention.shorter(kbase);
+            const long start = kbase + static_cast<long>((attention.chunks - stream.chunks) * Near::chunk);
+            attention.pack_query(view, attention.chunks - stream.chunks);
+            attention.set_meta(view, start, std::max(start, 0L));
+            attention.pack_kv(view, start, std::max(start, 0L), true, stream.chunks);
             const float* landed = flying ? land() : nullptr;
+            route = near_route(stream.chunks);
             if (route) elf_->enter(route->set, timeout_);
             else leave_elf();
             xrt::run next = route ? ElfSets::take(*route) : xrt::run(attention.kernel);
             const int base = route ? 0 : 3;
             if (!route) {
                 next.set_arg(0, 3);
-                next.set_arg(1, attention.insts);
-                next.set_arg(2, static_cast<int>(attention.count));
+                next.set_arg(1, stream.insts);
+                next.set_arg(2, static_cast<int>(stream.count));
             }
             next.set_arg(base, attention.query);
             next.set_arg(base + 1, attention.kv);
@@ -3538,6 +3591,7 @@ private:
             // The launch that landed is merged while this one runs.
             if (landed) finish(landed, std::move(flying));
             run = next;
+            flying_route = route;
             flying_output = attention.output;
             flying = std::move(block);
         }
@@ -3846,6 +3900,7 @@ private:
     std::unique_ptr<attention_layout::WideOldAttention> wide_old_;
     std::unique_ptr<attention_layout::NearAttention> near_;
     size_t near_chunks_ = 0;
+    std::vector<size_t> near_short_;
     bool decode_attention_ = false;
     // Decode and verify rows read K/V codes of these widths with BF16 scales (0: BF16 rows).
     attention_layout::KvRecord kv_record_;
@@ -3966,7 +4021,11 @@ private:
         if (elf_) elf_->current.clear();
     }
 
-    ElfSets::Route* near_route() { return elf_ ? elf_->find("near-attention.bin") : nullptr; }
+    ElfSets::Route* near_route(size_t chunks = 0) {
+        if (!elf_) return nullptr;
+        return elf_->find(!chunks || chunks == near_chunks_ ? std::string("near-attention.bin")
+                                                           : "near-attention-" + std::to_string(chunks) + ".bin");
+    }
 
     // Expert `id`'s plane of a pool as a buffer of its own, for the ELF kernels of the expert legs.
     const xrt::bo& plane(const xrt::bo& pool, size_t id, size_t stride) {

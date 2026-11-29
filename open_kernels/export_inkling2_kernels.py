@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 from recipes.inkling2_routed import (BFP_EXPERT_ROWS, DENSE_BFP16, DENSE_BFP16_ROWS, FORMATS, KV_FORMATS, NEAR_ATTENTION_CHUNKS,
+                                     NEAR_ATTENTION_SHORT,
                                      VISION_ATTENTION_ROWS, VISION_PROJECTIONS, WIDE_OLD_ATTENTION_KEYS,
                                      static_kv_chunks)
 
@@ -109,6 +110,10 @@ def kernel_builds(wide_old_attention=False, head_pair=False, singleton_decode=Fa
             INKLING2_CONTROLLER_COUNT=count, INKLING2_CONTROLLER_FIRST=first)
     if near_attention:
         yield "near-attention", "inkling2/near_attention.py", dict(INKLING2_NEAR_CHUNKS=NEAR_ATTENTION_CHUNKS)
+        # The segments of blocks that start less than the relative extent into the sequence: the last chunks only.
+        for chunks in NEAR_ATTENTION_SHORT:
+            yield f"near-attention-{chunks}", "inkling2/near_attention.py", dict(
+                INKLING2_NEAR_CHUNKS=chunks, INKLING2_NEAR_TABLE_CHUNKS=NEAR_ATTENTION_CHUNKS)
     if wide_old_attention:
         for keys in WIDE_OLD_ATTENTION_KEYS:
             yield f"wide-old-attention-{keys}", "inkling2/wide_old_attention.py", dict(INKLING2_WIDE_KEYS=keys)

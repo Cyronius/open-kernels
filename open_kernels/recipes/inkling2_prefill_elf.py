@@ -41,13 +41,14 @@ FORMAT = "inkling2-prefill-elf-v1"
 SETS = {
     "dense": (("dense-bfp16-fused", "dense-bfp16-fused.bin"), ("dense-bfp16-query", "dense-bfp16-query.bin"),
               ("dense-bfp16-kv", "dense-bfp16-kv.bin"), ("dense-bfp16-output", "dense-bfp16-output.bin")),
-    "near": (("near-attention", "near-attention.bin"),),
+    "near": (("near-attention", "near-attention.bin"),
+             *((f"near-attention-{c}", f"near-attention-{c}.bin") for c in (16, 32, 48, 64))),
     "xiq4": (("prefill-iq4-up-slots", "prefill-iq4-up.bin"), ("prefill-iq4-down-slots", "prefill-iq4-down.bin")),
     "xq8": (("prefill-q8-up-slots", "prefill-q8-up.bin"), ("prefill-q8-down-slots", "prefill-q8-down.bin")),
     "wide": (("wide-old-attention-4096", "wide-old-attention-4096.bin"),
              ("wide-old-attention-16384", "wide-old-attention-16384.bin")),
 }
-# Sets a bundle may lack (their builds are options of the export).
+# Sets a bundle may lack (their builds are options of the export), and streams a set may lack.
 OPTIONAL = ("wide",)
 
 
@@ -76,6 +77,8 @@ def compose(build_dir: Path, bundle: Path, jobs: int = 6, log=print) -> dict:
     """Builds <bundle>/prefill.elf from the stream builds and returns the manifest's `prefill_elf` entry."""
     chosen = {s: streams for s, streams in SETS.items()
               if s not in OPTIONAL or all((bundle / instruction).is_file() for _, instruction in streams)}
+    # The short near attention streams only when the bundle carries them.
+    chosen["near"] = tuple(st for st in chosen["near"] if (bundle / st[1]).is_file())
     prjs = {(s, kernel_name(b)): build_dir / b / "final.prj" for s, streams in chosen.items() for b, _ in streams}
     for key, prj in prjs.items():
         if not (prj / "aie.mlir").is_file():

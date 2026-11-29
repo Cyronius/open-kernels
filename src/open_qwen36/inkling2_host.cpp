@@ -319,9 +319,102 @@ void touch(const Projection& matrix) {
 }
 
 #ifdef __AVX2__
+#ifdef INKLING2_AVX512_DOTS
+// dot_wide_bf16 on 16-lane registers, as dot_wide_avx512.
+#define INKLING2_BF16X16(at) _mm512_castsi512_ps(_mm512_slli_epi32( \
+    _mm512_cvtepu16_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(at))), 16))
+#define INKLING2_BF16X8(at) _mm256_castsi256_ps( \
+    _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(at))), 16))
+__attribute__((target("avx512f,avx2,fma"))) inline float dot_wide_bf16_avx512(const float* a, const uint16_t* b, size_t n) {
+    __m512 s01 = _mm512_setzero_ps(), s23 = s01;
+    size_t j = 0;
+    for (; j + 32 <= n; j += 32) {
+        s01 = _mm512_fmadd_ps(_mm512_loadu_ps(a + j), INKLING2_BF16X16(b + j), s01);
+        s23 = _mm512_fmadd_ps(_mm512_loadu_ps(a + j + 16), INKLING2_BF16X16(b + j + 16), s23);
+    }
+    __m256 s0 = _mm512_castps512_ps256(s01);
+    const __m256 s1 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s01), 1));
+    const __m256 s2 = _mm512_castps512_ps256(s23);
+    const __m256 s3 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s23), 1));
+    for (; j + 8 <= n; j += 8) s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), INKLING2_BF16X8(b + j), s0);
+    const __m256 sum = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    const __m128 half = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+    float lanes[4];
+    _mm_storeu_ps(lanes, half);
+    float total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (; j < n; ++j) {
+        const uint32_t bits = static_cast<uint32_t>(b[j]) << 16;
+        float value;
+        std::memcpy(&value, &bits, sizeof(value));
+        total += a[j] * value;
+    }
+    return total;
+}
+#endif
+
+#ifdef INKLING2_AVX512_DOTS
+// Eight dot_wide_bf16 at once, each with its own accumulators in its own order: the same bits as eight calls, with
+// eight times the independent multiply-add chains (one dot is bound by their latency). SharedA: one row a against
+// eight weight rows b[k] (a decode row); otherwise eight rows a[k] against one weight row b, widened once a step.
+#define INKLING2_DOT8(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+template <bool SharedA>
+__attribute__((target("avx512f,avx2,fma"))) inline void dot_wide_bf16_8_avx512(const float* const* a, const uint16_t* const* b,
+                                                                             size_t n, float* out) {
+#define INKLING2_DECL(k) __m512 p##k = _mm512_setzero_ps(), q##k = p##k;
+    INKLING2_DOT8(INKLING2_DECL)
+#undef INKLING2_DECL
+    size_t j = 0;
+    for (; j + 32 <= n; j += 32) {
+        if constexpr (SharedA) {
+            const __m512 x0 = _mm512_loadu_ps(a[0] + j), x1 = _mm512_loadu_ps(a[0] + j + 16);
+#define INKLING2_STEP(k) \
+            p##k = _mm512_fmadd_ps(x0, INKLING2_BF16X16(b[k] + j), p##k); \
+            q##k = _mm512_fmadd_ps(x1, INKLING2_BF16X16(b[k] + j + 16), q##k);
+            INKLING2_DOT8(INKLING2_STEP)
+#undef INKLING2_STEP
+        } else {
+            const __m512 w0 = INKLING2_BF16X16(b[0] + j), w1 = INKLING2_BF16X16(b[0] + j + 16);
+#define INKLING2_STEP(k) \
+            p##k = _mm512_fmadd_ps(_mm512_loadu_ps(a[k] + j), w0, p##k); \
+            q##k = _mm512_fmadd_ps(_mm512_loadu_ps(a[k] + j + 16), w1, q##k);
+            INKLING2_DOT8(INKLING2_STEP)
+#undef INKLING2_STEP
+        }
+    }
+    const auto finish = [&](size_t k, __m512 s01, __m512 s23) __attribute__((target("avx512f,avx2,fma"))) {
+        const float* ak = a[SharedA ? 0 : k];
+        const uint16_t* bk = b[SharedA ? k : 0];
+        __m256 s0 = _mm512_castps512_ps256(s01);
+        const __m256 s1 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s01), 1));
+        const __m256 s2 = _mm512_castps512_ps256(s23);
+        const __m256 s3 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s23), 1));
+        size_t i = j;
+        for (; i + 8 <= n; i += 8) s0 = _mm256_fmadd_ps(_mm256_loadu_ps(ak + i), INKLING2_BF16X8(bk + i), s0);
+        const __m256 sum = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+        const __m128 half = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+        float lanes[4];
+        _mm_storeu_ps(lanes, half);
+        float total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+        for (; i < n; ++i) {
+            const uint32_t bits = static_cast<uint32_t>(bk[i]) << 16;
+            float value;
+            std::memcpy(&value, &bits, sizeof(value));
+            total += ak[i] * value;
+        }
+        out[k] = total;
+    };
+#define INKLING2_FINISH(k) finish(k, p##k, q##k);
+    INKLING2_DOT8(INKLING2_FINISH)
+#undef INKLING2_FINISH
+}
+#endif
+
 // dot_wide with b given as BF16 bits: the same four accumulators, in the same order, over the same products when b's
 // values are BF16 values (widening one is exact).
 inline float dot_wide_bf16(const float* a, const uint16_t* b, size_t n) {
+#ifdef INKLING2_AVX512_DOTS
+    if (inkling2_cpu::avx512_dots()) return dot_wide_bf16_avx512(a, b, n);
+#endif
     const auto load = [](const uint16_t* at) {
         return _mm256_castsi256_ps(
             _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(at))), 16));
@@ -349,6 +442,26 @@ inline float dot_wide_bf16(const float* a, const uint16_t* b, size_t n) {
     return total;
 }
 #endif
+
+// Dots of the pairs (a[k], b[k]), k < count, into out[k]: dot_wide_bf16's bits, eight at a time where the
+// processor has 16-lane registers and eight consecutive pairs share their row or their weights.
+inline void dot_wide_bf16_pairs(const float* const* a, const uint16_t* const* b, size_t count, size_t n, float* out) {
+    size_t k = 0;
+#ifdef INKLING2_AVX512_DOTS
+    if (inkling2_cpu::avx512_dots())
+        for (; k + 8 <= count; k += 8) {
+            bool same_a = true, same_b = true;
+            for (size_t i = 1; i < 8; ++i) {
+                same_a = same_a && a[k + i] == a[k];
+                same_b = same_b && b[k + i] == b[k];
+            }
+            if (same_a) dot_wide_bf16_8_avx512<true>(a + k, b + k, n, out + k);
+            else if (same_b) dot_wide_bf16_8_avx512<false>(a + k, b + k, n, out + k);
+            else for (size_t i = 0; i < 8; ++i) out[k + i] = dot_wide_bf16(a[k + i], b[k + i], n);
+        }
+#endif
+    for (; k < count; ++k) out[k] = dot_wide_bf16(a[k], b[k], n);
+}
 
 // The matrix's values as BF16 bits, when every one of them is a BF16 value (else empty).
 std::vector<uint16_t> bf16_copy(const Projection& matrix) {
@@ -406,7 +519,7 @@ struct Controller {
     void apply_wide(Rows& x, const Rows& message, float eps) const {
         // Eight rows against a weight row at a time: a block reads the 2.4 MB of weights once for every eight
         // rows, not for every row. Each (row, weight row) dot is the one a single row computes. (Groups of 32
-        // measured the same.)
+        // measured the same, and slower once the dots went eight at a time: 288 against 247 ms a 1K prompt.)
         constexpr size_t group = 8;
         const size_t begin = 0, end = x.count(), count = end;
         const long long groups = static_cast<long long>((count + group - 1) / group);
@@ -428,20 +541,53 @@ struct Controller {
                     }
                 }
                 const bool bf16 = half();
-                for (size_t r = 0; r < rank; ++r) {
-                    for (size_t t = 0; t < rows; ++t)
-                        z[t * rank + r] = bf16 ? dot_wide_bf16(joined.data() + t * 2 * hidden, down16.data() + r * 2 * hidden,
-                                                               2 * hidden)
-                                               : dot_wide(joined.data() + t * 2 * hidden, down.f32 + r * 2 * hidden, 2 * hidden);
+                // BF16 weights: the dots go eight at a time (dot_wide_bf16_pairs), the same bits as one by one.
+                constexpr size_t batch = 8 * group;
+                std::array<const float*, batch> left;
+                std::array<const uint16_t*, batch> right;
+                std::array<float, batch> dots;
+                if (bf16) {
+                    for (size_t r0 = 0; r0 < rank; r0 += 8) {
+                        size_t pairs = 0;
+                        for (size_t r = r0; r < std::min(rank, r0 + 8); ++r)
+                            for (size_t t = 0; t < rows; ++t, ++pairs) {
+                                left[pairs] = joined.data() + t * 2 * hidden;
+                                right[pairs] = down16.data() + r * 2 * hidden;
+                            }
+                        dot_wide_bf16_pairs(left.data(), right.data(), pairs, 2 * hidden, dots.data());
+                        pairs = 0;
+                        for (size_t r = r0; r < std::min(rank, r0 + 8); ++r)
+                            for (size_t t = 0; t < rows; ++t) z[t * rank + r] = dots[pairs++];
+                    }
+                } else {
+                    for (size_t r = 0; r < rank; ++r)
+                        for (size_t t = 0; t < rows; ++t)
+                            z[t * rank + r] = dot_wide(joined.data() + t * 2 * hidden, down.f32 + r * 2 * hidden, 2 * hidden);
                 }
                 for (size_t j = 0; j < hidden; j += 8) {
                     alignas(32) float g[group][8], f[group][8];
-                    for (size_t lane = 0; lane < 8; ++lane) {
-                        const size_t at = (j + lane) * rank;
-                        for (size_t t = 0; t < rows; ++t) {
-                            const float* zt = z.data() + t * rank;
-                            g[t][lane] = bf16 ? dot_wide_bf16(zt, gain16.data() + at, rank) : dot_wide(zt, gain.f32 + at, rank);
-                            f[t][lane] = bf16 ? dot_wide_bf16(zt, forget16.data() + at, rank) : dot_wide(zt, forget.f32 + at, rank);
+                    if (bf16) {
+                        for (const auto* plane : {gain16.data(), forget16.data()}) {
+                            size_t pairs = 0;
+                            for (size_t lane = 0; lane < 8; ++lane)
+                                for (size_t t = 0; t < rows; ++t, ++pairs) {
+                                    left[pairs] = z.data() + t * rank;
+                                    right[pairs] = plane + (j + lane) * rank;
+                                }
+                            dot_wide_bf16_pairs(left.data(), right.data(), pairs, rank, dots.data());
+                            auto& into = plane == gain16.data() ? g : f;
+                            pairs = 0;
+                            for (size_t lane = 0; lane < 8; ++lane)
+                                for (size_t t = 0; t < rows; ++t) into[t][lane] = dots[pairs++];
+                        }
+                    } else {
+                        for (size_t lane = 0; lane < 8; ++lane) {
+                            const size_t at = (j + lane) * rank;
+                            for (size_t t = 0; t < rows; ++t) {
+                                const float* zt = z.data() + t * rank;
+                                g[t][lane] = dot_wide(zt, gain.f32 + at, rank);
+                                f[t][lane] = dot_wide(zt, forget.f32 + at, rank);
+                            }
                         }
                     }
                     for (size_t t = 0; t < rows; ++t) {

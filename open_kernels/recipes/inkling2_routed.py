@@ -25,6 +25,9 @@ WIDE_OLD_ATTENTION_KEYS = (4096, 16384)
 WIDE_OLD_ATTENTION_FORMAT = "bfp16-qk-pv-v1"
 NEAR_ATTENTION_FORMAT = "inkling2-near-v3"
 NEAR_ATTENTION_CHUNKS = 80
+# Streams of the last chunks of the near segment only, for blocks within the relative extent of the sequence start
+# (manifest near_attention "short"; their image is the full stream's, the control code is their own).
+NEAR_ATTENTION_SHORT = (16, 32, 48, 64)
 LOOP_CONTROLLER_FORMAT = "inkling2-controller-v1"
 LOOP_CONTROLLER_STREAMS = ("qkv", "ffn")
 # The screening head: the engine packs round(q * 7.5 / 127) in [-8, 7] of the Q8_0 head's codes as Q4_0-native
@@ -88,14 +91,21 @@ def check_wide_old_attention(roots):
             raise ValueError(f"{keys}-key stream must use split BFP16 scores and values")
 
 
-def check_near_attention(root):
+def check_near_attention(root, chunks=NEAR_ATTENTION_CHUNKS):
     if check_image({"near": root}) != 32:
         raise ValueError("near attention requires 32 worker cores")
     ir = (root / "final.prj/input_with_addresses.mlir").read_text(encoding="utf-8")
     writes = set(re.findall(r"aiex\.npu\.rtp_write\(@chunks_(\d+_\d+), 0, %c(\d+)_i32\)", ir))
-    expected = {(f"{col}_{row}", str(NEAR_ATTENTION_CHUNKS)) for col in range(8) for row in range(4)}
+    expected = {(f"{col}_{row}", str(chunks)) for col in range(8) for row in range(4)}
     if writes != expected:
-        raise ValueError(f"near attention stream must walk {NEAR_ATTENTION_CHUNKS} key chunks on every worker")
+        raise ValueError(f"near attention stream must walk {chunks} key chunks on every worker")
+
+
+def same_core_image(a, b):
+    """The two builds' cores run the same programs (their xclbins differ in the build's stamps)."""
+    elfs = lambda root: sorted((p.relative_to(root / "final.prj").as_posix(), p.read_bytes())
+                               for p in (root / "final.prj").glob("elfs_main_core_*/**/*.elf"))
+    return elfs(a) == elfs(b) and bool(elfs(a))
 
 
 def split_scale_prefill(roots):
@@ -464,6 +474,18 @@ def main():
         direct["contexts"]["near-attention"] = "near-attention.xclbin"
         direct["kernels"]["near-attention"] = {"insts": "near-attention.bin"}
         manifest["near_attention"] = {"format": NEAR_ATTENTION_FORMAT, "chunks": NEAR_ATTENTION_CHUNKS}
+        short = {}
+        for chunks in NEAR_ATTENTION_SHORT:
+            root = args.near_attention.parent / f"near-attention-{chunks}"
+            if not (root / "insts.bin").is_file():
+                continue
+            check_near_attention(root, chunks)
+            if not same_core_image(args.near_attention, root):
+                raise ValueError(f"{root} does not run the full near attention stream's core programs")
+            shutil.copyfile(root / "insts.bin", args.output / f"near-attention-{chunks}.bin")
+            short[str(chunks)] = f"near-attention-{chunks}.bin"
+        if short:
+            manifest["near_attention"]["short"] = short
     if singleton:
         image = "singleton-decode.xclbin"
         shutil.copyfile(singleton["iq4-up"] / "final.xclbin", args.output / image)

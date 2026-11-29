@@ -7165,6 +7165,28 @@ the experts 5 ms. Host thread count (1, 4, 16) does not change decode.
 same bits): the controller stage went from 275 to 160 ms per 1K prompt and the input projection from 500 to 630, a
 query launch being shorter than the rows' work put behind it.
 
+**Quiet machine after these** (`bench/dev-14.json`, Phlegm `49f3063`, `bundle-b7`, 19:42-19:49, GPU idle): prefill
+308.7 / 391.8 / 433.9 / 452.4 tok/s at 512 / 1K / 2K / 4K (288 / 372 / 421 / 445 before), decode 9.32 / 9.06 / 8.96
+/ 8.84 tok/s. Prefill at 1K is 83.0% of Artlite's 472, decode 78.8% of 11.5. Serve smoke 9/9.
+
+**A decode token pays for a context entry.** The head screen is its own image: the first launch after it (the next
+token's first input projection) took 3.4 ms where the others take 0.6 (diagnostic timing, a quiet moment), so
+re-entering the decode image is about 2.8 ms a token. Putting the screen into the decode image's context (an IQ4_NL
+screen plane through the image's own IQ4_NL projection, eleven launches) would trade that for about 1.6 ms of
+launches and stream: about 1.2 ms a token.
+
+**Two more, the same bits:**
+
+- Near attention blocks less than 1,024 keys into the sequence run streams of their segment's last 16-64 chunks
+  (manifest `near_attention.short`, `bundle-c7`): an empty chunk still cost its frames and its loop, about 1 ms of a
+  near launch with all 80 empty. Over a warm 1K prefill under load, attention went from 16.6% to 15.2% of the block in
+  six alternating runs (`gates/min-near`), about 40 ms on a quiet machine.
+- The wide dots on 16-lane registers (each lane takes the same values in the same order) and the controller's BF16
+  dots eight at a time, sharing a row (decode) or a weight row (a block's eight rows): standalone 2x for a block's
+  rows and 1.5x for a decode row, the same bits on every length tried. Prefill controllers 318 to 247 ms a 1K prompt
+  under load (`gates/min-avx3`); decode's controller did not move (it is bound by reading its weights). Groups of 32
+  rows were slower (288 ms).
+
 Left for decode, each estimated for a quiet machine: the relative bias read from a per-head line in the query record
 instead of being rewritten into every live K/V record each token (the rewrite and the record syncs are about 2-3 ms);
 Q8_0 frames with the file's 2-byte scale (2.3 ms; the decode and prefill Q8 legs share one pool format); the fused

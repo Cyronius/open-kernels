@@ -52,8 +52,12 @@ def linear(total, offset, length):
 
 
 @iron.jit(aiecc_flags=['--dynamic-objFifos', '--alloc-scheme=basic-sequential'])
-def near_attention(Q: In, KV: In, S: In, O: Out, *, chunks: CompileTime[int]):
-    assert 0 < chunks <= 1023
+def near_attention(Q: In, KV: In, S: In, O: Out, *, chunks: CompileTime[int], table_chunks: CompileTime[int] = 0):
+    # `table_chunks` (0: `chunks`): the strip table S is laid out for that many chunks, and a launch of fewer chunks
+    # reads their last `chunks` (the segment that ends at the block: a block near the sequence start has no keys
+    # before it, and its launch leaves those chunks out instead of skipping them one by one).
+    table_chunks = table_chunks or chunks
+    assert 0 < chunks <= table_chunks <= 1023
     frame_ty, key_ty, part_ty = u8(FRAME_BYTES), u8(KEY_BYTES), u8(PART_BYTES)
     q_ty = np.ndarray[((Q_BYTES + 64 + PRIME_BYTES) // 2,), np.dtype[np.uint16]]
     rel_ty = np.ndarray[(REL_BYTES // 2,), np.dtype[np.uint16]]
@@ -143,7 +147,7 @@ def near_attention(Q: In, KV: In, S: In, O: Out, *, chunks: CompileTime[int]):
 
     q_total = HEADS * 2 * Q_FRAMES * CORES * FRAME_BYTES
     kv_total = 2 * KV_HEADS * chunks * KEY_BYTES
-    s_total = 2 * chunks * PART_BYTES
+    s_total = 2 * table_chunks * PART_BYTES
     o_total = HEADS * CORES * OUT_WORDS
 
     def sequence(q, kv, s, out, inputs, outputs):
@@ -166,7 +170,8 @@ def near_attention(Q: In, KV: In, S: In, O: Out, *, chunks: CompileTime[int]):
                     strips.fill(q, tap=TensorAccessPattern((q_total,), base + KEY_BYTES,
                                                            [1, Q_FRAMES * CORES, PART_BYTES // 256, 256],
                                                            [0, FRAME_BYTES, 256, 1]), group=tasks)
-                    strips.fill(s, tap=linear(s_total, plane * chunks * PART_BYTES, chunks * PART_BYTES), group=tasks)
+                    strips.fill(s, tap=linear(s_total, (plane * table_chunks + table_chunks - chunks) * PART_BYTES,
+                                              chunks * PART_BYTES), group=tasks)
                 for plane in range(2):
                     offset = (h * CORES + plane * COLUMN_CORES) * OUT_WORDS
                     outputs[g * COLUMNS + plane].drain(out, tap=TensorAccessPattern(
@@ -180,4 +185,5 @@ def near_attention(Q: In, KV: In, S: In, O: Out, *, chunks: CompileTime[int]):
 
 
 DESIGN = near_attention
-SPECIALIZE = dict(chunks=int(os.environ.get('INKLING2_NEAR_CHUNKS', 80)))
+SPECIALIZE = dict(chunks=int(os.environ.get('INKLING2_NEAR_CHUNKS', 80)),
+                  table_chunks=int(os.environ.get('INKLING2_NEAR_TABLE_CHUNKS', 0)))

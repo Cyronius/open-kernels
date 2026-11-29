@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -179,9 +180,45 @@ inline std::array<float, count> dot_f32_fma_rows(const float* input, const float
     return result;
 }
 
+#if defined(__GNUC__) && !defined(_MSC_VER)
+#define INKLING2_AVX512_DOTS 1
+// dot_wide on 16-lane registers: s01 holds s0 and s1 of dot_wide, s23 s2 and s3, each lane taking the same values
+// in the same order, so the sum is the same bits in half the instructions (the host's controller and router dots
+// are bound by their loads).
+__attribute__((target("avx512f,avx2,fma"))) inline float dot_wide_avx512(const float* a, const float* b, size_t n) {
+    __m512 s01 = _mm512_setzero_ps(), s23 = s01;
+    size_t j = 0;
+    for (; j + 32 <= n; j += 32) {
+        s01 = _mm512_fmadd_ps(_mm512_loadu_ps(a + j), _mm512_loadu_ps(b + j), s01);
+        s23 = _mm512_fmadd_ps(_mm512_loadu_ps(a + j + 16), _mm512_loadu_ps(b + j + 16), s23);
+    }
+    __m256 s0 = _mm512_castps512_ps256(s01);
+    const __m256 s1 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s01), 1));
+    const __m256 s2 = _mm512_castps512_ps256(s23);
+    const __m256 s3 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(s23), 1));
+    for (; j + 8 <= n; j += 8) s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + j), _mm256_loadu_ps(b + j), s0);
+    const __m256 sum = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    const __m128 half = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+    float lanes[4];
+    _mm_storeu_ps(lanes, half);
+    float total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (; j < n; ++j) total += a[j] * b[j];
+    return total;
+}
+
+// Test-only: INKLING2_TEST_NO_AVX512=1 keeps the eight-lane dots.
+inline bool avx512_dots() {
+    static const bool yes = __builtin_cpu_supports("avx512f") && !std::getenv("INKLING2_TEST_NO_AVX512");
+    return yes;
+}
+#endif
+
 // A dot of n values in four eight-lane accumulators. Its sum order differs from dot(): use it where every route
 // that must agree bit for bit (decode, verify, a draft) calls this same function.
 inline float dot_wide(const float* a, const float* b, size_t n) {
+#ifdef INKLING2_AVX512_DOTS
+    if (avx512_dots()) return dot_wide_avx512(a, b, n);
+#endif
     __m256 s0 = _mm256_setzero_ps(), s1 = s0, s2 = s0, s3 = s0;
     size_t j = 0;
     for (; j + 32 <= n; j += 32) {

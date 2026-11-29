@@ -154,10 +154,10 @@ def instrument_npu(src):
     if 'std::vector<float> project_near(' in npu:
         anchor = '        const auto& strips = attention.layer_strips(device_, view);'
         npu = change(npu, anchor, '        auto near_stage = perf::Clock::now();\n' + anchor)
-        anchor = '            const auto* state = dispatch(attention.kernel, attention.insts,'
+        anchor = '            const auto* state = dispatch(attention.kernel, stream.insts,'
         npu = change(npu, anchor, '            perf::add(perf::attention_near_prepare, near_stage);\n'
                                   '            near_stage = perf::Clock::now();\n' + anchor)
-        npu = insert(npu, '                                         "near attention", true, near_route());',
+        npu = insert(npu, '                                         "near attention", true, near_route(stream.chunks));',
                      '            perf::add(perf::attention_near_dispatch, near_stage);\n'
                      '            near_stage = perf::Clock::now();')
         npu = insert(npu, '            Near::merge(state, out.data(), peaks.data(), masses.data(), view.rows);',
