@@ -14,10 +14,10 @@ metadata and artifact hashes. HTTP remains separately measured with
 
 | Gate | Evidence and remaining work |
 |---|---|
-| Block execution | Every layer runs its four projections as NPU streams of one resident xclbin, with batch tiers. Phlegm routes each request to the smallest length tier that fits: MiniLM 64/256, BGE 64/512, Nomic and GTE 64/512/2,048/8,192. |
-| Performance | Production-route context sweep for all six from Q8_0 GGUF, with matched four-thread FP32 CPU timings and per-stage costs, is in "Production routes and context sweep" (2026-11-28). Every model beats the CPU at every tested length on its current tiers. Remaining: host attention on three models, tier padding, attention I/O. Host: Ryzen AI 9 HX PRO 370, Windows 26200, NPU driver 32.0.20102.3930. |
+| Block execution | Every layer runs its four projections as NPU streams of one resident xclbin, with batch tiers. Phlegm routes each request to the smallest length tier that fits: MiniLM 64/256, BGE 64/512, Nomic and GTE 64/512/2,048/8,192. Since 2026-11-29 MiniLM (all inputs) and BGE-small (to 256 tokens) run all layers in one fused dispatch per 256 tokens. |
+| Performance | Production-route context sweep for all six from Q8_0 GGUF, with matched four-thread FP32 CPU timings and per-stage costs, is in "Production routes and context sweep" (2026-11-28). Every model beats the CPU at every tested length on its current tiers. The fused encoder is 3 to 7 times faster than the production route for MiniLM and 3.5 to 12 times for BGE-small to 256 tokens (2026-11-29). Remaining: host attention for BGE-base and BGE-small above 256 tokens, tier padding, attention I/O. Host: Ryzen AI 9 HX PRO 370, Windows 26200, NPU driver 32.0.20102.3930. |
 | Context | MiniLM served its published 256-token limit and BGE served 512-token inputs. GTE matched the publisher at 8,192 tokens. The Nomic Q8_0 GGUF pack passed Phlegm HTTP parity at 2,048 and 8,192 tokens with dynamic RoPE, at all five Matryoshka widths and in both request orders (2026-11-28). Nomic and GTE need a 512-token tier between 64 and 8,192; see the 2026-11-28 results. |
-| NPU coverage | QKV projection, attention output projection, and both FFN projections dispatch to the NPU. GTE and Nomic run attention and softmax on the NPU. NPU attention passed end-to-end parity for all four absolute-position encoders, but each layer then switches between two xclbins. It is faster than compact host attention only for BGE-large and BGE-base at batch 4. Tokenization, embedding lookup, normalization, activation, and pooling remain on the host. |
+| NPU coverage | QKV projection, attention output projection, and both FFN projections dispatch to the NPU. GTE and Nomic run attention and softmax on the NPU. NPU attention passed end-to-end parity for all four absolute-position encoders, but each layer then switches between two xclbins. It is faster than compact host attention only for BGE-large and BGE-base at batch 4. Tokenization, embedding lookup, normalization, activation, and pooling remain on the host for the GEMM route. On the fused route (MiniLM, BGE-small to 256 tokens) only tokenization, the embedding gather (0.05 ms at 256 x 1) and pooling (0.02 ms) are host stages. |
 | Speculative decode | Not applicable to an encoder. |
 | Published input weights | The registry currently pulls safetensors. The cold tool rebuilt all six Q8_0 candidates directly from GGUF. Serving evidence covers MiniLM at 256 and BGE, GTE and Nomic at 512. The long quantized Phlegm runs and automatic registry installation remain open. |
 | Serving and features | Run `oflm-test --embedding` on each tag. GTE sparse output passed live Phlegm parity at 13, 12 and 8,192 tokens (2026-11-28). Nomic Matryoshka widths passed live at 2,048 and 8,192. GTE elastic widths through HTTP remain open. |
@@ -1045,22 +1045,86 @@ where six layers of configures (about 8 ms) alone exceed its host attention. Sum
 `elf-bench-summary.txt` (SHA-256 `30d07b4c2bb7b8405c58a4d90c23b6e2a0042e339d51612604249f3532822496`) and
 `elf-bench-long-summary.txt` (SHA-256 `badf1805ad4b4b02c73aef224367a3459c218bd2e51b451da901078f30118330`).
 
+### Fused int8 encoder for MiniLM and BGE-small (2026-11-29)
+
+`open_kernels/designs/bert_fused` runs every layer of a width-384 encoder on the cores in one dispatch
+per 256 tokens: the input LayerNorm, the projections (int8 weights with a bf16 scale per output row,
+16-bit activation codes), attention with a running maximum per row, the GELU table, residuals and both
+LayerNorms. The host keeps tokenization, the embedding gather, pooling and the unit norm. Design,
+formats and failed approaches: [the design README](../../open_kernels/designs/bert_fused/README.md).
+Requirement `OPEN-BERT-FUSED`.
+
+MiniLM uses the six-layer graph for all its inputs. BGE-small uses the twelve-layer graph as its short
+tier (to 256 tokens) under the 512-token GEMM design. Phlegm `3c2d8d6` gives a tier of another design
+kind its own pack. Each text takes whole cores of a dispatch, so its vector is bit-identical alone or in
+a batch, and several short texts share a dispatch.
+
+Cosine to the publisher FP32 model, Q8_0 GGUF weights:
+
+| Model | NPU check (texts, 13 to 256 tokens) | Phlegm HTTP, worst of the lengths |
+|---|---|---|
+| MiniLM | minimum 0.99899, mean 0.99927 (46) | 0.99910 (64, 64 x 4, 128, 256) |
+| BGE-small | minimum 0.99966, mean 0.99976 (43) | 0.99966 (64, 64 x 4, 128, 256 fused; 257 and 512 GEMM route 0.99987) |
+
+Both Phlegm runs returned HTTP 400 above the limit and repeated a 64-token request bit for bit after a
+full-context request. On the GEMM route MiniLM had 0.999466; the fused route's int8 row weights cost
+about 0.0004.
+
+`phlegm bench embed`, bracketed (production route before and after, geometric mean), five runs for
+MiniLM and three for BGE-small, Arbiter `--measure`. The machine had about 30% background CPU use, and the
+control drifted up to 11% (MiniLM) and 31% (BGE-small, one case), so treat the ratios as within 10%.
+
+| Tokens x batch | MiniLM production ms | MiniLM fused ms | Ratio | BGE-small production ms | BGE-small fused tier ms | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| 64 x 1 | 7.52 | 1.53 | 0.20 | 21.04 | 4.22 | 0.20 |
+| 64 x 4 | 8.71 | 1.92 | 0.22 | 24.36 | 4.99 | 0.21 |
+| 64 x 16 | 22.31 | 7.08 | 0.32 | 57.86 | 16.49 | 0.29 |
+| 128 x 1 | 11.36 | 1.57 | 0.14 | 33.32 | 4.34 | 0.13 |
+| 128 x 4 | 19.15 | 3.54 | 0.19 | 90.19 | 7.67 | 0.09 |
+| 128 x 16 | 64.46 | 11.92 | 0.19 | 334.97 | 28.29 | 0.08 |
+| 256 x 1 | 11.14 | 1.66 | 0.15 | 35.83 | 4.00 | 0.11 |
+| 256 x 4 | 28.14 | 5.92 | 0.21 | 126.56 | 12.57 | 0.10 |
+| 256 x 16 | 102.37 | 22.16 | 0.22 | 441.25 | 46.70 | 0.11 |
+| 512 x 1 | | | | 67.93 | 73.67 | 1.08 |
+| 512 x 16 | | | | 832.56 | 828.55 | 1.00 |
+
+Stages of the fused route at 256 x 1 (MiniLM): NPU 1.28 ms, buffer sync 0.03 ms, input preparation
+(embedding gather) 0.05 ms, pooling 0.02 ms; tokenization and the JSON exchange take the other 0.29 ms
+of the 1.66 ms round trip. At 256 x 16: NPU 16.9 ms of 22.2 ms (sixteen dispatches), input preparation
+0.71 ms, pooling 0.47 ms, sync 0.35 ms. BGE-small at 256 x 1: NPU 2.74 ms of 4.00 ms.
+
+One MiniLM dispatch takes 1.26 to 1.31 ms with fixed inputs, against 1.01 to 1.04 ms with every kernel
+stubbed: the 14.3 MB weight stream is the floor. The program is 14,048 of 16,384 bytes, and 2,188 bytes
+of data memory are free.
+
+Machine metadata in these reports comes from the 2026-11-28 report of the same host
+(`--machine-info`): WMI queries stalled on 2026-11-29. Evidence in `.plans/bert/fused/`: benchmark
+reports `bench/ST-all-MiniLM-L6-v2-20261129-121105-fused.json` (SHA-256
+`f3960eb7a9bd34b5c4df20a5d809e92effd5e90bb025bf9622f59c5fc726dab7`) and
+`bench/BAAI-bge-small-en-v1.5-20261129-120020-fused.json`
+(`b2de7eedfd3bc7d56f1ad3ee8f4fabf37d64c5310774f39d56fd311132510e10`), HTTP logs
+`e2e-all-minilm-l6-v2.log` (`9343e897feed32016f5bb7b649833a9b502c8ca930a10bde162b0b5b9b7222af`) and
+`e2e-bge-small-en-v1.5.log` (`25c02aae27f2251d499d3fb2673c55b0b0aa4a1bc82f38ff13ad0ad2a61c39d2`), NPU
+checks `check-minilm.json` and `check-bge-small.json`.
+
 ### What is left
 
-- Host attention for MiniLM, BGE-small and BGE-base is 39–60% of their encode
-  time at the limit. NPU attention passes parity, but each layer switches between
-  the projection and attention xclbins. R-0003 says to put attention on the layer
-  image or one full ELF. That is the largest remaining NPU item.
-- Inputs between tiers pay the next tier's full cost: BGE-large at 128 tokens takes
-  307.8 ms, against 72.6 ms at 64. A derived view keeps the compiled row counts, so
-  a 256 tier needs a new compile with a 256-row batch-one stream.
-- GTE spends 1,428.6 ms in conversion and bias at 8,192 × 4, against 509.3 ms for
-  Nomic with the same geometry. The difference is not yet explained.
-- Attention I/O (packing and syncing Q/K/V for the attention image) costs
-  0.41–0.77 s at the largest cases.
-- Each tier is a separate worker with its own staged weights. Nomic and GTE run
-  four workers. One worker with several sequence views of one image would remove
-  the extra copies.
+- MiniLM and BGE-small to 256 tokens run on the fused encoder (2026-11-29). Their host stages are
+  tokenization, the embedding gather and pooling.
+- Host attention remains for BGE-small at 257 to 512 tokens (33 ms of 74 ms at 512 x 1) and for BGE-base.
+  Sixteen rows a core do not fit the fused design's data memory, and a width-768 fused design is not
+  built. The full-ELF route is faster for BGE-base and BGE-large at the tier limit.
+- The fused dispatch is bound by its weight stream (1.0 of 1.26 ms for MiniLM). Each weight packet has
+  640 unused bytes, and the K/V return to all cores.
+- Inputs between tiers pay the next tier's full cost on the GEMM route: BGE-large at 128 tokens takes
+  307.8 ms, against 72.6 ms at 64. A derived view keeps the compiled row counts, so a 256 tier needs a
+  new compile with a 256-row batch-one stream.
+- GTE spends 1,428.6 ms in conversion and bias at 8,192 x 4, against 509.3 ms for Nomic with the same
+  geometry. The difference is not yet explained.
+- Attention I/O (packing and syncing Q/K/V for the attention image) costs 0.41 to 0.77 s at the largest
+  cases.
+- Each tier is a separate worker with its own staged weights. Nomic and GTE run four workers. One worker
+  with several sequence views of one image would remove the extra copies.
 
 ## Cold packing from GGUF
 
