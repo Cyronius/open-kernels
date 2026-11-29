@@ -58,7 +58,8 @@ def dense_last_bands(root):
     """The band count of the last column of a singleton dense stream when it is shorter than the others, else 0
     (designs/inkling2/shared_decode.py last_bands): read from the stream's band-count RTP writes."""
     ir = (root / "final.prj/input_with_addresses.mlir").read_text(encoding="utf-8")
-    counts = [int(v) for v in re.findall(r"aiex\.npu\.rtp_write\(@\w+, 2, %c(\d+)_i32\)", ir)]
+    # One control word a core (shared_decode.py pack_mode): the band count is bits 4 to 9.
+    counts = [int(v) // 16 % 64 for v in re.findall(r"aiex\.npu\.rtp_write\(@\w+, 0, %c(\d+)_i32\)", ir)]
     if len(counts) != 32:
         raise ValueError(f"{root}: expected one band count a core")
     values = sorted(set(counts))

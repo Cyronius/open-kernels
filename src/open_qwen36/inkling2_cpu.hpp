@@ -206,6 +206,42 @@ __attribute__((target("avx512f,avx2,fma"))) inline float dot_wide_avx512(const f
     return total;
 }
 
+// Eight dot_wide_avx512 of one row a against eight rows b[k] at once, each with its own accumulators in its own
+// order (the same bits as eight calls; one dot is bound by its multiply-add latency).
+__attribute__((target("avx512f,avx2,fma"))) inline void dot_wide_8_avx512(const float* a, const float* const* b, size_t n,
+                                                                        float* out) {
+#define INKLING2_W8(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#define INKLING2_W8_DECL(k) __m512 p##k = _mm512_setzero_ps(), q##k = p##k;
+    INKLING2_W8(INKLING2_W8_DECL)
+    size_t j = 0;
+    for (; j + 32 <= n; j += 32) {
+        const __m512 x0 = _mm512_loadu_ps(a + j), x1 = _mm512_loadu_ps(a + j + 16);
+#define INKLING2_W8_STEP(k) \
+        p##k = _mm512_fmadd_ps(x0, _mm512_loadu_ps(b[k] + j), p##k); \
+        q##k = _mm512_fmadd_ps(x1, _mm512_loadu_ps(b[k] + j + 16), q##k);
+        INKLING2_W8(INKLING2_W8_STEP)
+    }
+#define INKLING2_W8_FINISH(k) { \
+        __m256 s0 = _mm512_castps512_ps256(p##k); \
+        const __m256 s1 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(p##k), 1)); \
+        const __m256 s2 = _mm512_castps512_ps256(q##k); \
+        const __m256 s3 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(q##k), 1)); \
+        size_t i = j; \
+        for (; i + 8 <= n; i += 8) s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b[k] + i), s0); \
+        const __m256 sum = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3)); \
+        const __m128 half = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1)); \
+        float lanes[4]; \
+        _mm_storeu_ps(lanes, half); \
+        float total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]); \
+        for (; i < n; ++i) total += a[i] * b[k][i]; \
+        out[k] = total; }
+    INKLING2_W8(INKLING2_W8_FINISH)
+#undef INKLING2_W8_FINISH
+#undef INKLING2_W8_STEP
+#undef INKLING2_W8_DECL
+#undef INKLING2_W8
+}
+
 // Test-only: INKLING2_TEST_NO_AVX512=1 keeps the eight-lane dots.
 inline bool avx512_dots() {
     static const bool yes = __builtin_cpu_supports("avx512f") && !std::getenv("INKLING2_TEST_NO_AVX512");
@@ -357,8 +393,19 @@ struct Projection {
     // they agree with each other. Its sums are not in apply()'s order.
     Rows apply_wide(const Rows& x) const {
         Rows y(x.count(), outputs);
-        for (size_t t = 0; t < x.count(); ++t)
-            for (size_t r = 0; r < outputs; ++r) y[t][r] = dot_wide(x[t], f32 + r * inputs, inputs);
+        for (size_t t = 0; t < x.count(); ++t) {
+            size_t r = 0;
+#ifdef INKLING2_AVX512_DOTS
+            // Eight output rows at a time: the same dots, eight independent chains (the router of a decode row).
+            if (avx512_dots())
+                for (; r + 8 <= outputs; r += 8) {
+                    const float* rows[8];
+                    for (size_t k = 0; k < 8; ++k) rows[k] = f32 + (r + k) * inputs;
+                    dot_wide_8_avx512(x[t], rows, inputs, y[t] + r);
+                }
+#endif
+            for (; r < outputs; ++r) y[t][r] = dot_wide(x[t], f32 + r * inputs, inputs);
+        }
         return y;
     }
 #endif

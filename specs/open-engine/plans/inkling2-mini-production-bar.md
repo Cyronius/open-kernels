@@ -7205,6 +7205,17 @@ prefill half of the goal is met.** Decode 78.7% of 11.5. Serve smoke 9/9, partia
 - **A decode row's three looped controllers on three threads** (each is bound by reading its own megabyte of
   weights): 7.3 to 4.3 ms a token in the least disturbed runs under load (`gates/min-ctl`). The same bits.
 
+**Quiet machine** (`bench/dev-16.json`, Phlegm `10f704d`, `bundle-e7`, 22:15-22:22): prefill 316.2 / 400.9 / 443.6 /
+459.8 tok/s, decode 9.72 / 9.46 / 9.35 / 9.22. Decode at 1K is 82.3% of Artlite (78.7% before the three changes);
+prefill at 1K 84.9% in this run against 85.7% in `dev-15` (the samples overlap: 2,517-2,564 against 2,523-2,541 ms).
+
+**One control word a core.** The decode image wrote its five-word mode to each of the 32 cores before every launch:
+160 RTP writes, measured earlier as about 16 us of a launch's 0.1 ms. The worker now unpacks one word (kind, fused,
+flags, band count, count; `shared_decode.py pack_mode`), 32 writes a launch, and an instruction stream of 4,016 bytes
+where it was 7,088 (`bundle-f7`; every singleton stream rebuilt, one image). The same bits; four alternating runs with
+the GPU busy (`gates/min-word`): least disturbed 171.7 against 174.2 ms a token. Also the router's dots for a decode
+row eight at a time (the same bits).
+
 Left for decode, each estimated for a quiet machine: the relative bias read from a per-head line in the query record
 instead of being rewritten into every live K/V record each token (the rewrite and the record syncs are about 2-3 ms);
 Q8_0 frames with the file's 2-byte scale (2.3 ms; the decode and prefill Q8 legs share one pool format); the fused

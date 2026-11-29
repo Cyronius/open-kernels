@@ -92,7 +92,7 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
     # column step of the projection 172 to 109 bundles). INKLING2_SHARED_PAIR_LUT=0 keeps the nibble table.
     pair_lut = singleton and os.environ.get("INKLING2_SHARED_PAIR_LUT", "1") == "1"
     table_ty = np.ndarray[(len(IQ4_NL_PAIRS) if pair_lut else 32,), np.dtype[np.int16]]
-    control_size = 5 if singleton else 2
+    control_size = 1 if singleton else 2
     control_ty = np.ndarray[(control_size,), np.dtype[np.int32]]
     lookup = IQ4_NL_PAIRS if pair_lut else np.tile(IQ4_NL_VALUES, 2).astype(np.int16)
     ex_args = [aty, bty, table_ty, table_ty, cty] + ([cty] if singleton else []) + [np.int32, np.int32]
@@ -172,7 +172,13 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
             # The first B record always arrives after the RTP writes. This orders
             # the mode read on every launch without a core reset or barrier lock.
             if singleton:
-                kind, count, band_count, flags, fused = mode[0], mode[1], mode[2], mode[3], mode[4]
+                # One control word a core (pack_mode): five RTP writes a core were a sixth of a launch's own cost.
+                word = mode[0]
+                kind = word % 2
+                fused = (word // 2) % 2
+                flags = ((word // 4) % 4) * 2
+                band_count = (word // 16) % 64
+                count = word // 1024
                 records = 4 - flags  # 4 Q8_0 records or 2 IQ4_NL records per activation frame
                 for _ in range_(fused):
                     for _ in range_(PAIRS):
@@ -262,6 +268,11 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
         bp.append(b.prod(tile=shim))
         cp.append(c.cons(tile=shim))
 
+    def pack_mode(kind, count, band_count, flags, fused):
+        # The worker's control word: kind (1 bit), fused (1), flags / 2 (2), band count (6), then the count.
+        assert kind in (0, 1) and fused in (0, 1) and flags in (0, 2) and 0 < band_count < 64 and 0 <= count < 2 ** 20
+        return kind + 2 * fused + 4 * (flags // 2) + 16 * band_count + 1024 * count
+
     def column_bands(col):
         return last_bands if col == SLOTS - 1 else bands
 
@@ -269,11 +280,8 @@ def shared_decode(w: In, x: In, y: Out, *, k: CompileTime[int], iq4: CompileTime
         for index, mode in enumerate(controls):
             count = tiles // ACT_GROUP if k else chunks
             if singleton:
-                mode[0] = int(not k)
-                mode[1] = count
-                mode[2] = column_bands(index // ROWS) if k else record_bytes // a_frame
-                mode[3] = 2 * int(iq4)
-                mode[4] = int(moe)
+                mode[0] = pack_mode(int(not k), count, column_bands(index // ROWS) if k else record_bytes // a_frame,
+                                    2 * int(iq4), int(moe))
             else:
                 mode[0] = int(not k)
                 mode[1] = count

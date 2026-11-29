@@ -501,7 +501,7 @@
       "origin": "open-kernels: grouped Q8 prefill reads the split-scale experts that singleton decode packs (manifest key shared_prefill_q8). Recorded late from 2026-11-24: near attention follows the retired wide older-key range, eight-lane FMA dots for small F32 projections in a prefill batch",
       "files": {
         "src/open_qwen36/inkling2_npu.cpp": "33a0d523002faa47b765eaa093f86175858aa07268e00fb9cdfd43ea70b36f9d",
-        "src/open_qwen36/inkling2_cpu.hpp": "3df4196f3f2e60d358e21833e5988a205423785594a03a44c309397203433ce1",
+        "src/open_qwen36/inkling2_cpu.hpp": "22f879a6c07a429a37b6a818b33d3ccea387f74073366f1b935aa5a3e2bd199a",
         "src/open_qwen36/inkling2_wide_attention.hpp": "2560f760e6e1ea0fbd055c716c3eeb12d1a858ab97474cff1dedada4faf5417d"
       }
     },
@@ -636,7 +636,7 @@
         "src/open_qwen36/inkling2_npu.cpp": "3c3931be56f874becd50f32e7a281d47a4b974b1b4a19771c9ba96ef0b4b0128",
         "src/open_qwen36/inkling2_host.cpp": "f679fa5a6f2a48da7824263e06233f786996c04598db3e91707dbb31e2215c86",
         "src/open_qwen36/inkling2_host.hpp": "8828dc7627f03703b92e0397a5a1d5d055888ac844ee3a7bc2848e24ef382339",
-        "src/open_qwen36/inkling2_cpu.hpp": "3df4196f3f2e60d358e21833e5988a205423785594a03a44c309397203433ce1",
+        "src/open_qwen36/inkling2_cpu.hpp": "22f879a6c07a429a37b6a818b33d3ccea387f74073366f1b935aa5a3e2bd199a",
         "src/open_qwen36/inkling2_singleton_io.hpp": "9198ec3bde811ffb8a3d73ab60a654ec5128e136db38a8894f6591a92b789ef4"
       }
     },
@@ -655,7 +655,7 @@
         "src/open_qwen36/inkling2_npu.cpp": "3c3931be56f874becd50f32e7a281d47a4b974b1b4a19771c9ba96ef0b4b0128",
         "src/open_qwen36/inkling2_host.cpp": "f679fa5a6f2a48da7824263e06233f786996c04598db3e91707dbb31e2215c86",
         "src/open_qwen36/inkling2_host.hpp": "8828dc7627f03703b92e0397a5a1d5d055888ac844ee3a7bc2848e24ef382339",
-        "src/open_qwen36/inkling2_cpu.hpp": "3df4196f3f2e60d358e21833e5988a205423785594a03a44c309397203433ce1",
+        "src/open_qwen36/inkling2_cpu.hpp": "22f879a6c07a429a37b6a818b33d3ccea387f74073366f1b935aa5a3e2bd199a",
         "src/open_qwen36/pools.cpp": "de599184508e77753ff750d2782db80a6fabe837b2a9fbf25ab103f3a93cfe3f"
       }
     },
@@ -696,7 +696,7 @@
       "files": {
         "src/open_qwen36/inkling2_npu.cpp": "3c3931be56f874becd50f32e7a281d47a4b974b1b4a19771c9ba96ef0b4b0128",
         "src/open_qwen36/inkling2_host.cpp": "f679fa5a6f2a48da7824263e06233f786996c04598db3e91707dbb31e2215c86",
-        "src/open_qwen36/inkling2_cpu.hpp": "3df4196f3f2e60d358e21833e5988a205423785594a03a44c309397203433ce1"
+        "src/open_qwen36/inkling2_cpu.hpp": "22f879a6c07a429a37b6a818b33d3ccea387f74073366f1b935aa5a3e2bd199a"
       }
     },
     {
@@ -706,6 +706,13 @@
         "src/open_qwen36/inkling2_npu.cpp": "3c3931be56f874becd50f32e7a281d47a4b974b1b4a19771c9ba96ef0b4b0128",
         "src/open_qwen36/inkling2_host.cpp": "f679fa5a6f2a48da7824263e06233f786996c04598db3e91707dbb31e2215c86",
         "src/open_qwen36/inkling2_singleton_io.hpp": "9198ec3bde811ffb8a3d73ab60a654ec5128e136db38a8894f6591a92b789ef4"
+      }
+    },
+    {
+      "id": "inkling2-router-batch-and-control-word",
+      "origin": "open-kernels: the router's dots for a decode row eight at a time on 16-lane registers (the same bits); the decode image's streams carry one control word a core (32 RTP writes a launch, not 160; the same image for every singleton stream)",
+      "files": {
+        "src/open_qwen36/inkling2_cpu.hpp": "22f879a6c07a429a37b6a818b33d3ccea387f74073366f1b935aa5a3e2bd199a"
       }
     }
   ]
