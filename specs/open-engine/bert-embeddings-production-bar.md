@@ -20,7 +20,7 @@ metadata and artifact hashes. HTTP remains separately measured with
 | NPU coverage | QKV projection, attention output projection, and both FFN projections dispatch to the NPU. GTE and Nomic run attention and softmax on the NPU. NPU attention passed end-to-end parity for all four absolute-position encoders, but each layer then switches between two xclbins. It is faster than compact host attention only for BGE-large and BGE-base at batch 4. Tokenization, embedding lookup, normalization, activation, and pooling remain on the host for the GEMM route. On the fused route (MiniLM and the three BGE models, all lengths) only tokenization, the embedding gather (0.05 ms at 256 x 1) and pooling (0.03 ms) are host stages. |
 | Speculative decode | Not applicable to an encoder. |
 | Published input weights | The registry currently pulls safetensors. The cold tool rebuilt all six Q8_0 candidates directly from GGUF. Serving evidence covers MiniLM at 256 and BGE, GTE and Nomic at 512. The long quantized Phlegm runs and automatic registry installation remain open. |
-| Serving and features | Run `oflm-test --embedding` on each tag. GTE sparse output passed live Phlegm parity at 13, 12 and 8,192 tokens (2026-11-28). Nomic Matryoshka widths passed live at 2,048 and 8,192. GTE elastic widths through HTTP remain open. |
+| Serving and features | Run `oflm-test --embedding` on each tag. GTE sparse output passed live Phlegm parity at 13, 12 and 8,192 tokens (2026-11-28). Nomic Matryoshka widths passed live at 2,048 and 8,192. On the fused tiers (2026-11-29), GTE widths of 128, 256 and 512, GTE sparse output and Nomic widths of 64 to 512 passed through Phlegm HTTP at 64 to 512 tokens. |
 
 | Tag | Published input length to verify | Design family |
 |---|---:|---|
@@ -1172,6 +1172,11 @@ reduced vectors, GTE at 256 dimensions 0.99872; GTE sparse output has minimum co
 publisher's sparse vectors at inputs to 128 tokens and 0.99837 to 512 tokens (token sets overlap by 0.978
 or more), and it is the same alone or in a batch.
 
+Through Phlegm HTTP on the fused tiers (64, 128, 256 and 512 tokens, Q8_0 GGUFs): GTE at 128, 256 and
+512 dimensions has worst cosine 0.99918 to the publisher's reduced vectors, and GTE sparse output has
+worst cosine 0.99963 to the publisher's sparse vectors, with the dense vector unchanged by the option.
+Nomic at 64, 128, 256 and 512 dimensions has worst cosine 0.99678. All reduced vectors have unit norm.
+
 Weight source. The fused encoder makes int8 rows from the GGUF's weights, so a Q8_0 source quantizes
 twice. For Nomic the F16 GGUF from the publisher (`nomic-ai/nomic-embed-text-v1.5-GGUF`, SHA-256
 `f7af6f66802f4df86eda10fe9bbcfc75c39562bed48ef6ace719a251cf1c2fdb`) raises the minimum at 512 tokens from
@@ -1244,6 +1249,8 @@ Evidence in `.plans/bert/fused/`:
 | `check-gte-512.json` | `c9303ad054732dec0cc5ac6e9afabfe52e84405e581132f763bf3d1399809771` |
 | `worker-nomic-512.log` | `a6f3b7e060e717a27fba3d7ff3a68c5d6adde90e034e55e6c8822200816d3d52` |
 | `worker-gte-128.log` | `8c4fcdafe4a61ae101e1564eea01770f1007df55d398eb4e7929c29aab097ebe` |
+| `e2e-features-gte.log` | `de0d92c0d8c077af942d9bd95023ef34675b02b8571059131d3f2b6430c8e977` |
+| `e2e-features-nomic.log` | `0c26dbb2dc96a07c5f1075cd4b26e19bfa3159e26198e80fcb120e7808e03107` |
 | `worker-gte-512.log` | `94ed57ecca0d39085fcd65e780c9d277625bc0ddb789d2dd3235fbd081d35e61` |
 
 ### What is left
