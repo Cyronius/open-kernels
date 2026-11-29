@@ -46,8 +46,8 @@ class BertNpu:
             self.x.write(pack_states(x))
             buffers = [self.weights.bo, self.mask.bo, self.x.bo, self.kv.bo, self.out.bo]
         else:
-            self.mask.write(slot_control(np.asarray(seg, np.int32)))
-            self.x.write(pack_slot_states(x))
+            self.mask.write(slot_control(np.asarray(seg, np.int32), self.model.g))
+            self.x.write(pack_slot_states(x, self.model.g))
             buffers = [self.weights.bo, self.mask.bo, self.x.bo, self.kv.bo]
         start = time.perf_counter()
         state = self.stream.start(*buffers).wait()
@@ -57,7 +57,7 @@ class BertNpu:
         if self.slots == 1:
             unpack = unpack_wide_out if self.meta.get('width') == 768 else unpack_out
             return unpack(self.out.read(np.uint8)).copy()
-        return unpack_slot_states(self.x.read(np.uint8)).copy()
+        return unpack_slot_states(self.x.read(np.uint8), self.model.g).copy()
 
     def encode(self, texts, cls=False):
         x, seg, spans = layout(self.model, texts, self.tokens)

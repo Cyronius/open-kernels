@@ -32,7 +32,9 @@ def main():
     import aie.iron as iron
     from aie.iron.device import from_name
     iron.set_current_device(from_name('npu2', n_cols=8))
-    if a.wide:
+    if a.wide and a.slots > 1:
+        import bert_wide_slots as d
+    elif a.wide:
         import bert_wide as d
     elif a.slots > 1:
         import bert_slots as d
@@ -41,7 +43,7 @@ def main():
     # Keep failed compiler products for diagnosing the 16 KiB core budget.
     import aie.utils.compile.jit.compilabledesign as compiler_module
     compiler_module._cleanup_failed_compilation = lambda path: None
-    tag = (('W768_' if a.wide else f'S{a.slots}_' if a.slots > 1 else '') + f'L{a.layers}_d{a.bdepth}' + ''.join('_' + m.replace('=', '').lower() for m in a.defs.split(',') if m)
+    tag = (('W768_' if a.wide else '') + (f'S{a.slots}_' if a.slots > 1 else '') + f'L{a.layers}_d{a.bdepth}' + ''.join('_' + m.replace('=', '').lower() for m in a.defs.split(',') if m)
            + (f"_stub-{a.stub.replace(',', '+')}" if a.stub else ''))
     out = ROOT / ('build' if tag == 'L6_d2' else f'build_{tag}')
     out.mkdir(exist_ok=True)
@@ -55,10 +57,10 @@ def main():
     size = {name: int(value) for name, value in re.findall(r'^\.(text|data|bss|rodata\S*)\s+(\d+)', sections, re.MULTILINE)}
     report = {'tag': tag, 'stub': a.stub, 'broadcast_depth': a.bdepth, 'defs': [m for m in a.defs.split(',') if m],
               'layers': a.layers, 'slots': a.slots, 'width': 768 if a.wide else 384,
-              'tokens': 128 if a.wide else 256 * a.slots, 'cores': 16 if a.wide else 32, 'element_bytes': d.ESZ,
+              'tokens': (128 if a.wide else 256) * a.slots, 'cores': 16 if a.wide else 32, 'element_bytes': d.ESZ,
               'elements_per_layer': d.ELEMS, 'weight_bytes': (1 + a.layers * d.ELEMS) * d.ESZ,
               'kv_bytes': 12 * a.slots * 8 * 4096, 'out_bytes': 2 * 32 * 6912,
-              'x_bytes': 256 * 384 * 4 if a.slots == 1 else a.slots * d.NC * d.NR * d.CORE,
+              'x_bytes': 256 * 384 * 4 if a.slots == 1 else a.slots * (16 if a.wide else 32) * d.CORE,
               'program_text_bytes': size.get('text'), 'sections': size, 'stack_bytes_per_core': d.STACK,
               'mlir_aie': importlib.metadata.version('mlir_aie'), 'llvm_aie': importlib.metadata.version('llvm-aie'),
               'source_sha256': {n: hashlib.sha256((ROOT / n).read_bytes()).hexdigest() for n in d.SOURCES},

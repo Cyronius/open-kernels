@@ -335,25 +335,22 @@ def unpack_wide_out(raw):
     return np.ascontiguousarray(cores).view(F32).reshape(g.cores, g.d // 8, ROWS, 8).transpose(0, 2, 1, 3).reshape(g.tokens, g.d)
 
 
-SLOT_CORE = 2 * OUT            # a core's place in the slots design's states buffer (bert_slots.CORE)
-
-
-def pack_slot_states(x):
-    """[slots * 256, 384] fp32 -> the slots design's states buffer, [slot][core][SLOT_CORE] bytes."""
-    cores = np.ascontiguousarray(x.reshape(-1, ROWS, D // 8, 8).transpose(0, 2, 1, 3)).reshape(-1, ROWS * D).view(np.uint8)
-    out = np.zeros((len(cores), SLOT_CORE), np.uint8)
-    out[:, :ROWS * D * 4] = cores
+def pack_slot_states(x, g=NARROW):
+    """[T, D] fp32 -> a slots design's states buffer, [slot][core][2 * g.out] bytes: the states, then padding."""
+    cores = pack_states(x).reshape(-1, ROWS * g.d).view(np.uint8)
+    out = np.zeros((len(cores), 2 * g.out), np.uint8)
+    out[:, :ROWS * g.d * 4] = cores
     return out
 
 
-def unpack_slot_states(raw):
-    cores = np.frombuffer(raw, np.uint8).reshape(-1, SLOT_CORE)[:, :ROWS * D * 4]
-    return np.ascontiguousarray(cores).view(F32).reshape(-1, D // 8, ROWS, 8).transpose(0, 2, 1, 3).reshape(-1, D)
+def unpack_slot_states(raw, g=NARROW):
+    cores = np.frombuffer(raw, np.uint8).reshape(-1, 2 * g.out)[:, :ROWS * g.d * 4]
+    return np.ascontiguousarray(cores).view(F32).reshape(-1, g.d // 8, ROWS, 8).transpose(0, 2, 1, 3).reshape(-1, g.d)
 
 
-def slot_control(seg):
-    """The control elements [first layer or not][slot]: slot, flag, then the segment IDs at byte 64 (bs_load)."""
-    slots = len(seg) // TOKENS
+def slot_control(seg, g=NARROW):
+    """The control elements [first layer or not][slot]: slot, flag, then the segment IDs at byte 64."""
+    slots = len(seg) // g.tokens
     out = np.zeros((2, slots, PACKET // 4), np.int32)
     for first in range(2):
         for slot in range(slots):
