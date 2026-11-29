@@ -164,20 +164,20 @@ def design_file(design):
 def pack_fused(data, gguf_path, design, output, expected_hash):
     """One .npue for open_kernels/designs/bert_fused: its weight stream, the embedding tables and the vocabulary."""
     sys.path.insert(0, str(FUSED))
-    from bert_ref import D, FFN, HEADS, TOKENS, Model
+    from bert_ref import Model
 
     name = field(data, "general.name")
     arch, repo, limit = MODELS.get(name, (None, None, 0))
-    shape = [field(data, f"bert.{key}") for key in ("embedding_length", "attention.head_count", "feed_forward_length")]
-    if arch != "bert" or shape != [D, HEADS, FFN]:
-        raise ValueError("the fused encoder supports the width-384 BERT embedding GGUFs")
+    width, heads, ffn = (field(data, f"bert.{key}") for key in ("embedding_length", "attention.head_count", "feed_forward_length"))
+    if arch != "bert" or width not in (384, 768) or heads != 12 or ffn != 4 * width:
+        raise ValueError("the fused encoder supports the width-384 and width-768 BERT embedding GGUFs")
     pool = {1: "mean", 2: "cls"}.get(field(data, "bert.pooling_type"))
     if pool is None:
         raise ValueError("unsupported embedding pooling")
     meta = json.loads(design.read_text(encoding="utf-8"))
     model = Model.from_gguf(gguf_path)
     stream = model.weight_stream()
-    if meta["layers"] != model.layers or meta["weight_bytes"] != stream.size or meta["tokens"] % TOKENS:
+    if meta["layers"] != model.layers or meta["weight_bytes"] != stream.size or meta.get("width", 384) != width:
         raise ValueError("fused encoder geometry disagrees with the GGUF")
     context = min(limit, field(data, "bert.context_length"), len(model.t["position"]))
     vocab = [wordpiece_token(token) for token in field(data, "tokenizer.ggml.tokens")]
@@ -186,14 +186,14 @@ def pack_fused(data, gguf_path, design, output, expected_hash):
     text = "".join(token + "\n" for token in vocab).encode("utf-8")
     writer = Writer({
         "arch": "bert_fused_int8", "source_repo": repo, "source_sha256": expected_hash,
-        "num_layers": model.layers, "num_heads": HEADS, "hidden": D, "head_dim": D // HEADS, "intermediate": FFN,
+        "num_layers": model.layers, "num_heads": heads, "hidden": width, "head_dim": width // heads, "intermediate": ffn,
         "vocab_size": len(vocab), "max_seq_len": context, "pooling": pool, "l2_normalize": True,
     }, flags=0)
     writer.add("fused.weights", stream, "U8", "fused", [stream.size])
     writer.add("embeddings.word", model.t["word"], "F32", "embedding", list(model.t["word"].shape))
     position = model.t["position"][:context]
     writer.add("embeddings.position", position, "F32", "embedding", list(position.shape))
-    writer.add("embeddings.token_type", model.t["type"][0], "F32", "embedding", [D])
+    writer.add("embeddings.token_type", model.t["type"][0], "F32", "embedding", [width])
     writer.add("tokenizer.vocab", np.frombuffer(text, np.uint8), "U8", "tokenizer", [len(text)])
     writer.write(output)
 
