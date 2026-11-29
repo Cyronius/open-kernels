@@ -35,8 +35,8 @@ extern "C" void bf_step(const uint8 *a,const uint8 *b,float *x,bfloat16 *q,float
     project((const int8*)a,src,p,x,q,kv,j,kind);
     project((const int8*)b,src,p,x,q,kv,j+1,kind);
   } else if(op==kAttend) {
-    attend(q,a,w,ml,bias,j,kind);
-    attend(q,b,w,ml,bias,j,kind+1);
+    attend(q,a,w,ml,bias+kind*256,j,kind,0);
+    attend(q,b,w,ml,bias+kind*256+256,j,kind+1,kind==6);
   } else {
     norm(x,(const float *)a);
   }

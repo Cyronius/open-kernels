@@ -227,9 +227,8 @@ inline __attribute__((noinline)) void norm(float *x,const float *p) {
   norm_out(x,p,mean,var);
 }
 
-// Score bias per (key, row): 0 inside the row segment, else -1000 (finite, so padding rows stay ordinary).
-inline __attribute__((noinline)) void attention_bias(const int32 *seg,bfloat16 *bias,int core) {
-  const int32 *rs=seg+8*core;
+// Score bias of one element's 32 keys for 8 rows: 0 inside the row segment, else -1000 (finite for padding rows).
+inline __attribute__((noinline)) void bias_element(const int32 *keys,const int32 *rs,bfloat16 *bias) {
   // Lanes [row][key] for rows 0-3 (r0) and 4-7 (r1): each row's segment ID repeated over the 8 keys.
   aie::vector<int32,32> r0,r1;
   for(int r=0;r<4;++r) {
@@ -238,8 +237,8 @@ inline __attribute__((noinline)) void attention_bias(const int32 *seg,bfloat16 *
   }
   const aie::vector<bfloat16,32> zero=aie::zeros<bfloat16,32>(),off=aie::broadcast<bfloat16,32>((bfloat16)-1000.f);
 #pragma clang loop unroll(disable)
-  for(int kb=0;kb<32;++kb) {
-    const aie::vector<int32,8> k8=aie::load_v<8>(seg+kb*8);
+  for(int kb=0;kb<4;++kb) {
+    const aie::vector<int32,8> k8=aie::load_v<8>(keys+kb*8);
     const aie::vector<int32,32> kv=aie::concat(k8,k8,k8,k8);
     const auto real=aie::neq(kv,(int32)0);
     aie::store_v(bias+kb*64,aie::select(off,zero,aie::eq(kv,r0) & real));
@@ -292,9 +291,8 @@ inline __attribute__((noinline)) void finish_attention(const float *work,bfloat1
 }
 
 // Online softmax of one head over one element (32 keys of 4 cores) on bfp16 products (README.md).
-static constexpr int kLastElement=7;
 inline __attribute__((noinline)) void attend(bfloat16 *q,const uint8 *e,float *work,
-    float *ml,const bfloat16 *bias,int head,int el) {
+    float *ml,const bfloat16 *bb,int head,int el,int last) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   float *s=work+320;
   int8 *qm=(int8*)(work+576),*pm=(int8*)(work+656);   // 64-byte aligned mantissas
@@ -312,7 +310,6 @@ inline __attribute__((noinline)) void attend(bfloat16 *q,const uint8 *e,float *w
   bf64 top;   // bf16: its maximum orders negative values; an fp32 vector maximum does not
   {
     // Four accumulator chains (the producers) over the 4 head-dimension chunks.
-    const bfloat16 *bb=bias+el*256;
     acc64f s0,s1,s2,s3;
     s0.from_vector(aie::load_v<64>(bb));s1.from_vector(aie::load_v<64>(bb+64));
     s2.from_vector(aie::load_v<64>(bb+128));s3.from_vector(aie::load_v<64>(bb+192));
@@ -398,5 +395,5 @@ inline __attribute__((noinline)) void attend(bfloat16 *q,const uint8 *e,float *w
     aie::store_v(work,o0.to_vector<float>());aie::store_v(work+64,o1.to_vector<float>());
     aie::store_v(work+128,o2.to_vector<float>());aie::store_v(work+192,o3.to_vector<float>());
   }
-  if(el==kLastElement) finish_attention(work,q,head);
+  if(last) finish_attention(work,q,head);
 }

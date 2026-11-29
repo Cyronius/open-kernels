@@ -10,15 +10,15 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from bert_npu import BertNpu  # noqa: E402
-from bert_ref import TOKENS, layout, pool  # noqa: E402
+from bert_ref import layout, pool  # noqa: E402
 
 
-def packed_groups(lengths):
+def packed_groups(lengths, tokens):
     """First-fit groups of text indexes whose tokens, each text on whole cores, fit one dispatch."""
     groups = []
     for i in sorted(range(len(lengths)), key=lambda i: -lengths[i]):
         for g in groups:
-            if sum(-(-lengths[j] // 8) * 8 for j in g) + lengths[i] <= TOKENS:
+            if sum(-(-lengths[j] // 8) * 8 for j in g) + lengths[i] <= tokens:
                 g.append(i)
                 break
         else:
@@ -52,7 +52,7 @@ def main():
         times.append(npu.ms)
     report['dispatch_ms_median'] = statistics.median(times)
 
-    groups = packed_groups([len(i) for i in ids])
+    groups = packed_groups([len(i) for i in ids], npu.tokens)
     shared = np.zeros_like(single)
     for g in groups:
         shared[g] = npu.encode([ids[i] for i in g], cls)[0]
@@ -61,7 +61,7 @@ def main():
 
     cos, err = [], []
     for g in groups[:a.reference]:
-        x, seg, spans = layout(npu.model, [ids[i] for i in g])
+        x, seg, spans = layout(npu.model, [ids[i] for i in g], npu.tokens)
         got = npu.dispatch(x, seg)
         want = npu.model.states(x, seg, layers)
         used = seg != 0

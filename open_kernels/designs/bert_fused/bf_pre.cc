@@ -8,7 +8,7 @@ extern "C" void bf_pre(const uint8 *a,const uint8 *b,float *x,bfloat16 *bias,int
   st[1]=i==kPreamble-1 ? 0 : i+1;
   if(i==0) {
     st[0]=0;
-    attention_bias((const int32 *)a,bias,core);
+    for(int el=0;el<8;++el) bias_element((const int32 *)a+el*32,(const int32 *)a+8*core,bias+el*256);
   } else if(i==kPreamble-1) {
     norm(x,(const float *)a);
   } else {

@@ -8,7 +8,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT.parent.parent / 'harness'))
-from bert_ref import ELEMENT, TOKENS, Model, layout, pack_states, pool, unpack_out  # noqa: E402
+from bert_ref import (ELEMENT, TOKENS, Model, layout, pack_slot_states, pack_states, pool, slot_control,  # noqa: E402
+                      unpack_out, unpack_slot_states)
 
 
 class BertNpu:
@@ -22,11 +23,13 @@ class BertNpu:
         kernels = self.npu.kernel_set('bert_fused', build)
         self.stream = Stream(kernels, 'encoder', build / 'insts.bin')
         m = self.meta
+        self.slots = m.get('slots', 1)
+        self.tokens = m['tokens']
         self.weights = self.npu.buf('weights', m['weight_bytes'])
-        self.mask = self.npu.buf('mask', ELEMENT)
+        self.mask = self.npu.buf('mask', ELEMENT if self.slots == 1 else 2 * self.slots * ELEMENT // 2)
         self.x = self.npu.buf('x', m['x_bytes'])
         self.kv = self.npu.buf('kv', m['kv_bytes'])
-        self.out = self.npu.buf('out', m['out_bytes'])
+        self.out = self.npu.buf('out', m['out_bytes']) if self.slots == 1 else None
         stream = np.fromfile(packed / 'weights.bin', np.uint8, m['weight_bytes'])
         if stream.size != m['weight_bytes']:
             raise ValueError('weights.bin is shorter than the build needs')
@@ -35,18 +38,27 @@ class BertNpu:
         self.kv.zero()
 
     def dispatch(self, x, seg):
-        """Input states [256, 384] and segment IDs [256] -> final states [256, 384], and the run's milliseconds."""
+        """Input states [tokens, 384] and segment IDs -> final states, and the run's milliseconds in self.ms."""
         import time
-        self.mask.write(np.asarray(seg, np.int32))
-        self.x.write(pack_states(np.asarray(x, np.float32)))
+        x = np.asarray(x, np.float32)
+        if self.slots == 1:
+            self.mask.write(np.asarray(seg, np.int32))
+            self.x.write(pack_states(x))
+            buffers = [self.weights.bo, self.mask.bo, self.x.bo, self.kv.bo, self.out.bo]
+        else:
+            self.mask.write(slot_control(np.asarray(seg, np.int32)))
+            self.x.write(pack_slot_states(x))
+            buffers = [self.weights.bo, self.mask.bo, self.x.bo, self.kv.bo]
         start = time.perf_counter()
-        state = self.stream.start(self.weights.bo, self.mask.bo, self.x.bo, self.kv.bo, self.out.bo).wait()
+        state = self.stream.start(*buffers).wait()
         self.ms = 1000 * (time.perf_counter() - start)
         if state != self.completed:
             raise RuntimeError(f'incomplete dispatch: {state}')
-        return unpack_out(self.out.read(np.uint8)).copy()
+        if self.slots == 1:
+            return unpack_out(self.out.read(np.uint8)).copy()
+        return unpack_slot_states(self.x.read(np.uint8)).copy()
 
     def encode(self, texts, cls=False):
-        x, seg, spans = layout(self.model, texts)
+        x, seg, spans = layout(self.model, texts, self.tokens)
         final = self.dispatch(x, seg)
         return pool(final, spans, cls), final

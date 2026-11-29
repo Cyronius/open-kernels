@@ -218,17 +218,18 @@ class Model:
         return np.exp2(r) * (1 + 0.69328289 * f + f * f * (0.24221029 + 0.05500855 * f))
 
     def attention(self, q, k, v, seg):
-        """q bf16, k and v fp32, [256, 384]; seg [256]. Returns the heads' outputs, bf16 [256, 384]."""
+        """q bf16, k and v fp32, [T, 384]; seg [T]. Returns the heads' outputs, bf16 [T, 384]."""
         allowed = (seg[:, None] == seg[None, :]) & (seg[None, :] != 0)
         bias = np.where(allowed, 0.0, -1000.0)
-        out = np.zeros((TOKENS, D), F32)
+        tokens = len(seg)
+        out = np.zeros((tokens, D), F32)
         for h in range(HEADS):
             sl = slice(h * DH, (h + 1) * DH)
             kh = bf16(SCORE_LOG2)
             qs = bfp((q[:, sl] * kh).astype(F32) + q[:, sl] * bf16(SCORE_LOG2 - kh))
             kb = bfp(k[:, sl])                                              # blocks: a token's 8 dims
-            vb = bfp(v[:, sl].reshape(CORES, ROWS, DH).transpose(0, 2, 1))  # blocks: a core's 8 tokens of a dim
-            vb = vb.transpose(0, 2, 1).reshape(TOKENS, DH)
+            vb = bfp(v[:, sl].reshape(-1, ROWS, DH).transpose(0, 2, 1))     # blocks: a core's 8 tokens of a dim
+            vb = vb.transpose(0, 2, 1).reshape(tokens, DH)
             s = (qs.astype(np.float64) @ kb.T.astype(np.float64) + bias).astype(F32)
             p = bfp(self.exp2(s - np.rint(s.max(1, keepdims=True))).astype(F32)).astype(np.float64)   # blocks: a core's 8 keys
             out[:, sl] = (p @ vb.astype(np.float64)) / np.maximum(p.sum(1, keepdims=True), 1e-20)
@@ -248,26 +249,26 @@ class Model:
         return self.norm(y, t[f'{i}.norm2.weight'], t[f'{i}.norm2.bias'])
 
     def states(self, x, seg, layers=None):
-        """A dispatch: input states [256, 384] (the embedding sums) and segment IDs -> final states."""
+        """A dispatch: input states [T, 384] (the embedding sums) and segment IDs -> final states."""
         x = self.norm(x, self.t['norm.weight'], self.t['norm.bias'])
         for i in range(self.layers if layers is None else layers):
             x = self.layer(i, x, seg)
         return x
 
-    def encode(self, texts, layers=None, cls=False):
-        """Token-id lists (one dispatch) -> unit vectors [n, 384] and the final states [256, 384]."""
-        x, seg, spans = layout(self, texts)
+    def encode(self, texts, layers=None, cls=False, tokens=TOKENS):
+        """Token-id lists (one dispatch) -> unit vectors [n, 384] and the final states [tokens, 384]."""
+        x, seg, spans = layout(self, texts, tokens)
         final = self.states(x, seg, layers)
         return pool(final, spans, cls), final
 
 
-def layout(model, texts):
-    """Input states [256, 384], segment IDs and (start, end) spans, laid out as the worker does (README.md)."""
-    x, seg, spans, at = np.zeros((TOKENS, D), F32), np.zeros(TOKENS, np.int32), [], 0
+def layout(model, texts, tokens=TOKENS):
+    """Input states [tokens, 384], segment IDs and (start, end) spans, laid out as the worker does (README.md)."""
+    x, seg, spans, at = np.zeros((tokens, D), F32), np.zeros(tokens, np.int32), [], 0
     for n, ids in enumerate(texts):
         end = at + len(ids)
-        if end > TOKENS:
-            raise ValueError('the texts exceed one 256-token dispatch')
+        if end > tokens:
+            raise ValueError(f'the texts exceed one {tokens}-token dispatch')
         x[at:end] = model.embed(np.asarray(ids), np.arange(len(ids)))
         seg[at:end] = 2 * n + 1
         spans.append((at, end))
@@ -291,3 +292,30 @@ def unpack_out(raw):
     """The output buffer ([half][column][row][OUT] bytes) -> final states [256, 384]."""
     t = np.frombuffer(raw, F32).reshape(2, CORES, OUT // 4)[:, :, :4 * D].reshape(2, CORES, 4, D)
     return t.transpose(1, 0, 2, 3).reshape(TOKENS, D)
+
+
+SLOT_CORE = 2 * OUT            # a core's place in the slots design's states buffer (bert_slots.CORE)
+
+
+def pack_slot_states(x):
+    """[slots * 256, 384] fp32 -> the slots design's states buffer, [slot][core][SLOT_CORE] bytes."""
+    cores = np.ascontiguousarray(x.reshape(-1, ROWS, D // 8, 8).transpose(0, 2, 1, 3)).reshape(-1, ROWS * D).view(np.uint8)
+    out = np.zeros((len(cores), SLOT_CORE), np.uint8)
+    out[:, :ROWS * D * 4] = cores
+    return out
+
+
+def unpack_slot_states(raw):
+    cores = np.frombuffer(raw, np.uint8).reshape(-1, SLOT_CORE)[:, :ROWS * D * 4]
+    return np.ascontiguousarray(cores).view(F32).reshape(-1, D // 8, ROWS, 8).transpose(0, 2, 1, 3).reshape(-1, D)
+
+
+def slot_control(seg):
+    """The control elements [first layer or not][slot]: slot, flag, then the segment IDs at byte 64 (bs_load)."""
+    slots = len(seg) // TOKENS
+    out = np.zeros((2, slots, PACKET // 4), np.int32)
+    for first in range(2):
+        for slot in range(slots):
+            out[first, slot, :2] = slot, first
+            out[first, slot, 16:16 + len(seg)] = seg
+    return out
