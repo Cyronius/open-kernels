@@ -87,12 +87,21 @@ def gelu_pieces():
     return np.asarray(slopes, F32), np.asarray(offsets, F32)
 
 
-class Linear:
-    def __init__(self, weight, bias):
-        self.codes, self.scale = quantize_rows(weight)
-        self.bias = np.asarray(bias, F32)
+GROUPS = FFN // D
+PROJECTIONS = ('q', 'k', 'v', 'o') + tuple(f'{n}{g}' for g in range(GROUPS) for n in ('up', 'down'))
 
-    def __call__(self, hi, lo, e, bias=True):
+
+class Linear:
+    """A [384, 384] projection: int8 codes, a bf16 scale per output row, an fp32 bias."""
+
+    def __init__(self, codes, scale, bias):
+        self.codes, self.scale, self.bias = codes, scale, np.asarray(bias, F32)
+
+    @classmethod
+    def quantize(cls, weight, bias):
+        return cls(*quantize_rows(weight), bias)
+
+    def __call__(self, hi, lo, e):
         """The projection of quant16's codes, [T, N] fp32 (bert_fused.h project)."""
         w = self.codes.astype(np.int64).T
         ah, al = hi.astype(np.int64) @ w, lo.astype(np.int64) @ w
@@ -101,27 +110,31 @@ class Linear:
         u = ((ah * (s * F32(256))).astype(F32) + (al * s).astype(F32)).astype(F32)
         uh = bf16(u)
         ul = bf16((u - uh).astype(F32))
-        b = self.bias if bias else F32(0)
-        return (((b + uh * self.scale).astype(F32)) + ul * self.scale).astype(F32)
+        return (((self.bias + uh * self.scale).astype(F32)) + ul * self.scale).astype(F32)
 
 
 class Model:
     def __init__(self, tensors):
         """tensors: fp32 arrays by name: word, position, type, norm.weight/bias, and per layer i
-        'i.q.weight', 'i.q.bias', ... k, v, o, up, down, 'i.norm1.weight', ... norm2; or, from load(),
-        'i.q.codes' and 'i.q.scale' in place of a weight."""
+        'i.q.weight', 'i.q.bias', ... k, v, o, up, down, 'i.norm1.weight', ... norm2; or, from load(), the
+        quantized projections 'i.q.codes', 'i.q.scale', 'i.q.bias', ... (PROJECTIONS)."""
         self.t = t = dict(tensors)
         self.layers = 1 + max(int(k.split('.')[0]) for k in t if k[0].isdigit())
-        assert t['word'].shape[1] == D and t['0.up.bias'].shape == (FFN,)
+        assert t['word'].shape[1] == D
         self.lin = []
         for i in range(self.layers):
-            row = {}
-            for n in ('q', 'k', 'v', 'o', 'up', 'down'):
-                if f'{i}.{n}.codes' in t:
-                    row[n] = Linear.__new__(Linear)
-                    row[n].codes, row[n].scale, row[n].bias = t[f'{i}.{n}.codes'], t[f'{i}.{n}.scale'], t[f'{i}.{n}.bias']
-                else:
-                    row[n] = Linear(t.pop(f'{i}.{n}.weight'), t[f'{i}.{n}.bias'])
+            if f'{i}.q.codes' in t:
+                row = {n: Linear(*(t.pop(f'{i}.{n}.{part}') for part in ('codes', 'scale', 'bias'))) for n in PROJECTIONS}
+            else:
+                row = {n: Linear.quantize(t.pop(f'{i}.{n}.weight'), t.pop(f'{i}.{n}.bias')) for n in ('q', 'k', 'v', 'o')}
+                up, down = t.pop(f'{i}.up.weight'), t.pop(f'{i}.down.weight')
+                up_bias, down_bias = t.pop(f'{i}.up.bias'), t.pop(f'{i}.down.bias')
+                assert up.shape == (FFN, D) and down.shape == (D, FFN)
+                for g in range(GROUPS):
+                    # An FFN group: 384 up channels and their down columns, with row scales of their own.
+                    part = slice(g * D, (g + 1) * D)
+                    row[f'up{g}'] = Linear.quantize(up[part], up_bias[part])
+                    row[f'down{g}'] = Linear.quantize(down[:, part], down_bias if g == 0 else np.zeros(D, F32))
             self.lin.append(row)
         self.gelu = gelu_pieces()
 
@@ -152,7 +165,7 @@ class Model:
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
         self.weight_stream().tofile(directory / 'weights.bin')
-        t = {k: v for k, v in self.t.items() if not k.endswith('.codes') and not k.endswith('.scale')}
+        t = dict(self.t)
         for i, row in enumerate(self.lin):
             for n, lin in row.items():
                 t[f'{i}.{n}.codes'], t[f'{i}.{n}.scale'], t[f'{i}.{n}.bias'] = lin.codes, lin.scale, lin.bias
@@ -193,14 +206,9 @@ class Model:
         norm = lambda name: [self.parameter_packet(self.t[name + '.weight'], self.t[name + '.bias']), pad]
         parts = norm('norm')
         for i, lin in enumerate(self.lin):
-            for n in ('k', 'v', 'q', 'o'):
-                parts.append(self.weight_packets(lin[n].codes, lin[n].scale, lin[n].bias))
-            parts += norm(f'{i}.norm1')
-            for g in range(FFN // D):
-                rows = slice(g * D, (g + 1) * D)
-                parts.append(self.weight_packets(lin['up'].codes[rows], lin['up'].scale[rows], lin['up'].bias[rows]))
-                parts.append(self.weight_packets(np.ascontiguousarray(lin['down'].codes[:, rows]), lin['down'].scale,
-                                                 lin['down'].bias if g == 0 else np.zeros(D, F32)))
+            order = ('k', 'v', 'q', 'o', None) + PROJECTIONS[4:]
+            for n in order:
+                parts += norm(f'{i}.norm1') if n is None else [self.weight_packets(lin[n].codes, lin[n].scale, lin[n].bias)]
             parts += norm(f'{i}.norm2')
         return np.concatenate([p.reshape(-1) for p in parts])
 
@@ -253,15 +261,10 @@ class Model:
         a = self.attention(q, k, v, seg)
         x = self.norm(x + lin['o'](*quant16(a)), t[f'{i}.norm1.weight'], t[f'{i}.norm1.bias'])
         code = quant16(x)
-        up, down = lin['up'], lin['down']
         y = x
-        for g in range(FFN // D):
-            rows = slice(g * D, (g + 1) * D)
-            part = Linear.__new__(Linear)
-            part.codes, part.scale, part.bias = up.codes[rows], up.scale[rows], up.bias[rows]
-            hidden = self.gelu_table(part(*code))
-            part.codes, part.scale, part.bias = down.codes[:, rows], down.scale, down.bias
-            y = (y + part(*quant16(hidden), bias=g == 0)).astype(F32)
+        for g in range(GROUPS):
+            hidden = self.gelu_table(lin[f'up{g}'](*code))
+            y = (y + lin[f'down{g}'](*quant16(hidden))).astype(F32)
         return self.norm(y, t[f'{i}.norm2.weight'], t[f'{i}.norm2.bias'])
 
     def states(self, x, seg, layers=None):
