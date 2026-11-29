@@ -7224,6 +7224,20 @@ biases on three threads (`gates/min-bias`: the attention gap 251 to 231 us), and
 one activation copy for all eight columns, so the host neither copies it seven times nor syncs eight copies
 (`bundle-g7`, `gates/min-oneinput`: the dense gaps 136 to 113 us).
 
+**Quiet machine, both halves of the 85% goal met** (`bench/dev-18.json`, Phlegm `43c191b`, engine `d487e9b`,
+`bundle-g7`, 23:10-23:16, GPU idle; three samples a length):
+
+| Input tokens | Prefill tok/s (min-max) | Decode tok/s (min-max) | First token ms |
+| ---: | ---: | ---: | ---: |
+| 512 | 315.8 (314.9-316.4) | 10.12 (10.08-10.14) | 1,621 |
+| 1,024 | 403.2 (402.4-403.9) | 9.82 (9.80-9.83) | 2,540 |
+| 2,048 | 443.7 (440.7-444.7) | 9.71 (9.69-9.71) | 4,616 |
+| 4,096 | 460.7 (457.5-462.5) | 9.56 (9.56-9.56) | 8,890 |
+
+At 1K, prefill is 85.4% of Artlite's 472 tok/s and decode 85.4% of its 11.5 tok/s (the thresholds 401.2 and 9.775;
+every sample is above them). Against `dev-13` the same evening: prefill 372.0 to 403.2, decode 9.02 to 9.82. Serve
+smoke 9/9, partial accept 30/30.
+
 Left for decode, each estimated for a quiet machine: the relative bias read from a per-head line in the query record
 instead of being rewritten into every live K/V record each token (the rewrite and the record syncs are about 2-3 ms);
 Q8_0 frames with the file's 2-byte scale (2.3 ms; the decode and prefill Q8 legs share one pool format); the fused
