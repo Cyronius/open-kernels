@@ -2,6 +2,7 @@
 #include "npue_encoder.hpp"
 #include "bert_attention.hpp"
 #include "bert_attention_files.hpp"
+#include "bert_fused_host.hpp"
 #include "embedding_width.hpp"
 #include "gte_sparse.hpp"
 #include <nlohmann/json.hpp>
@@ -168,6 +169,69 @@ Json embed(npue::enc::Embedder& model, const Json& request,
     }
     return output;
 }
+
+Json embed_fused(npue::fused::Encoder& model, const Json& request) {
+    const bool text_input = request.contains("texts");
+    if (!request.is_object() || text_input == request.contains("token_ids"))
+        throw std::invalid_argument("provide either texts or token_ids");
+    const auto& inputs = request.at(text_input ? "texts" : "token_ids");
+    if (!inputs.is_array() || inputs.empty())
+        throw std::invalid_argument("BERT embeddings require a nonempty array of inputs");
+    const auto prompt = request.value("prompt_name", std::string{});
+    const bool length_only = request.value("length_only", false);
+    const bool profile = request.value("profile", false);
+    if (length_only && !text_input)
+        throw std::invalid_argument("length_only requires text inputs");
+    if (request.value("return_sparse", false))
+        throw std::invalid_argument("this embedding pack does not provide GTE sparse output");
+    const auto width = static_cast<size_t>(model.hidden());
+    if (request.contains("dimensions") && request.at("dimensions") != width)
+        throw std::invalid_argument("supported dimensions are " + std::to_string(width));
+    std::vector<std::vector<int32_t>> ids;
+    if (text_input) {
+        bool fits = true;
+        ids = model.tokenize(inputs.get<std::vector<std::string>>(), model.prefix(prompt),
+                             length_only ? &fits : nullptr);
+        if (length_only) return {{"ok", true}, {"fits", fits}};
+    } else {
+        if (!prompt.empty())
+            throw std::invalid_argument("include the task prefix in token_ids when tokenizing");
+        for (const auto& row : inputs) {
+            if (!row.is_array())
+                throw std::invalid_argument("token_ids must contain token sequences");
+            auto& tokens = ids.emplace_back();
+            for (const auto& token : row) {
+                if (!token.is_number_integer() || token < 0 ||
+                    token > (std::numeric_limits<int32_t>::max)())
+                    throw std::invalid_argument("token IDs must be nonnegative int32 values");
+                tokens.push_back(token.get<int32_t>());
+            }
+        }
+    }
+    int64_t tokens = 0;
+    const auto start = npue::enc::now_s();
+    const auto values = model.embed(ids, &tokens);
+    const auto encode_ms = (npue::enc::now_s() - start) * 1000;
+    auto vectors = Json::array();
+    for (size_t offset = 0; offset < values.size(); offset += width)
+        vectors.push_back(std::vector<float>(values.begin() + offset, values.begin() + offset + width));
+    Json output = {{"ok", true}, {"tokens", tokens}, {"vectors", std::move(vectors)}};
+    if (profile) {
+        const auto& timing = model.timing;
+        output["stage_timings"] = {
+            {"context_tokens", model.context()},
+            {"projection_dispatches", timing.dispatches},
+            {"encode_ms", encode_ms},
+            {"stages_ms", {
+                {"input_preparation", timing.prepare_s * 1000},
+                {"pooling", timing.pooling_s * 1000},
+                {"fused_npu", timing.npu_s * 1000},
+                {"fused_sync", timing.sync_s * 1000},
+            }},
+        };
+    }
+    return output;
+}
 }
 
 int main(int argc, char** argv) {
@@ -185,6 +249,32 @@ int main(int argc, char** argv) {
     try {
         if (argc != 3 && argc != 4)
             throw std::invalid_argument("usage: npue-worker PACK DESIGN [ATTENTION-DIRECTORY]");
+        const auto serve = [&](const std::function<Json(const Json&)>& handle) {
+            for (std::string line; std::getline(std::cin, line);) {
+                try {
+                    reply(protocol, handle(Json::parse(line)));
+                } catch (const npue::InputTooLong& error) {
+                    const auto message = "input " + std::to_string(error.index) + " is " +
+                        std::to_string(error.n_tokens) + " tokens. The maximum is " +
+                        std::to_string(error.limit) + " tokens.";
+                    reply(protocol, {{"ok", false}, {"invalid", true}, {"error", message}});
+                } catch (const Json::exception& error) {
+                    reply(protocol, {{"ok", false}, {"invalid", true}, {"error", error.what()}});
+                } catch (const std::invalid_argument& error) {
+                    reply(protocol, {{"ok", false}, {"invalid", true}, {"error", error.what()}});
+                }
+            }
+        };
+        if (npue::fused::is_design(argv[2])) {
+            if (argc != 3) throw std::invalid_argument("the fused BERT design takes no attention directory");
+            npue::fused::Encoder fused(argv[1], argv[2]);
+            reply(protocol, {{"ok", true}, {"protocol", 1}, {"dimensions", fused.hidden()},
+                             {"context", fused.context()}, {"npu_attention", false},
+                             {"prompt_names", fused.prompt_names()}, {"sparse", false},
+                             {"length_probe", true}});
+            serve([&](const Json& request) { return embed_fused(fused, request); });
+            return 0;
+        }
         std::optional<npue::npu::BertAttentionFiles> files;
         if (argc == 4) files = npue::npu::load_bert_attention(argv[3]);
         std::unique_ptr<npue::npu::BertAttention> attention;
@@ -220,21 +310,10 @@ int main(int argc, char** argv) {
                          {"context", model.seq()}, {"npu_attention", bool(attention)},
                          {"prompt_names", model.prompt_names()}, {"sparse", bool(sparse)},
                          {"length_probe", true}});
-        for (std::string line; std::getline(std::cin, line);) {
-            try {
-                if (auto& elf = npue::npu::full_elf()) elf->invalidate();
-                reply(protocol, embed(model, Json::parse(line), sparse, attention.get()));
-            } catch (const npue::InputTooLong& error) {
-                const auto message = "input " + std::to_string(error.index) + " is " +
-                    std::to_string(error.n_tokens) + " tokens. The maximum is " +
-                    std::to_string(error.limit) + " tokens.";
-                reply(protocol, {{"ok", false}, {"invalid", true}, {"error", message}});
-            } catch (const Json::exception& error) {
-                reply(protocol, {{"ok", false}, {"invalid", true}, {"error", error.what()}});
-            } catch (const std::invalid_argument& error) {
-                reply(protocol, {{"ok", false}, {"invalid", true}, {"error", error.what()}});
-            }
-        }
+        serve([&](const Json& request) {
+            if (auto& elf = npue::npu::full_elf()) elf->invalidate();
+            return embed(model, request, sparse, attention.get());
+        });
     } catch (const std::exception& error) {
         try {
             reply(protocol, {{"ok", false}, {"error", error.what()}});

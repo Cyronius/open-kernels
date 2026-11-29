@@ -52,6 +52,7 @@ def main():
             f"/I{args.xrt_include.resolve(strict=True)}",
             f"/I{args.boost_include.resolve(strict=True)}",
             f"/I{REPO / 'npu_offload' / 'gemm_rtp'}",
+            f"/I{REPO / 'npu_offload' / 'bert_fused'}",
             f"/I{REPO / 'src' / 'include'}",
         ]
         libs = [str(args.xrt_lib.resolve(strict=True)), "bcrypt.lib"]

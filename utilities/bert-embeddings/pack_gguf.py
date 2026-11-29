@@ -13,8 +13,10 @@ import gguf
 import numpy as np
 from safetensors.numpy import save_file
 
-from extend_npue import Reader, extend
+from extend_npue import Reader, Writer, extend
 from stage_gte_gguf import stage as stage_gte
+
+FUSED = Path(__file__).resolve().parents[2] / "open_kernels" / "designs" / "bert_fused"
 
 
 MODELS = {
@@ -153,6 +155,48 @@ def verify_projection(config, reader, arch):
         raise ValueError("projection design is missing encoder streams")
 
 
+def design_file(design):
+    """The design's description: a fused encoder's, or else the GEMM projection's."""
+    fused = design / "bert_fused" / "design.json"
+    return fused if fused.exists() else design / "gemm_rtp" / "design.json"
+
+
+def pack_fused(data, gguf_path, design, output, expected_hash):
+    """One .npue for open_kernels/designs/bert_fused: its weight stream, the embedding tables and the vocabulary."""
+    sys.path.insert(0, str(FUSED))
+    from bert_ref import D, FFN, HEADS, TOKENS, Model
+
+    name = field(data, "general.name")
+    arch, repo, _ = MODELS.get(name, (None, None, None))
+    shape = [field(data, f"bert.{key}") for key in ("embedding_length", "attention.head_count", "feed_forward_length")]
+    if arch != "bert" or shape != [D, HEADS, FFN]:
+        raise ValueError("the fused encoder supports the width-384 BERT embedding GGUFs")
+    pool = {1: "mean", 2: "cls"}.get(field(data, "bert.pooling_type"))
+    if pool is None:
+        raise ValueError("unsupported embedding pooling")
+    meta = json.loads(design.read_text(encoding="utf-8"))
+    model = Model.from_gguf(gguf_path)
+    stream = model.weight_stream()
+    if meta["layers"] != model.layers or meta["weight_bytes"] != stream.size or meta["tokens"] != TOKENS:
+        raise ValueError("fused encoder geometry disagrees with the GGUF")
+    vocab = [wordpiece_token(token) for token in field(data, "tokenizer.ggml.tokens")]
+    if field(data, "tokenizer.ggml.model") != "bert" or len(vocab) != len(model.t["word"]):
+        raise ValueError("GGUF vocabulary does not match the WordPiece embedding tensor")
+    text = "".join(token + "\n" for token in vocab).encode("utf-8")
+    writer = Writer({
+        "arch": "bert_fused_int8", "source_repo": repo, "source_sha256": expected_hash,
+        "num_layers": model.layers, "num_heads": HEADS, "hidden": D, "head_dim": D // HEADS, "intermediate": FFN,
+        "vocab_size": len(vocab), "max_seq_len": TOKENS, "pooling": pool, "l2_normalize": True,
+    }, flags=0)
+    writer.add("fused.weights", stream, "U8", "fused", [stream.size])
+    writer.add("embeddings.word", model.t["word"], "F32", "embedding", list(model.t["word"].shape))
+    position = model.t["position"][:TOKENS]
+    writer.add("embeddings.position", position, "F32", "embedding", list(position.shape))
+    writer.add("embeddings.token_type", model.t["type"][0], "F32", "embedding", [D])
+    writer.add("tokenizer.vocab", np.frombuffer(text, np.uint8), "U8", "tokenizer", [len(text)])
+    writer.write(output)
+
+
 def sha256(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -176,6 +220,8 @@ def pack(gguf_path, design, packer, output, expected_hash, *, log=None):
             field(data, "general.file_type") != int(gguf.LlamaFileType.MOSTLY_Q8_0) or
             field(data, f"{arch}.attention.causal")):
         raise ValueError("expected the supported noncausal Q8_0 embedding GGUF")
+    if design_file(design).parent.name == "bert_fused":
+        return pack_fused(data, gguf_path, design_file(design), output, expected_hash)
     config = json.loads((design / "gemm_rtp" / "design.json").read_text(encoding="utf-8"))
     layout = config["b_layout"]
     length = config["seq"]
@@ -225,12 +271,14 @@ def cached_pack(gguf_path, design, packer, cache, expected_hash):
     here = Path(__file__).resolve().parent
     identity = {
         "gguf_sha256": expected_hash,
-        "design_sha256": sha256(design / "gemm_rtp" / "design.json"),
+        "design_sha256": sha256(design_file(design)),
         "packer_sha256": sha256(packer),
         "scripts_sha256": {
             rel: sha256(here / rel)
             for rel in ("pack_gguf.py", "stage_gte_gguf.py", "convert_gte_gguf.py",
-                        "extend_npue.py", "../../npu_offload/gemm_rtp/npue.py")
+                        "extend_npue.py", "../../npu_offload/gemm_rtp/npue.py",
+                        "../../open_kernels/designs/bert_fused/bert_ref.py",
+                        "../../open_kernels/designs/bert_fused/gelu_lut.py")
         },
         "python_packages": {name: version(name) for name in ("gguf", "numpy", "safetensors")},
     }

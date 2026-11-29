@@ -28,6 +28,7 @@ def main():
     p.add_argument('--stub', default='', help="'all', or comma-separated kernels (pre,step,out) that return immediately")
     p.add_argument('--bdepth', type=int, choices=(1, 2, 3), default=2, help='Broadcast FIFO depth')
     p.add_argument('--defs', default='', help='Comma-separated kernel macros')
+    p.add_argument('--export', type=Path, help='also copy the graph to DIR/bert_fused/, the design folder of the embedding worker')
     a = p.parse_args()
     os.environ.update(BERT_FUSED_LAYERS=str(a.layers), BERT_FUSED_STUB=a.stub, BERT_FUSED_BDEPTH=str(a.bdepth),
                       BERT_FUSED_DEFS=a.defs)
@@ -65,6 +66,12 @@ def main():
               'build_seconds': time.perf_counter() - start}
     (out / 'build.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report), flush=True)
+    if a.export:
+        target = a.export / 'bert_fused'
+        target.mkdir(parents=True, exist_ok=True)
+        for name in ('final.xclbin', 'insts.bin'):
+            shutil.copyfile(out / name, target / name)
+        shutil.copyfile(out / 'build.json', target / 'design.json')
 
 
 if __name__ == '__main__':

@@ -256,6 +256,7 @@ inline __attribute__((noinline)) void norm_out(float *__restrict x,const float *
   }
 }
 inline __attribute__((noinline)) void norm(float *x,const float *p) {
+  aie::set_rounding(aie::rounding_mode::conv_even);   // the input LayerNorm is a dispatch's first arithmetic
   alignas(64) float tmp[64],mean[16],var[16];
   norm_sum(x,tmp);norm_rows(tmp,mean,0.f);norm_sq(x,mean,tmp);norm_rows(tmp,var,1e-12f);
   aie::store_v(var,rsqrt(aie::load_v<16>(var)));
