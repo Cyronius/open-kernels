@@ -105,12 +105,14 @@ class Encoder {
         for (size_t k = 0; k < texts.size(); ++k) {
             const auto& text = texts[k];
             for (int t = 0; t < text.length; ++t) {
-                segment[text.offset + t] = static_cast<int32_t>(k + 1);
+                segment[text.offset + t] = static_cast<int32_t>(2 * k + 1);
                 write_row(x, text.offset + t, ids[text.index][t], t);
             }
-            // A text owns whole cores, so its vector does not depend on its neighbours.
+            // A text owns whole cores. The spare rows of its last core are zero states in a segment of
+            // their own, so its vector does not depend on its place or its neighbours.
             rows = (text.offset + text.length + kRows - 1) / kRows * kRows;
             for (int r = text.offset + text.length; r < rows; ++r) {
+                segment[r] = static_cast<int32_t>(2 * k + 2);
                 float* base = row_base(x, r);
                 for (int g = 0; g < kWidth / 8; ++g) std::fill(base + g * 64, base + g * 64 + 8, 0.0f);
             }

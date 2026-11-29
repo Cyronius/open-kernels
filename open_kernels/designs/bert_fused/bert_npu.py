@@ -53,7 +53,7 @@ class BertNpu:
             raise RuntimeError(f'incomplete dispatch: {state}')
         return unpack_out(self.out.read(np.uint8)).copy()
 
-    def encode(self, texts):
+    def encode(self, texts, cls=False):
         x, seg, spans = layout(self.model, texts)
         final = self.dispatch(x, seg)
-        return pool(final, spans), final
+        return pool(final, spans, cls), final

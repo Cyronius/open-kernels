@@ -274,30 +274,34 @@ class Model:
             x = self.layer(i, x, seg)
         return x
 
-    def encode(self, texts, layers=None):
+    def encode(self, texts, layers=None, cls=False):
         """texts: token-id lists, at most 256 tokens together. Returns unit vectors [n, 384] and the
         dispatch's final states [256, 384]."""
         x, seg, spans = layout(self, texts)
         final = self.states(x, seg, layers)
-        return pool(final, spans), final
+        return pool(final, spans, cls), final
 
 
 def layout(model, texts):
-    """One dispatch's input states [256, 384] (zeros where unused), segment IDs [256] and (start, end) spans."""
+    """One dispatch's input states [256, 384], segment IDs [256] and (start, end) spans, as the worker
+    lays texts out: each text starts on a core, and the spare rows of its last core are a segment of
+    their own (zero states), so a text's vector does not depend on its place or its neighbours."""
     x, seg, spans, at = np.zeros((TOKENS, D), F32), np.zeros(TOKENS, np.int32), [], 0
     for n, ids in enumerate(texts):
         end = at + len(ids)
         if end > TOKENS:
             raise ValueError('the texts exceed one 256-token dispatch')
         x[at:end] = model.embed(np.asarray(ids), np.arange(len(ids)))
-        seg[at:end] = n + 1
+        seg[at:end] = 2 * n + 1
         spans.append((at, end))
-        at = end
+        at = -(-end // ROWS) * ROWS
+        seg[end:at] = 2 * n + 2
     return x, seg, spans
 
 
-def pool(states, spans):
-    v = np.stack([states[a:b].astype(np.float64).mean(0) for a, b in spans])
+def pool(states, spans, cls=False):
+    """Unit vectors: each span's mean state, or its first (CLS) state."""
+    v = np.stack([states[a:a + 1 if cls else b].astype(np.float64).mean(0) for a, b in spans])
     return (v / np.linalg.norm(v, axis=1, keepdims=True)).astype(F32)
 
 

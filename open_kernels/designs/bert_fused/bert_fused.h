@@ -290,20 +290,20 @@ inline __attribute__((noinline)) void attention_bias(const int32 *seg,bfloat16 *
 // Attention scores in the log2 domain, so softmax needs 2^x: the 1/sqrt(32) score scale and log2(e)
 // are one constant, folded into the queries.
 static constexpr float kScoreLog2 = .1767766952966369f * 1.4426950408889634f;
-// 2^(x - m) on 64 lanes for an integer m, with no accumulator constants (they would not
+// 2^(x - m) on 64 lanes for integers m, with no accumulator constants (they would not
 // stay in registers): constants enter as bf16 MAC operands. r = round(x) by the 1.5 * 2^23 magic
 // constant, whose sum's low 16 bits are also r; f = x - r in [-0.5, 0.5]; 2^f by a cubic with
 // p(0) = 1 (1e-4 relative) with f in bf16 (|error| < 7e-4 relative, against the bfp16 the
 // probabilities are rounded to, 8-bit mantissas); and r - m added to the exponent bits, saturated at
 // -126 (masked scores, attention_bias, end up there).
-static inline acc64f exp2_64(const acc64f &x,int m) {
+static inline acc64f exp2_64(const acc64f &x,const aie::vector<int16,64> &m) {
   const bf64 one=aie::broadcast<bfloat16,64>(1.f);
   const acc64f t=aie::mac(x,one,aie::broadcast<bfloat16,64>(12582912.f));
   const acc64f r=aie::mac(t,one,aie::broadcast<bfloat16,64>(-12582912.f));
   const acc64f f=aie::sub(x,r);
   const aie::vector<int16,64> n=aie::filter_even(t.to_vector<float>().cast_to<int16>(),1);
   acc64i n23;
-  n23.from_vector(aie::max(aie::sub(n,(int16)m),(int16)-126),23);
+  n23.from_vector(aie::max(aie::sub(n,m),(int16)-126),23);
   const bf64 fh=f.to_vector<bfloat16>();
   const bfloat16 c1h=(bfloat16)0.69328289f,c1l=(bfloat16)(0.69328289f-(float)c1h);
   acc64f lo=aie::mul(fh,aie::broadcast<bfloat16,64>(c1h));
@@ -366,9 +366,7 @@ inline __attribute__((noinline)) void attend(bfloat16 *q,const uint8 *e,float *w
       store_bfp(qm+c*64,qe+c*2,bfp64(aie::mac(t,qc,aie::broadcast<bfloat16,64>(kl))));
     }
   }
-  // The running maximum is taken over the scores rounded to bf16 (32 lanes an operation), at most
-  // half a bf16 step below the true one: the exponentials stay below 2^0.5 of their bound.
-  bf64 maxv=aie::broadcast<bfloat16,64>((bfloat16)-1e30f);
+  bf64 top;   // bf16: its maximum orders negative values; an fp32 vector maximum does not
   {
     // Four accumulator chains (the producers) over the 4 head-dimension chunks.
     const bfloat16 *bb=bias+el*256;
@@ -387,39 +385,52 @@ inline __attribute__((noinline)) void attend(bfloat16 *q,const uint8 *e,float *w
     }
     aie::store_v(s,s0.to_vector<float>());aie::store_v(s+64,s1.to_vector<float>());
     aie::store_v(s+128,s2.to_vector<float>());aie::store_v(s+192,s3.to_vector<float>());
-    maxv=aie::max(aie::max(maxv,s0.to_vector<bfloat16>()),s1.to_vector<bfloat16>());
-    maxv=aie::max(aie::max(maxv,s2.to_vector<bfloat16>()),s3.to_vector<bfloat16>());
+    top=aie::max(aie::max(s0.to_vector<bfloat16>(),s1.to_vector<bfloat16>()),
+                 aie::max(s2.to_vector<bfloat16>(),s3.to_vector<bfloat16>()));
   }
-  // Lazy rescaling: later elements keep the head's maximum so far unless their own is more than 64
-  // above (2^64 fits fp32 and the bfp16 exponents), so the earlier sums need rescaling only then.
-  // The maximum is kept as an integer (int32 in ml): the bf16 maximum, rounded.
-  const int32 prev=((const int32*)ml)[0];
-  int32 next=::bfloat16_to_int(aie::broadcast<bfloat16,16>(aie::reduce_max(maxv)),0)[0];
-  const bool rescale=el && next>prev+64;
-  if(el && !rescale) next=prev;
+  // Each row keeps its own running maximum (int32 [row] in ml: its largest score, rounded to bf16 and
+  // then to an integer; [row][key] lanes fold pairwise), so a row far below its neighbours keeps its
+  // own exponent range. When a row's
+  // maximum rises, its earlier sums scale by 2^(old - new), floored at 2^-126.
+  const aie::vector<bfloat16,32> t4=aie::max(aie::filter_even(top,1),aie::filter_odd(top,1));
+  const aie::vector<bfloat16,16> t2=aie::max(aie::filter_even(t4,1),aie::filter_odd(t4,1));
+  const aie::vector<bfloat16,16> t1=aie::max(aie::concat(aie::filter_even(t2,1),aie::filter_even(t2,1)),
+                                             aie::concat(aie::filter_odd(t2,1),aie::filter_odd(t2,1)));
+  aie::vector<int32,16> next(::bfloat16_to_int((v16bfloat16)t1,0));
+  int32 *rowmax=(int32*)ml;
+  if(el) {
+    const aie::vector<int32,16> prev=aie::load_v<16>(rowmax);
+    next=aie::max(next,prev);
+    if(aie::reduce_max(aie::sub(next,prev))>0) {
+      alignas(64) int32 rf[16];
+      aie::store_v(rf,aie::upshift(aie::max(aie::add(aie::sub(prev,next),(int32)127),(int32)1),23));
+      acc64f fa;
+      fa.from_vector(rows8((const float*)rf));
+      const bf64 fb=fa.to_vector<bfloat16>();
+#pragma clang loop unroll(disable)
+      for(int i=0;i<320;i+=64) {
+        // Three bf16 parts hold all 24 bits, so the scaling is exact (a row with factor 1 keeps its sums).
+        acc64f w;
+        w.from_vector(aie::load_v<64>(work+i));
+        const bf64 wh=w.to_vector<bfloat16>();
+        const acc64f rest=aie::sub(w,wh);
+        const bf64 wm=rest.to_vector<bfloat16>(),wl=aie::sub(rest,wm).to_vector<bfloat16>();
+        aie::store_v(work+i,aie::mac(aie::mac(aie::mul(wh,fb),wm,fb),wl,fb).to_vector<float>());
+      }
+    }
+  }
+  aie::store_v(rowmax,next);
+  const aie::vector<int16,64> rowm=aie::concat(
+      aie::concat(aie::broadcast<int16,8>((int16)rowmax[0]),aie::broadcast<int16,8>((int16)rowmax[1]),
+                  aie::broadcast<int16,8>((int16)rowmax[2]),aie::broadcast<int16,8>((int16)rowmax[3])),
+      aie::concat(aie::broadcast<int16,8>((int16)rowmax[4]),aie::broadcast<int16,8>((int16)rowmax[5]),
+                  aie::broadcast<int16,8>((int16)rowmax[6]),aie::broadcast<int16,8>((int16)rowmax[7])));
 #pragma clang loop unroll(disable)
   for(int kb=0;kb<4;++kb) {
     acc64f x;
     x.from_vector(aie::load_v<64>(s+kb*64));
-    store_bfp(pm+kb*64,pe+kb*2,bfp64(exp2_64(x,next)));
+    store_bfp(pm+kb*64,pe+kb*2,bfp64(exp2_64(x,rowm)));
   }
-  if(rescale) {
-    // The earlier elements' sums, rescaled to this element's maximum: by 2^(prev - next), exact.
-    const int32 be=127+prev-next;
-    const v32f rb=aie::broadcast<int32,32>((be<1 ? 1 : be)<<23).cast_to<float>();
-    v32b rbh,rbl;     // fmulN with rb split once
-    split32(rb,rbh,rbl);
-#pragma clang loop unroll(disable)
-    for(int i=0;i<320;i+=32) {
-      v32b wh,wl;
-      split32(aie::load_v<32>(work+i),wh,wl);
-      accf32 acc=aie::mul(wh,rbh);
-      acc=aie::mac(acc,wh,rbl);
-      acc=aie::mac(acc,wl,rbh);
-      aie::store_v(work+i,acc.to_vector<float>());
-    }
-  }
-  ((int32*)ml)[0]=next;
   {
     acc64f os;
     os.from_vector(aie::load_v<64>(work+256));

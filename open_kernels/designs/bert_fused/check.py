@@ -22,11 +22,11 @@ from bert_ref import TOKENS, layout, pool  # noqa: E402
 
 
 def packed_groups(lengths):
-    """First-fit groups of text indexes whose tokens fit one dispatch."""
+    """First-fit groups of text indexes whose tokens, each text on whole cores, fit one dispatch."""
     groups = []
     for i in sorted(range(len(lengths)), key=lambda i: -lengths[i]):
         for g in groups:
-            if sum(lengths[j] for j in g) + lengths[i] <= TOKENS:
+            if sum(-(-lengths[j] // 8) * 8 for j in g) + lengths[i] <= TOKENS:
                 g.append(i)
                 break
         else:
@@ -41,11 +41,13 @@ def main():
     p.add_argument('--build', type=Path, default=ROOT / 'build')
     p.add_argument('--reference', type=int, default=4, help='dispatches to compare with the CPU model (slow)')
     p.add_argument('--limit', type=int, help='use only the first texts')
+    p.add_argument('--pooling', choices=('mean', 'cls'), default='mean')
     p.add_argument('--out', type=Path)
     a = p.parse_args()
     cases = np.load(a.cases)
     ids = [cases['ids'][s:e] for s, e in zip(cases['offsets'][:-1], cases['offsets'][1:])][:a.limit]
     npu = BertNpu(a.build, a.packed)
+    cls = a.pooling == 'cls'
     layers = npu.meta['layers']
     full = layers == npu.model.layers
     publisher = cases['publisher'][:len(ids)] if full and 'publisher' in cases.files else None
@@ -54,14 +56,14 @@ def main():
     single = np.zeros((len(ids), 384), np.float32)
     times = []
     for n, text in enumerate(ids):
-        single[n] = npu.encode([text])[0][0]
+        single[n] = npu.encode([text], cls)[0][0]
         times.append(npu.ms)
     report['dispatch_ms_median'] = statistics.median(times)
 
     groups = packed_groups([len(i) for i in ids])
     shared = np.zeros_like(single)
     for g in groups:
-        shared[g] = npu.encode([ids[i] for i in g])[0]
+        shared[g] = npu.encode([ids[i] for i in g], cls)[0]
     packed_cos = np.sum(single * shared, 1)
     report['dispatches_packed'] = len(groups)
     report['packed_vs_single_cosine_min'] = float(packed_cos.min())
@@ -73,7 +75,7 @@ def main():
         want = npu.model.states(x, seg, layers)
         used = seg != 0
         err.append(float(np.abs(got[used] - want[used]).max()))
-        cos += [float(c) for c in np.sum(pool(got, spans) * pool(want, spans), 1)]
+        cos += [float(c) for c in np.sum(pool(got, spans, cls) * pool(want, spans, cls), 1)]
     if cos:
         report['cpu_model'] = {'dispatches': len(err), 'vector_cosine_min': min(cos), 'state_abs_error_max': max(err)}
     if publisher is not None:
