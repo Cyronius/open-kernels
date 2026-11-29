@@ -29,7 +29,7 @@
 
 namespace npue::fused {
 
-inline constexpr int kWidth = 384, kTokens = 256, kCores = 32, kRows = 8;
+inline constexpr int kWidth = 384, kSlot = 256, kCores = 32, kRows = 8;
 inline constexpr size_t kElement = 8192, kElementsPerLayer = 290, kOut = 12 * 576;
 inline constexpr size_t kCoreFloats = kRows * kWidth;
 
@@ -57,11 +57,13 @@ class Encoder {
     npue::File pack_;
     npue::Tokenizer tokenizer_;
     const float *word_ = nullptr, *position_ = nullptr, *type_ = nullptr;
-    int64_t vocab_ = 0, positions_ = 0;
+    int64_t vocab_ = 0;
+    int slots_ = 1, capacity_ = kSlot, context_ = kSlot;
+    size_t core_floats_ = kCoreFloats;   // a core's place in the states buffer: padded in the slots design
     bool cls_ = false;
     std::map<std::string, std::string> prompts_;
     xrt::device device_{0u};
-    xrt::hw_context context_;
+    xrt::hw_context hardware_;
     xrt::kernel kernel_;
     xrt::bo instructions_, weights_;
     std::vector<Set> sets_;
@@ -84,8 +86,10 @@ class Encoder {
         return bo;
     }
 
-    // Row r of the input states, laid out [core][k / 8][token][8].
-    static float* row_base(float* x, int r) { return x + size_t(r / kRows) * kCoreFloats + (r % kRows) * 8; }
+    // Row r of the states, laid out [core][k / 8][token][8].
+    template <typename T> T* row_base(T* x, int r) const {
+        return x + size_t(r / kRows) * core_floats_ + (r % kRows) * 8;
+    }
 
     void write_row(float* x, int r, int32_t id, int position) const {
         const float* w = word_ + size_t(id) * kWidth;
@@ -98,9 +102,8 @@ class Encoder {
 
     void start(Set& set, const std::vector<Placed>& texts, const std::vector<std::vector<int32_t>>& ids) {
         const auto begin = now_s();
-        auto* segment = set.mask.map<int32_t*>();
+        std::array<int32_t, 2 * kSlot> segment{};
         auto* x = set.x.map<float*>();
-        std::fill(segment, segment + kTokens, 0);
         int rows = 0;
         for (size_t k = 0; k < texts.size(); ++k) {
             const auto& text = texts[k];
@@ -116,11 +119,24 @@ class Encoder {
                 for (int g = 0; g < kWidth / 8; ++g) std::fill(base + g * 64, base + g * 64 + 8, 0.0f);
             }
         }
+        auto* mask = set.mask.map<int32_t*>();
+        if (slots_ == 1) {
+            std::copy(segment.begin(), segment.begin() + kSlot, mask);
+        } else {
+            // Control elements [first layer or not][slot]: slot, flag, then the segment IDs at word 16 (bs_load).
+            for (int first = 0; first < 2; ++first)
+                for (int slot = 0; slot < slots_; ++slot) {
+                    auto* element = mask + (first * slots_ + slot) * (kElement / 2 / sizeof(int32_t));
+                    element[0] = slot;
+                    element[1] = first;
+                    std::copy(segment.begin(), segment.begin() + capacity_, element + 16);
+                }
+        }
         set.texts = texts;
         set.cores = rows / kRows;
         const auto synced = now_s();
-        set.mask.sync(XCL_BO_SYNC_BO_TO_DEVICE, kTokens * sizeof(int32_t), 0);
-        set.x.sync(XCL_BO_SYNC_BO_TO_DEVICE, set.cores * kCoreFloats * sizeof(float), 0);
+        set.mask.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+        set.x.sync(XCL_BO_SYNC_BO_TO_DEVICE, set.cores * core_floats_ * sizeof(float), 0);
         set.run.start();
         timing.prepare_s += synced - begin;
         timing.sync_s += now_s() - synced;
@@ -132,18 +148,29 @@ class Encoder {
         if (set.run.wait(std::chrono::milliseconds(20000)) != ERT_CMD_STATE_COMPLETED)
             throw std::runtime_error("fused BERT dispatch failed");
         const auto waited = now_s();
-        for (size_t half = 0; half < 2; ++half)
-            set.out.sync(XCL_BO_SYNC_BO_FROM_DEVICE, set.cores * kOut, half * kCores * kOut);
+        if (slots_ == 1) {
+            for (size_t half = 0; half < 2; ++half)
+                set.out.sync(XCL_BO_SYNC_BO_FROM_DEVICE, set.cores * kOut, half * kCores * kOut);
+        } else {
+            set.x.sync(XCL_BO_SYNC_BO_FROM_DEVICE, set.cores * core_floats_ * sizeof(float), 0);
+        }
         const auto synced = now_s();
-        const auto* out = set.out.map<const float*>();
+        const auto* out = slots_ == 1 ? set.out.map<const float*>() : set.x.map<const float*>();
         for (const auto& text : set.texts) {
             std::array<double, kWidth> sum{};
             const int rows = cls_ ? 1 : text.length;
             for (int t = 0; t < rows; ++t) {
                 const int r = text.offset + t;
-                const size_t packet = size_t(r % kRows / 4) * kCores + r / kRows;
-                const float* state = out + packet * (kOut / sizeof(float)) + (r % 4) * kWidth;
-                for (int c = 0; c < kWidth; ++c) sum[c] += state[c];
+                if (slots_ == 1) {
+                    // Output packets [half][core]: tokens 4 * half .. + 3 of the core, [4][384].
+                    const size_t packet = size_t(r % kRows / 4) * kCores + r / kRows;
+                    const float* state = out + packet * (kOut / sizeof(float)) + (r % 4) * kWidth;
+                    for (int c = 0; c < kWidth; ++c) sum[c] += state[c];
+                } else {
+                    const float* base = row_base(out, r);
+                    for (int g = 0; g < kWidth / 8; ++g)
+                        for (int j = 0; j < 8; ++j) sum[g * 8 + j] += base[g * 64 + j];
+                }
             }
             double norm = 0;
             for (const double v : sum) norm += v * v;
@@ -158,7 +185,7 @@ class Encoder {
     }
 
     // Best-fit decreasing over lengths rounded up to whole cores.
-    static std::vector<std::vector<Placed>> plan(const std::vector<std::vector<int32_t>>& ids) {
+    std::vector<std::vector<Placed>> plan(const std::vector<std::vector<int32_t>>& ids) const {
         const auto span = [&](size_t i) { return (static_cast<int>(ids[i].size()) + kRows - 1) / kRows * kRows; };
         std::vector<size_t> order(ids.size());
         for (size_t i = 0; i < order.size(); ++i) order[i] = i;
@@ -168,7 +195,7 @@ class Encoder {
         for (const size_t i : order) {
             size_t best = slots.size();
             for (size_t s = 0; s < slots.size(); ++s)
-                if (used[s] + span(i) <= kTokens && (best == slots.size() || used[s] > used[best])) best = s;
+                if (used[s] + span(i) <= capacity_ && (best == slots.size() || used[s] > used[best])) best = s;
             if (best == slots.size()) {
                 slots.emplace_back();
                 used.push_back(0);
@@ -193,19 +220,22 @@ public:
         if (!file) throw std::runtime_error("no fused BERT design in " + design.string());
         const auto meta = nlohmann::json::parse(file);
         const auto layers = pack_.config_int("num_layers");
+        slots_ = meta.value("slots", 1);
+        capacity_ = slots_ * kSlot;
         if (pack_.config_string("arch") != "bert_fused_int8" || pack_.config_int("hidden") != kWidth ||
-            pack_.config_int("max_seq_len") != kTokens || meta.at("tokens") != kTokens ||
+            (slots_ != 1 && slots_ != 2) || meta.at("tokens") != capacity_ ||
             meta.at("layers") != layers || meta.at("elements_per_layer") != kElementsPerLayer)
             throw std::runtime_error("the embedding pack disagrees with the fused BERT design");
+        context_ = static_cast<int>((std::min<int64_t>)(capacity_, pack_.config_int("max_seq_len")));
+        if (slots_ == 2) core_floats_ = 2 * kOut / sizeof(float);
         const auto pooling = pack_.config_string("pooling");
         if (pooling != "mean" && pooling != "cls") throw std::runtime_error("unsupported pooling " + pooling);
         cls_ = pooling == "cls";
         const auto& word = pack_.info("embeddings.word");
         const auto& position = pack_.info("embeddings.position");
         vocab_ = word.logical_shape.at(0);
-        positions_ = position.logical_shape.at(0);
-        if (word.logical_shape.at(1) != kWidth || position.logical_shape.at(1) != kWidth || positions_ < kTokens ||
-            static_cast<size_t>(vocab_) != tokenizer_.vocab_size() ||
+        if (word.logical_shape.at(1) != kWidth || position.logical_shape.at(1) != kWidth ||
+            position.logical_shape.at(0) < context_ || static_cast<size_t>(vocab_) != tokenizer_.vocab_size() ||
             pack_.raw("embeddings.token_type").bytes != kWidth * sizeof(float))
             throw std::runtime_error("the embedding pack has unexpected embedding tables");
         word_ = pack_.raw("embeddings.word").as<float>();
@@ -224,8 +254,8 @@ public:
         const auto stream = pack_.raw("fused.weights");
         if (stream.bytes != (1 + layers * kElementsPerLayer) * kElement || stream.bytes != meta.at("weight_bytes"))
             throw std::runtime_error("the fused weight stream has the wrong size");
-        context_ = xrt::hw_context(device_, device_.register_xclbin(xrt::xclbin((directory / "final.xclbin").string())));
-        kernel_ = xrt::kernel(context_, "MLIR_AIE");
+        hardware_ = xrt::hw_context(device_, device_.register_xclbin(xrt::xclbin((directory / "final.xclbin").string())));
+        kernel_ = xrt::kernel(hardware_, "MLIR_AIE");
         const auto words = read_file(directory / "insts.bin");
         if (words.size() % sizeof(uint32_t)) throw std::runtime_error("invalid fused BERT instruction stream");
         instructions_ = xrt::bo(device_, words.size(), xrt::bo::flags::cacheable, kernel_.group_id(1));
@@ -236,10 +266,9 @@ public:
         weights_.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         for (size_t s = 0; s < sets; ++s) {
             auto& set = sets_.emplace_back();
-            set.mask = buffer(kElement, 4);
-            set.x = buffer(kCores * kCoreFloats * sizeof(float), 5);
-            set.kv = buffer(12 * 8 * 4096, 6);
-            set.out = buffer(2 * kCores * kOut, 7);
+            set.mask = buffer(slots_ == 1 ? kElement : slots_ * kElement, 4);
+            set.x = buffer(slots_ * kCores * core_floats_ * sizeof(float), 5);
+            set.kv = buffer(12 * slots_ * 8 * 4096, 6);
             set.run = xrt::run(kernel_);
             set.run.set_arg(0, 3);
             set.run.set_arg(1, instructions_);
@@ -248,12 +277,15 @@ public:
             set.run.set_arg(4, set.mask);
             set.run.set_arg(5, set.x);
             set.run.set_arg(6, set.kv);
-            set.run.set_arg(7, set.out);
+            if (slots_ == 1) {
+                set.out = buffer(2 * kCores * kOut, 7);
+                set.run.set_arg(7, set.out);
+            }
         }
     }
 
     int64_t hidden() const { return kWidth; }
-    int64_t context() const { return kTokens; }
+    int64_t context() const { return context_; }
 
     std::vector<std::string> prompt_names() const {
         std::vector<std::string> names;
@@ -274,15 +306,15 @@ public:
         return it->second;
     }
 
-    // Token IDs of each text with its prefix; too_long gets the first text over the context, if any.
+    // Token IDs of each text with its prefix. With fits, a text over the context clears it; without, it throws.
     std::vector<std::vector<int32_t>> tokenize(const std::vector<std::string>& texts, const std::string& prefix,
                                                bool* fits = nullptr) const {
         std::vector<std::vector<int32_t>> ids;
         ids.reserve(texts.size());
         for (size_t i = 0; i < texts.size(); ++i) {
-            auto encoded = tokenizer_.encode(prefix.empty() ? texts[i] : prefix + texts[i], kTokens);
+            auto encoded = tokenizer_.encode(prefix.empty() ? texts[i] : prefix + texts[i], context_);
             if (encoded.truncated) {
-                if (!fits) throw npue::InputTooLong(i, encoded.n_tokens_full, kTokens);
+                if (!fits) throw npue::InputTooLong(i, encoded.n_tokens_full, context_);
                 *fits = false;
             }
             encoded.input_ids.resize(encoded.n_tokens);
@@ -291,10 +323,10 @@ public:
         return ids;
     }
 
-    // Unit vectors [ids.size()][384] of token sequences of 1 to 256 valid IDs each.
+    // Unit vectors [ids.size()][384] of token sequences of 1 to context() valid IDs each.
     std::vector<float> embed(const std::vector<std::vector<int32_t>>& ids, int64_t* tokens = nullptr) {
         for (size_t i = 0; i < ids.size(); ++i) {
-            if (ids[i].size() > kTokens) throw npue::InputTooLong(i, ids[i].size(), kTokens);
+            if (ids[i].size() > static_cast<size_t>(context_)) throw npue::InputTooLong(i, ids[i].size(), context_);
             if (ids[i].empty() || std::any_of(ids[i].begin(), ids[i].end(),
                                               [this](int32_t id) { return id < 0 || id >= vocab_; }))
                 throw std::invalid_argument("input " + std::to_string(i) + " must contain valid model token IDs");

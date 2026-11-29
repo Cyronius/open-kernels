@@ -167,7 +167,7 @@ def pack_fused(data, gguf_path, design, output, expected_hash):
     from bert_ref import D, FFN, HEADS, TOKENS, Model
 
     name = field(data, "general.name")
-    arch, repo, _ = MODELS.get(name, (None, None, None))
+    arch, repo, limit = MODELS.get(name, (None, None, 0))
     shape = [field(data, f"bert.{key}") for key in ("embedding_length", "attention.head_count", "feed_forward_length")]
     if arch != "bert" or shape != [D, HEADS, FFN]:
         raise ValueError("the fused encoder supports the width-384 BERT embedding GGUFs")
@@ -177,8 +177,9 @@ def pack_fused(data, gguf_path, design, output, expected_hash):
     meta = json.loads(design.read_text(encoding="utf-8"))
     model = Model.from_gguf(gguf_path)
     stream = model.weight_stream()
-    if meta["layers"] != model.layers or meta["weight_bytes"] != stream.size or meta["tokens"] != TOKENS:
+    if meta["layers"] != model.layers or meta["weight_bytes"] != stream.size or meta["tokens"] % TOKENS:
         raise ValueError("fused encoder geometry disagrees with the GGUF")
+    context = min(limit, field(data, "bert.context_length"), len(model.t["position"]))
     vocab = [wordpiece_token(token) for token in field(data, "tokenizer.ggml.tokens")]
     if field(data, "tokenizer.ggml.model") != "bert" or len(vocab) != len(model.t["word"]):
         raise ValueError("GGUF vocabulary does not match the WordPiece embedding tensor")
@@ -186,11 +187,11 @@ def pack_fused(data, gguf_path, design, output, expected_hash):
     writer = Writer({
         "arch": "bert_fused_int8", "source_repo": repo, "source_sha256": expected_hash,
         "num_layers": model.layers, "num_heads": HEADS, "hidden": D, "head_dim": D // HEADS, "intermediate": FFN,
-        "vocab_size": len(vocab), "max_seq_len": TOKENS, "pooling": pool, "l2_normalize": True,
+        "vocab_size": len(vocab), "max_seq_len": context, "pooling": pool, "l2_normalize": True,
     }, flags=0)
     writer.add("fused.weights", stream, "U8", "fused", [stream.size])
     writer.add("embeddings.word", model.t["word"], "F32", "embedding", list(model.t["word"].shape))
-    position = model.t["position"][:TOKENS]
+    position = model.t["position"][:context]
     writer.add("embeddings.position", position, "F32", "embedding", list(position.shape))
     writer.add("embeddings.token_type", model.t["type"][0], "F32", "embedding", [D])
     writer.add("tokenizer.vocab", np.frombuffer(text, np.uint8), "U8", "tokenizer", [len(text)])
