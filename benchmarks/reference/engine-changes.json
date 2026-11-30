@@ -198,6 +198,29 @@
       }
     },
     {
+      "id": "npue-bert-gated-gemm",
+      "origin": "open-kernels: experimental BERT projection sets reuse the paired gate output buffer as the FFN down input",
+      "files": {
+        "src/open_npue/npu_device.cpp": "e5b146dd0d37f51e595463cf9c9c75730b5cca5f1983c27d186be06b60bba4c1",
+        "src/open_npue/npu_device.hpp": "ec9fb41ee3d64dac1fa6ee47b11f9c291532c13aa554a992f6ddb1fea9176d37",
+        "src/open_npue/npue_encoder.hpp": "3ea899cca0019a31376e45cf2ddd61a15ebc41e8263374bad915298db75e35da",
+        "utilities/bert-embeddings/npue_worker.cpp": "82b08f1b7add2300a1a6964be273ad2e447877bda6a94ac064b0959570739984"
+      }
+    },
+    {
+      "id": "npue-bert-layernorm-elf",
+      "origin": "open-kernels: experimental BERT LayerNorm and residual buffers on the projection ELF, with optional device QKV preparation and separate attention",
+      "files": {
+        "src/open_npue/npu_device.cpp": "f06c94d3c37a887e31b8595b4da8cde8f96dde4a314574091ad286dafdf2bed1",
+        "src/open_npue/npu_device.hpp": "f404cb46af1fae4400db3bd6bec6def45c395b135b8210f5eb71bb16b65512d4",
+        "src/open_npue/npue_encoder.hpp": "6cf20e97e8402fad9e301980658f0106ba7eb5e635d51016f17b3474aa4e234c",
+        "utilities/bert-embeddings/npue_worker.cpp": "b890714a458c2f2f6b889bbb71c27c48a9c225a9f54e94fcf2d03fe7b5090402",
+        "npu_offload/gemm_rtp/bert_attention_geometry.hpp": "dfbd6bf115805ba5ec92aa7c36f32d87d8ae1a6cb7004ba968bf9008c91e5f44",
+        "npu_offload/gemm_rtp/bert_attention.hpp": "2ef5e3c8236dfe56a512d2684c3bb8e2e1036aede6d26c2e6a0e398d4232c41b",
+        "npu_offload/gemm_rtp/bert_elf.hpp": "bbb3a8f4436bbd1a00d11ccca0e36f27d3d07f561dc7904d07fcf75364cfead3"
+      }
+    },
+    {
       "id": "qwen36moe-dn-fused",
       "origin": "open-kernels: the prefill delta rule with S read once a token (the next token's S^T k folded into this token's update, same operations in the same order: bit-identical; AVX-512), the DeltaNet conv's SiLU vectorized (AVX-512 exp, about 1 ulp from expf); OFLM_OPEN_DN_UNFUSED=1 keeps the old loops; the CLI's CMake build compiles block_host.cpp without FP contraction, as phlegm's bridge does (OPEN-DN-FUSED)",
       "files": {

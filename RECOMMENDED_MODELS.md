@@ -19,7 +19,7 @@ Update this file in the same commit as the evidence. Each model's full audit is 
 | flux2-klein:4b | n/a | done | n/a | done | n/a | done (Q8_0) | **passes** (Linux GGUF run open) |
 | Granite 4.2 3B | done (`attn_fa` to 131k) | open (decode at its floor to 2k, 1.15x at 8k, 1.4x at 32k; prefill 2.2-2.9x the old default, 0.89-1.07x Vulkan) | done (131k runs; needle = llama.cpp to 64k) | done (host stages named) | done (lookup) | done (IBM Q4_1 GGUF) | open: decode attention past 8k ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GRANITE) |
 | Gemma 4 E2B / E4B | done for E4B text (#238); E2B not rerun | open (unprofiled; prefill fell 85 to 62 tok/s) | open (32k once, not repeated) | open (towers refused) | open (Unsloth MTP, prompt lookup) | open (Google QAT Q4_0; Unsloth reason to record) | [planned](specs/open-engine/plans/gemma4e-production-bar.md); vision, video, audio not open |
-| BERT embeddings (bge x3, minilm, nomic, gte) | ? | ? | ? | ? | n/a | ? | not started |
+| BERT embeddings (bge x3, minilm, nomic, gte) | done (MiniLM and the three BGE models in one fused dispatch at all lengths; GTE fused to 2,048 and Nomic to 512, device QKV and GEMM streams above) | done (resident Phlegm routes at batch one: Nomic 246 ms at 2,048, both models 508–532 ms at 4,096 and 1.22–1.27 s at 8,192) | done (MiniLM 256, BGE 512, Nomic and GTE 8,192 through Phlegm) | done (all encoder layers on NPU; host input preparation, rotary tables, binding, synchronization and pooling measured by tier) | n/a (encoder) | done (publisher or community Q8_0 GGUF for all six; owner chose Nomic Q8_0; Q4 rejected at cosine 0.861–0.985) | [passes on the tested Windows NPU stack](specs/open-engine/bert-embeddings-production-bar.md) |
 | whisper-v3:turbo | ? | ? | ? | open (decoder on host) | ? | ? | not started |
 | qwen3.6-moe:35b-a3b | done (layer-major block route; image prompts too) | done (decode 71.3 ms a step, 1.27x its 56 ms stream floor, on one context; prefill 334 tok/s at 8k: experts at 16 tokens a visit, MoE pipelined, DeltaNet fused, `attn_fa256`) | done (needle at 262,000, also through `phlegm serve` in 36 min; `attn_fa256` 6x at 262k) | done (host stages named; vision tower on the host) | done (MTP head + two-row verify, exact; 1.24-1.40x Strix Point; on Strix Halo's faster one-context decode 1.05x on code, cost-aware fallback elsewhere) | done (Unsloth UD-Q4_K_S, q8 projections kept, the Q6_K head on its own codes) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-QWEN36MOE-GGUF); benches are development runs |
 | gpt-oss:20b | done (`attn_fa_gx` to 131k) | done, rest named (decode 82-84 ms short; 409 ms a step at 131k, compute-bound over a 170 ms stream floor) | done (needle at 130,500) | done (host stages named) | done (measured rejection: prompt lookup, DFlash) | done (ggml-org MXFP4 GGUF) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GPTOSS); bench is a development run |
@@ -84,6 +84,58 @@ Audit: `spec.md` OPEN-FAMILY-GPTOSS, "Production bar: gpt-oss:20b" (2026-11-21).
   for a publishable bench report.
 - OFLM side: registry entry (MXFP4 GGUF, gptoss, 131,072); `oflm add` / `serve` / `bench`; benchmark page; README row.
 
+### BERT embeddings
+
+Audit: [bert-embeddings-production-bar.md](specs/open-engine/bert-embeddings-production-bar.md), sections
+"2026-11-28 hardware results", "Production routes and context sweep", "Fused int8 encoder for MiniLM
+and the three BGE models (2026-11-29)", "Fused encoder for Nomic and GTE to 512 tokens (2026-11-29)" and
+"Slot graphs for 1,024 and 2,048 tokens".
+
+- Done: all six serve their Q8_0 GGUF through `phlegm serve` / `phlegm bench embed` and match the publisher
+  CPU model (worst cosine 0.9964 Nomic, 0.9994-0.9998 the others) with HTTP 400 at the limit plus one;
+  Nomic dynamic RoPE and Matryoshka widths at 8,192; GTE sparse output at 8,192; length tiers in Phlegm.
+- Speed (Strix Point, Windows, Balanced, Arbiter `--measure`, 2026-11-28): faster than four-thread FP32 CPU
+  in every measured case except inputs that pad to a much larger tier. At the limit, batch one:
+  MiniLM 12.4 ms (2.9x CPU), BGE-small 73.8 ms (2.0x), BGE-base 107.4 ms (4.4x), BGE-large 329 ms (5.2x),
+  Nomic 1.55 s at 8,192 (14.3x), GTE 1.76 s (12.5x).
+- Fused encoder (2026-11-29, `open_kernels/designs/bert_fused`, requirement `OPEN-BERT-FUSED`): MiniLM and
+  the three BGE models run every layer in one NPU dispatch at all their lengths. Through
+  `phlegm bench embed` on a quiet machine, GEMM route to fused route at the limit, batch one: MiniLM 10.5
+  to 1.7 ms, BGE-small 47.0 to 12.8 ms, BGE-base 68.2 to 39.1 ms, BGE-large 295 to 107 ms; at 128 x 1:
+  BGE-base 38.2 to 8.6 ms, BGE-large 289 to 20.8 ms. Cosine to the publisher model through Phlegm: MiniLM
+  0.99910, BGE-small 0.99966, BGE-base 0.99947, BGE-large 0.99955.
+- Nomic and GTE on the fused encoder to 512 tokens (2026-11-29): rotary positions and the gated FFN run
+  on the cores; prompts, reduced dimensions and GTE sparse output work on the route. GEMM route to fused
+  tiers through `phlegm bench embed`: Nomic 116 to 10.5 ms at 128 x 1 and 120 to 49.8 ms at 512 x 1; GTE
+  136 to 10.6 ms and 142 to 50.5 ms. Cosine through Phlegm on all tiers: Nomic 0.99641 worst from
+  the Q8_0 GGUF and 0.99740 from the publisher F16 GGUF, GTE 0.99906.
+- Slot graphs for 1,024 and 2,048 tokens (2026-11-29): GTE runs on the fused encoder to 2,048 tokens
+  (376 to 115 ms at 1,024 x 1, 405 to 307 ms at 2,048 x 1, cosine 0.99889 worst through Phlegm).
+  Nomic's fused tiers stop at 512 tokens: the owner chose its Q8_0 GGUF (2026-11-29), and its int8 rows
+  lose cosine with length (0.99497 at 1,024 tokens).
+- Tier table and route decisions: audit section "Owner decisions and the tier table". Nomic's 2,048 tier
+  runs on the one-context ELF route (361 to 264 ms at 2,048 x 1). The owner confirmed two contexts for
+  Nomic and GTE at 8,192 tokens on 2026-11-30, avoiding about 26 s of startup and warm-up at a steady-state
+  latency cost of about 2%.
+- Compact fused packs (2026-11-30): the worker reads the GGUF's Q8_0 word blocks at lookup. All six
+  matched their FP32-table worker responses. GTE's fused pack fell from 925 MB to 361 MB.
+- At 8,192 tokens, Phlegm's bracketed median latency fell about 16% for GTE and 3% for Nomic
+  with the paired NPU FFN gate. Both exports passed publisher quality and the full-context serving check.
+- An experimental ELF route runs all LayerNorm and residual stages on the NPU. It passed publisher
+  quality and Phlegm serving checks on all three long tiers. At 8,192 tokens, Nomic's median
+  latency fell about 4% at batches one and four against the NPU FFN gate route. GTE at 8,192
+  tokens and Nomic at 2,048 still need stable comparisons.
+- An experimental QKV route keeps projection, rotary transforms and attention tensors on the NPU.
+  The device buffer handoff passed publisher quality checks in both context configurations.
+  Phlegm served all three long tiers from Q8_0 GGUF. At 8,192 tokens, latency fell about 18%
+  for GTE and 16–17% for Nomic compared with LayerNorm alone. At 2,048 tokens Nomic's latency
+  fell 15% at batch one and 21% at batch four. The dedicated 4,096 tier cut both models'
+  latency about 58% on 4,096-token inputs. The full routed sweeps completed, along with
+  42 direct and Phlegm worker lifetimes in restart tests. The audit records the earlier Windows NPU
+  lost-command incident.
+- OFLM side: registry entries (Q8_0 GGUF, real context), `oflm add` / `serve` / `bench`, benchmark page,
+  README row, HTTP 400 at the limit, Nomic task prompt in `oflm-test`.
+
 ### qwen3.6-moe:35b-a3b
 
 Audit: `spec.md` OPEN-FAMILY-QWEN36MOE-GGUF, "Production bar: qwen3.6-moe:35b-a3b" (2026-11-24, updated 2026-11-27, closed 2026-11-28).
@@ -118,7 +170,7 @@ Plans: [qwen36moe-production-bar.md](specs/open-engine/plans/qwen36moe-productio
 
 Not audited. Local evidence to start from:
 
-- BERT embeddings, whisper-v3:turbo: no spec here; FLM rows in
+- whisper-v3:turbo: no spec here; FLM rows in
   [flm-kernel-matrix.md](specs/open-engine/flm-kernel-matrix.md).
 - qwen3.5:4b / 9b: OPEN-FAMILY-QWEN35;
   [qwen35-remaining-sizes.md](specs/open-engine/plans/qwen35-remaining-sizes.md).
