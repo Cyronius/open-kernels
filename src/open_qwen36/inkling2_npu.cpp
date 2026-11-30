@@ -4487,7 +4487,8 @@ private:
             waiting_work_ = nullptr;
             work();
         }
-        if (poll_us_) poll_for(run, instruction.map<const void*>(), started);
+        // A decode row's controllers and bias lines run on three threads between launches (decode_host_threads).
+        if (poll_us_) poll_for(run, instruction.map<const void*>(), started, true, true, decode_host_threads);
         const auto state = run.wait(timeout_);
         if (state != ERT_CMD_STATE_COMPLETED) {
             if (state == ERT_CMD_STATE_TIMEOUT) run.abort();
@@ -4567,7 +4568,7 @@ private:
     // launches differ in length (the expert legs, whose slots empty through a visit), so there is no nap and the
     // thread, and the team with it, polls from the start.
     void poll_for(const xrt::run& run, const void* key, std::chrono::steady_clock::time_point started,
-                  bool team = false, bool steady = true) {
+                  bool team = false, bool steady = true, int team_threads = 0) {
         auto entry = std::find_if(usual_us_.begin(), usual_us_.end(), [key](const auto& e) { return e.first == key; });
         if (entry == usual_us_.end()) {
             usual_us_.emplace_back(key, 0.0f);
@@ -4578,12 +4579,16 @@ private:
         };
         const float margin = static_cast<float>(poll_us_);
 #ifdef _OPENMP
+        // `team_threads`: a decode launch wakes only the threads that a decode row's host stages use, two
+        // margins before it is due.
+        const int threads = team_threads > 0 ? std::min(team_threads, omp_get_max_threads()) : omp_get_max_threads();
         team = team && team_lead_us > 0 && host_quiet.load(std::memory_order_relaxed) && !omp_in_parallel() &&
-               omp_get_max_threads() > 1;
+               threads > 1;
 #else
+        const int threads = 1;
         team = false;
 #endif
-        const float lead = team ? std::max(margin, team_lead_us) : margin;
+        const float lead = team ? std::max(margin, team_threads > 0 ? 2 * margin : team_lead_us) : margin;
         if (steady) {
             const float nap = entry->second - lead - elapsed();
             if (nap > 50.0f) std::this_thread::sleep_for(std::chrono::microseconds(static_cast<long>(nap)));
@@ -4622,7 +4627,7 @@ private:
         }
 #ifdef _OPENMP
         std::atomic<bool> over{false};
-#pragma omp parallel
+#pragma omp parallel num_threads(threads)
         {
             if (omp_get_thread_num() == 0) {
                 poll();
@@ -4641,7 +4646,8 @@ private:
     // launch of no steady length, and polls along until it lands. On a quiet machine OMP_WAIT_POLICY=ACTIVE, which
     // keeps the team awake everywhere and all the time, took a 1K prefill from 2,584 to 2,390 ms. The region that
     // keeps the team awake ends only when every thread has run, so with the machine oversubscribed it stalls the
-    // launch thread (a 1K prefill 30 s against 9.5): hence only while quiet.
+    // launch thread (a 1K prefill 30 s against 9.5): hence only while quiet. A launch through dispatch() (decode,
+    // verify) wakes three threads the same way, 200 us before it is due.
     // Test-only: INKLING2_TEST_TEAM_LEAD_US=<microseconds> sets the lead, 0 leaves the team asleep.
     static inline const float team_lead_us = [] {
         const char* text = std::getenv("INKLING2_TEST_TEAM_LEAD_US");
@@ -4649,6 +4655,8 @@ private:
     }();
     // How long a launch of no steady length is polled before the blocking wait.
     static constexpr float unsteady_poll_us = 3000.0f;
+    // The threads that a decode row's host stages use between launches (three looped controllers, the bias lines).
+    static constexpr int decode_host_threads = 3;
     xrt::device device_;
     xrt::hw_context context_;
     xrt::kernel kernel_;

@@ -6511,7 +6511,8 @@ released to the scheduler above that. `INKLING2_TEST_NO_THREAD_SPREAD=1` never b
 `INKLING2_TEST_THREAD_SPREAD=1` always does. While the team is bound, a prefill launch's wait also keeps it awake:
 the team polls along with the launching thread from 400 us before a dense or near-attention launch is due, and
 for the whole wait of an expert leg, so that the loops over the launch's rows start on cores that have not gone
-idle (`poll_for`; `INKLING2_TEST_TEAM_LEAD_US=0` leaves the team asleep).
+idle; a decode or verify launch wakes the three threads that a decode row's host stages use, 200 us before it is
+due (`poll_for`; `INKLING2_TEST_TEAM_LEAD_US=0` leaves the team asleep).
 
 A launch is met awake (`INKLING2_POLL_US`, 100 us on Linux): the thread naps until the stream's usual length less
 the margin and then polls the command's state, for up to four margins past the usual length before it falls back

@@ -7445,7 +7445,9 @@ alone: while the look that binds the threads finds the machine quiet (`host_quie
 launching thread, from 400 us before a dense or near-attention launch is due and for the whole wait of an expert
 leg (`poll_for`, `settle`). It was a test switch before and stalled an oversubscribed machine; the guard is what is
 new. With the machine busy (load average 8-13) forcing it on measured the same as the guard's off (`gates/min-l4`:
-3,718 against 3,682 ms, the same bits). Its quiet measurement is still to come.
+3,718 against 3,682 ms, the same bits). A decode launch wakes three threads the same way, 200 us before it is due:
+a decode row's looped controllers and bias lines run on three threads between launches. The quiet measurement of
+both is still to come.
 
 ## Rebuild the v11 kernel bundle
 
