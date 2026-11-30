@@ -23,7 +23,7 @@ Update this file in the same commit as the evidence. Each model's full audit is 
 | whisper-v3:turbo | ? | ? | ? | open (decoder on host) | ? | ? | not started |
 | qwen3.6-moe:35b-a3b | ? | ? | open (32k test) | ? | open (DFlash planned) | ? | not started |
 | gpt-oss:20b | done (`attn_fa_gx` to 131k) | done, rest named (decode 82-84 ms short; 409 ms a step at 131k, compute-bound over a 170 ms stream floor) | done (needle at 130,500) | done (host stages named) | done (measured rejection: prompt lookup, DFlash) | done (ggml-org MXFP4 GGUF) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GPTOSS); bench is a development run |
-| Inkling 2 Mini | done (256-token blocks; 131K recall on Linux) | open (reopened 2026-11-27 against Artlite's reported 472 tok/s prefill at 1K and 11.5 tok/s decode on the same machine class; ours on 2026-11-28: Linux dev sweep 316-461 tok/s prefill at 512-4,096 tokens (403 at 1K) and 9.6-10.1 tok/s decode (9.82 at 1K) on the K4/V4 default, quiet machine, 16 host threads, `bench/dev-18.json`: 85% of Artlite at 1K for both; the prefill ELF route is not yet guarded against another process using the NPU) | done (bar limit 262,144, set 2026-11-28: 32K, 131K and 262K exact on Linux; the model's stated 1,048,576 is not a bar target) | done (host stages named) | done (DSpark opt-in: bit-equal, -8% to +17%; lookup slower; measured reason) | done (ggml-org IQ4_NL + Q8_0; Unsloth needs NVFP4 kernels) | [in development](specs/open-engine/plans/inkling2-mini-production-bar.md), outside #240 |
+| Inkling 2 Mini | done (256-token blocks; 131K recall on Linux) | open (reopened 2026-11-27 against Artlite's reported 472 tok/s prefill at 1K and 11.5 tok/s decode on the same machine class; ours on 2026-11-29: Linux dev sweep 341-480 tok/s prefill at 512-4,096 tokens (424 at 1K) and 10.5-11.3 tok/s decode (11.02 at 1K) on the K4/V4 default, GPU idle, 16 host threads, `bench/dev-19.json`: 90% of Artlite at 1K for prefill and 96% for decode (85% each on 2026-11-28, `bench/dev-18.json`); the prefill ELF route is not yet guarded against another process using the NPU) | done (bar limit 262,144, set 2026-11-28: 32K, 131K and 262K exact on Linux; the model's stated 1,048,576 is not a bar target) | done (host stages named) | done (DSpark opt-in: bit-equal, -8% to +17%; lookup slower; measured reason) | done (ggml-org IQ4_NL + Q8_0; Unsloth needs NVFP4 kernels) | [in development](specs/open-engine/plans/inkling2-mini-production-bar.md), outside #240 |
 | qwen3.5:4b (or :9b) | ? | open (prefill numbers) | open | ? | open | open | not started |
 | Ternary Bonsai 2 27B | ? | ? | open (8k of 262k) | ? | done (DFlash 2 + lookup) | open (reads PQ2_0 via q4nx-build) | not started; work not on main |
 
@@ -133,6 +133,15 @@ Audit: `spec.md` OPEN-FAMILY-GPTOSS, "Production bar: gpt-oss:20b" (2026-11-21).
   quiet machine afterwards: 240 / 333 / 399 / 436 tok/s prefill at 512 / 1,024 / 2,048 / 4,096 tokens and 8.8-9.2
   tok/s decode (the goal: 378 at 1K and 9.2).
   [Compiler report](specs/open-engine/plans/inkling2-mini-production-bar.md#speed-program-the-compilers-report-on-the-expert-and-decode-kernels-2026-11-28).
+- 2026-11-29 (Linux), toward exceeding Artlite's reported rates at 1K: two prefill launches in flight in the ELF
+  context; a decode row's attention and its output projection in one launch, with the gating on the head cores
+  (48 fewer launches a token); the attention gate and the last four layers' experts as IQ4_NL, requantized at load;
+  a decode row's bias in the query records; the host's threads bound, and awake for the launches, while the machine
+  is quiet. Two of these give up exactness, under the user's allowance of a little more error for speed: a decode
+  row is no longer the bits of its verify row (`INKLING2_TEST_NO_MERGED_ATTENTION=1` restores that), and the IQ4_NL
+  gate takes the decode rows' KL against llama.cpp F16 from 0.0112 to 0.0120 (`INKLING2_TEST_Q8_GATE=1`). Partial
+  accept 30 of 30 with the merge off; serve smoke 9 of 9.
+  [Past Artlite](specs/open-engine/plans/inkling2-mini-production-bar.md#speed-program-past-artlite-goal-set-2026-11-29).
 - 2026-11-28: the production-bar context limit for this model is 262,144 tokens (exact recall at 256,016 prompt
   tokens on Linux). The 1,048,576 the model states is not a bar target, and the 1M run named in the entries below is
   no longer planned.
