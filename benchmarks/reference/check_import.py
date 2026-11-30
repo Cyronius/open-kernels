@@ -31,10 +31,13 @@ def main():
     actual = {p.relative_to(ROOT).as_posix() for name in PATHS
               for p in ([ROOT / name] if (ROOT / name).is_file() else (ROOT / name).rglob("*"))
               if p.is_file()}
+    local = {name for name in changed if not any(name == p or name.startswith(p + "/") for p in PATHS)}
+    actual.update(name for name in local if (ROOT / name).is_file())
     expected |= set(changed)
     failures = [f"file set differs: missing={sorted(expected - actual)}, extra={sorted(actual - expected)}"] if expected != actual else []
     for name in sorted(expected & actual):
-        have = hashlib.sha256((ROOT / name).read_bytes()).hexdigest()
+        data = (ROOT / name).read_bytes()
+        have = hashlib.sha256(data.replace(b"\r\n", b"\n") if name in local else data).hexdigest()
         want = changed.get(name) or hashlib.sha256(git("show", f"{args.commit}:{name}")).hexdigest()
         if have != want:
             failures.append(f"sha256 mismatch: {name}" + (" (recorded change)" if name in changed else ""))

@@ -1,7 +1,9 @@
 """The fused BERT encoder's packer and CPU model keep the invariants the kernels rely on."""
 # Traces: OPEN-BERT-FUSED
 import sys
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -13,6 +15,78 @@ import bert_ref as R  # noqa: E402
 
 def bf16_exact(v):
     return np.all(np.asarray(v, np.float32).view(np.uint32) & 0xFFFF == 0)
+
+
+def test_gated_projection_manifest_binds_activation_and_output_width(monkeypatch):
+    pytest.importorskip("gguf")
+    pytest.importorskip("safetensors")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "utilities" / "bert-embeddings"))
+    from pack_gguf import verify_projection
+
+    reader = SimpleNamespace(fields={
+        "new.embedding_length": SimpleNamespace(contents=lambda: 768),
+        "new.feed_forward_length": SimpleNamespace(contents=lambda: 3072),
+    })
+    qkv = {"op": "qkv", "K": 768, "N": 2304}
+    output = {"op": "attn_out", "K": 768, "N": 768}
+    up = {"op": "ffn_up", "K": 768, "N": 6144}
+    down = {"op": "ffn_down", "K": 3072, "N": 768}
+    verify_projection({"streams": [qkv, output, up, down]}, reader, "new")
+    streams = [qkv, output, {**up, "output_n": 3072}, down]
+    verify_projection({"bert_gate": "gelu", "streams": streams}, reader, "new", paired_gate=True)
+    with pytest.raises(ValueError, match="gate design disagrees"):
+        verify_projection({"bert_gate": "silu", "streams": streams}, reader, "new", paired_gate=True)
+    with pytest.raises(ValueError, match="output width"):
+        verify_projection({"bert_gate": "gelu", "streams": [qkv, output, up, down]}, reader, "new", paired_gate=True)
+    with pytest.raises(ValueError, match="gemm_rtp_gated"):
+        verify_projection({"bert_gate": "gelu", "streams": streams}, reader, "new")
+
+
+def test_long_layernorm_requires_matching_projection_batch_geometries(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "npu_offload" / "gemm_rtp"))
+    from compose_bert_elf import norm_metadata
+
+    design = tmp_path / "gemm"
+    design.mkdir()
+    (design / "design.json").write_text(json.dumps({
+        "bert_gate": "silu",
+        "streams": [{"op": "qkv", "batch": batch, "M": 2048 * batch} for batch in (1, 4)],
+    }))
+    norm = {}
+    for batch in (1, 4):
+        directory = tmp_path / str(batch)
+        directory.mkdir()
+        (directory / "layernorm.json").write_text(json.dumps({
+            "rows": batch * 2048, "width": 768, "cores_per_column": 2,
+        }))
+        norm[batch] = directory
+    assert norm_metadata(design, norm) == {"cores_per_column": 2, "tiers": [1, 4]}
+    with pytest.raises(SystemExit, match="per batch tier"):
+        norm_metadata(design, {1: norm[1]})
+    with pytest.raises(SystemExit, match="wrong geometry"):
+        norm_metadata(design, {1: norm[4], 4: norm[1]})
+
+
+def test_long_qkv_requires_matching_sequence_and_projection_layout(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "npu_offload" / "gemm_rtp"))
+    from compose_bert_elf import qkv_metadata
+
+    manifest = {
+        "bert_attention_head_major": True, "seq": 2048,
+        "streams": [{"op": "qkv", "batch": 4, "M": 8192}],
+    }
+    (tmp_path / "design.json").write_text(json.dumps(manifest))
+    graph = {"rows": 8192, "sequence": 2048, "heads": 12, "head_dim": 64,
+             "layout": "batch,QKV,head,row,channel"}
+    graph_file = tmp_path / "qkv.json"
+    graph_file.write_text(json.dumps(graph))
+    tiers = {4: tmp_path}
+    assert qkv_metadata(tmp_path, tiers, tiers) == {"layout": graph["layout"], "tiers": [4]}
+    with pytest.raises(SystemExit, match="requires QKV"):
+        qkv_metadata(tmp_path, {}, tiers)
+    graph_file.write_text(json.dumps({**graph, "sequence": 8192}))
+    with pytest.raises(SystemExit, match="wrong geometry"):
+        qkv_metadata(tmp_path, tiers, tiers)
 
 
 def test_row_scales_are_bf16_and_codes_fit_the_float_conversion():

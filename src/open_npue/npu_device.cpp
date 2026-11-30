@@ -201,10 +201,10 @@ struct Design::Impl {
 
   // Every access goes through here, so host_ptr/sync/dispatch can never
   // disagree about which buffer is live.
-  xrt::bo &live(size_t i) {
-    size_t s = active.at(i);
+  xrt::bo &slot(size_t i, size_t s) {
     return s == 0 ? bos.at(i) : alt.at(i).at(s - 1);
   }
+  xrt::bo &live(size_t i) { return slot(i, active.at(i)); }
 };
 
 Design::Design(Device &dev, const std::string &dir)
@@ -222,6 +222,8 @@ Design::Design(Device &dev, const std::string &dir)
   info_.N = json_int(js, "N", 0);
   info_.seq = json_int(js, "seq", 0);
   info_.b_layout_hash = json_str(js, "b_layout_hash", "");
+  info_.bert_gate = json_str(js, "bert_gate", "");
+  info_.bert_attention_head_major = json_bool(js, "bert_attention_head_major", false);
 
   // See DesignInfo::c_elem_bytes. Anything other than the two known spellings
   // is a refusal, not a fallback: an unrecognised dtype means this binary is
@@ -473,6 +475,65 @@ size_t Design::stage_alloc(size_t arg_index, size_t bytes) {
   auto &slots = impl_->alt.at(arg_index);
   slots.push_back(impl_->new_bo(d.device, bytes, arg_index));
   return slots.size();
+}
+
+size_t Design::stage_alias(size_t arg_index, size_t from_arg, size_t from_slot) {
+  const auto &source = impl_->slot(from_arg, from_slot);
+  if (source.size() < info_.buffer_bytes.at(arg_index) ||
+      (!impl_->elf && impl_->kernel.group_id(static_cast<int>(3 + from_arg)) !=
+                     impl_->kernel.group_id(static_cast<int>(3 + arg_index))))
+    throw std::runtime_error(info_.name + ": incompatible device buffer alias");
+  auto &slots = impl_->alt.at(arg_index);
+  slots.push_back(source);
+  return slots.size();
+}
+
+unsigned Design::norm_cores_per_column() const {
+  return impl_->elf ? impl_->elf->norm_cores : 0;
+}
+
+bool Design::has_qkv_prepare() const {
+  return impl_->elf && impl_->elf->prepare_qkv;
+}
+
+const xrt::bo &Design::device_buffer(size_t arg, size_t slot) const {
+  return impl_->slot(arg, slot);
+}
+
+void Design::dispatch_qkv_prepare(int64_t batch, size_t projection, size_t bias,
+                                  size_t rotary, size_t prepared) {
+  const auto set = "qkv_b" + std::to_string(batch);
+  impl_->elf->configure(set);
+  const auto name = set + ":" + set;
+  xrt::run run(impl_->elf->kernel(name));
+  run.set_arg(0, impl_->slot(2, projection));
+  run.set_arg(1, impl_->slot(1, bias));
+  run.set_arg(2, impl_->slot(0, rotary));
+  run.set_arg(3, impl_->slot(2, prepared));
+  run.start();
+  const auto state = run.wait();
+  if (state != ERT_CMD_STATE_COMPLETED)
+    throw std::runtime_error(name + ": kernel state " + std::to_string(static_cast<int>(state)));
+}
+
+void Design::dispatch_norm(int64_t batch, size_t projection, size_t residual,
+                           size_t parameters, size_t normalized, size_t next) {
+  if (!norm_cores_per_column())
+    throw std::runtime_error(info_.name + ": no LayerNorm stream");
+  const auto stream = "norm_b" + std::to_string(batch);
+  const auto set = impl_->elf->norm_by_batch ? stream : "norm";
+  impl_->elf->configure(set);
+  const auto name = set + ":" + stream;
+  xrt::run run(impl_->elf->kernel(name));
+  run.set_arg(0, impl_->slot(2, projection));
+  run.set_arg(1, impl_->slot(2, residual));
+  run.set_arg(2, impl_->slot(1, parameters));
+  run.set_arg(3, impl_->slot(2, normalized));
+  run.set_arg(4, impl_->slot(0, next));
+  run.start();
+  const auto state = run.wait();
+  if (state != ERT_CMD_STATE_COMPLETED)
+    throw std::runtime_error(name + ": kernel state " + std::to_string(static_cast<int>(state)));
 }
 
 void *Design::slot_ptr(size_t arg_index, size_t slot) {

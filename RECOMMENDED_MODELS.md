@@ -19,7 +19,7 @@ Update this file in the same commit as the evidence. Each model's full audit is 
 | flux2-klein:4b | n/a | done | n/a | done | n/a | done (Q8_0) | **passes** (Linux GGUF run open) |
 | Granite 4.2 3B | done (`attn_fa` to 131k) | open (decode at its floor to 2k, 1.15x at 8k, 1.4x at 32k; prefill 2.2-2.9x the old default, 0.89-1.07x Vulkan) | done (131k runs; needle = llama.cpp to 64k) | done (host stages named) | done (lookup) | done (IBM Q4_1 GGUF) | open: decode attention past 8k ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GRANITE) |
 | Gemma 4 E2B / E4B | done for E4B text (#238); E2B not rerun | open (unprofiled; prefill fell 85 to 62 tok/s) | open (32k once, not repeated) | open (towers refused) | open (Unsloth MTP, prompt lookup) | open (Google QAT Q4_0; Unsloth reason to record) | [planned](specs/open-engine/plans/gemma4e-production-bar.md); vision, video, audio not open |
-| BERT embeddings (bge x3, minilm, nomic, gte) | done (MiniLM and the three BGE models in one fused dispatch at all lengths; GTE fused to 2,048 tokens and Nomic to 512, GEMM tiers above) | open (MiniLM and the BGE models: fused and stream-bound, 1.3 ms, 2.7 to 8 ms, 7 to 36 ms and 19 to 102 ms a dispatch; Nomic and GTE 8.5 to 9 ms at 128 tokens and 44 ms at 512, GTE 106 ms at 1,024 and 287 ms at 2,048; left: the 8,192 tier of both and Nomic's 2,048 tier on the GEMM route) | done (MiniLM 256, BGE 512, Nomic and GTE 8192 matched through Phlegm) | open (MiniLM and the three BGE models: all layers on the NPU, host stages tokenization, gather, pooling; the same for GTE to 2,048 tokens and Nomic to 512; host LayerNorm, conversion and bias on the 8,192 tier and Nomic's 2,048 tier) | n/a (encoder) | done (Q8_0 GGUF for all six, owner decision 2026-11-29 for Nomic against its F16 GGUF; Q4 rejected at cosine 0.861-0.985; no Unsloth GGUF found in a 2026-11-28 web search; publisher or community Q8_0) | [in validation](specs/open-engine/bert-embeddings-production-bar.md) |
+| BERT embeddings (bge x3, minilm, nomic, gte) | done (MiniLM and the three BGE models in one fused dispatch at all lengths; GTE fused to 2,048 and Nomic to 512, device QKV and GEMM streams above) | done (resident Phlegm routes at batch one: Nomic 246 ms at 2,048, both models 508–532 ms at 4,096 and 1.22–1.27 s at 8,192) | done (MiniLM 256, BGE 512, Nomic and GTE 8,192 through Phlegm) | done (all encoder layers on NPU; host input preparation, rotary tables, binding, synchronization and pooling measured by tier) | n/a (encoder) | done (publisher or community Q8_0 GGUF for all six; owner chose Nomic Q8_0; Q4 rejected at cosine 0.861–0.985) | [passes on the tested Windows NPU stack](specs/open-engine/bert-embeddings-production-bar.md) |
 | whisper-v3:turbo | ? | ? | ? | open (decoder on host) | ? | ? | not started |
 | qwen3.6-moe:35b-a3b | done (layer-major block route; image prompts too) | done (decode 73 ms a step, 1.30x its 56 ms stream floor, on one context; prefill 334 tok/s at 8k: experts at 16 tokens a visit, MoE pipelined, DeltaNet fused, `attn_fa256`) | done (needle at 262,000, also through `phlegm serve` in 36 min; `attn_fa256` 6x at 262k) | done (host stages named; vision tower on the host) | done (MTP head + two-row verify, exact; 1.24-1.40x Strix Point; on Strix Halo's faster one-context decode 1.05x on code, cost-aware fallback elsewhere) | done (Unsloth UD-Q4_K_S, q8 projections kept) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-QWEN36MOE-GGUF); benches are development runs |
 | gpt-oss:20b | done (`attn_fa_gx` to 131k) | done, rest named (decode 82-84 ms short; 409 ms a step at 131k, compute-bound over a 170 ms stream floor) | done (needle at 130,500) | done (host stages named) | done (measured rejection: prompt lookup, DFlash) | done (ggml-org MXFP4 GGUF) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GPTOSS); bench is a development run |
@@ -114,11 +114,25 @@ and the three BGE models (2026-11-29)", "Fused encoder for Nomic and GTE to 512 
   Nomic's fused tiers stop at 512 tokens: the owner chose its Q8_0 GGUF (2026-11-29), and its int8 rows
   lose cosine with length (0.99497 at 1,024 tokens).
 - Tier table and route decisions: audit section "Owner decisions and the tier table". Nomic's 2,048 tier
-  runs on the one-context ELF route (361 to 264 ms at 2,048 x 1). The 8,192 tier of Nomic and GTE stays on
-  two contexts until the owner confirms: the ELF route there is 2% faster after about 26 s of start and
-  warm-up cost.
-- Left: host LayerNorm, conversion and bias on those GEMM tiers; an fp32 word table in the fused pack
-  (GTE: 768 MB).
+  runs on the one-context ELF route (361 to 264 ms at 2,048 x 1). The owner confirmed two contexts for
+  Nomic and GTE at 8,192 tokens on 2026-11-30, avoiding about 26 s of startup and warm-up at a steady-state
+  latency cost of about 2%.
+- Compact fused packs (2026-11-30): the worker reads the GGUF's Q8_0 word blocks at lookup. All six
+  matched their FP32-table worker responses. GTE's fused pack fell from 925 MB to 361 MB.
+- At 8,192 tokens, Phlegm's bracketed median latency fell about 16% for GTE and 3% for Nomic
+  with the paired NPU FFN gate. Both exports passed publisher quality and the full-context serving check.
+- An experimental ELF route runs all LayerNorm and residual stages on the NPU. It passed publisher
+  quality and Phlegm serving checks on all three long tiers. At 8,192 tokens, Nomic's median
+  latency fell about 4% at batches one and four against the NPU FFN gate route. GTE at 8,192
+  tokens and Nomic at 2,048 still need stable comparisons.
+- An experimental QKV route keeps projection, rotary transforms and attention tensors on the NPU.
+  The device buffer handoff passed publisher quality checks in both context configurations.
+  Phlegm served all three long tiers from Q8_0 GGUF. At 8,192 tokens, latency fell about 18%
+  for GTE and 16–17% for Nomic compared with LayerNorm alone. At 2,048 tokens Nomic's latency
+  fell 15% at batch one and 21% at batch four. The dedicated 4,096 tier cut both models'
+  latency about 58% on 4,096-token inputs. The full routed sweeps completed, along with
+  42 direct and Phlegm worker lifetimes in restart tests. The audit records the earlier Windows NPU
+  lost-command incident.
 - OFLM side: registry entries (Q8_0 GGUF, real context), `oflm add` / `serve` / `bench`, benchmark page,
   README row, HTTP 400 at the limit, Nomic task prompt in `oflm-test`.
 

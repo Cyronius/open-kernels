@@ -134,10 +134,16 @@ def stage_wordpiece(reader, directory, arch, length):
     save_file(native, directory / "model.safetensors")
 
 
-def verify_projection(config, reader, arch):
+def verify_projection(config, reader, arch, paired_gate=False):
     width = field(reader, f"{arch}.embedding_length")
     intermediate = field(reader, f"{arch}.feed_forward_length")
     gated = arch in ("nomic-bert", "new")
+    if paired_gate:
+        expected_gate = {"nomic-bert": "silu", "new": "gelu"}.get(arch)
+        if expected_gate is None or config.get("bert_gate") != expected_gate or (width, intermediate) != (768, 3072):
+            raise ValueError("on-core BERT gate design disagrees with the GGUF")
+    elif "bert_gate" in config:
+        raise ValueError("on-core BERT gate streams belong in gemm_rtp_gated")
     operations = {
         "qkv": (width, 3 * width),
         "attn_out": (width, width),
@@ -150,6 +156,8 @@ def verify_projection(config, reader, arch):
         if op in operations:
             if (stream["K"], stream["N"]) != operations[op]:
                 raise ValueError(f"{op} projection geometry disagrees with the GGUF")
+            if stream.get("output_n") != (intermediate if paired_gate and op == "ffn_up" else None):
+                raise ValueError(f"unexpected {op} output width")
             seen.add(op)
     if seen != operations.keys():
         raise ValueError("projection design is missing encoder streams")
@@ -157,8 +165,11 @@ def verify_projection(config, reader, arch):
 
 def design_file(design):
     """The design's description: a fused encoder's, or else the GEMM projection's."""
-    fused = design / "bert_fused" / "design.json"
-    return fused if fused.exists() else design / "gemm_rtp" / "design.json"
+    for kind in ("bert_fused", "gemm_rtp_gated"):
+        candidate = design / kind / "design.json"
+        if candidate.exists():
+            return candidate
+    return design / "gemm_rtp" / "design.json"
 
 
 NOMIC_PROMPTS = {name: f"{name}: " for name in ("search_document", "search_query", "clustering", "classification")}
@@ -207,7 +218,15 @@ def pack_fused(data, gguf_path, design, packer, output, expected_hash):
         config.update(prompts=NOMIC_PROMPTS, prompt_default="search_document")
     writer = Writer(config, flags=0)
     writer.add("fused.weights", stream, "U8", "fused", [stream.size])
-    writer.add("embeddings.word", model.t["word"], "F32", "embedding", list(model.t["word"].shape))
+    word = next(t for t in data.tensors if t.name == "token_embd.weight")
+    if word.tensor_type == gguf.GGMLQuantizationType.Q8_0 and data.endianess == gguf.GGUFEndian.LITTLE:
+        _, block_bytes = gguf.GGML_QUANT_SIZES[word.tensor_type]
+        scales = word.data.reshape(-1, block_bytes).view("<f2")[:, 0]
+        if not np.isfinite(scales).all():
+            raise ValueError("non-finite Q8_0 word embedding scales")
+        writer.add("embeddings.word.q8_0", word.data, "U8", "embedding", word.data.shape)
+    else:
+        writer.add("embeddings.word", model.t["word"], "F32", "embedding", model.t["word"].shape)
     if rotary:
         writer.add("rope.frequencies", model.rope, "F32", "embedding", [len(model.rope)])
     else:
@@ -247,7 +266,8 @@ def pack(gguf_path, design, packer, output, expected_hash, *, log=None):
     if name not in MODELS:
         raise ValueError(f"unsupported embedding GGUF {name!r}")
     arch, repo, max_context = MODELS[name]
-    fused = design_file(design).parent.name == "bert_fused"
+    description = design_file(design)
+    fused = description.parent.name == "bert_fused"
     # The packers quantize the weights themselves, so an F16 or F32 source skips one quantization step.
     wider = fused or arch == "nomic-bert"
     types = {gguf.LlamaFileType.MOSTLY_Q8_0} | ({gguf.LlamaFileType.MOSTLY_F16, gguf.LlamaFileType.ALL_F32} if wider else set())
@@ -256,8 +276,8 @@ def pack(gguf_path, design, packer, output, expected_hash, *, log=None):
             field(data, f"{arch}.attention.causal")):
         raise ValueError("expected the supported noncausal Q8_0 embedding GGUF")
     if fused:
-        return pack_fused(data, gguf_path, design_file(design), packer, output, expected_hash)
-    config = json.loads((design / "gemm_rtp" / "design.json").read_text(encoding="utf-8"))
+        return pack_fused(data, gguf_path, description, packer, output, expected_hash)
+    config = json.loads(description.read_text(encoding="utf-8"))
     layout = config["b_layout"]
     length = config["seq"]
     stored_context = field(data, f"{arch}.context_length")
@@ -269,7 +289,7 @@ def pack(gguf_path, design, packer, output, expected_hash, *, log=None):
         raise ValueError(f"projection context must be at most {max_context} tokens")
     if layout["tile_k"] != 64 or layout["tile_n"] not in (32, 48):
         raise ValueError("unsupported embedding projection tile")
-    verify_projection(config, data, arch)
+    verify_projection(config, data, arch, description.parent.name == "gemm_rtp_gated")
     pool = {1: "mean", 2: "cls"}.get(field(data, f"{arch}.pooling_type"))
     if pool is None:
         raise ValueError("unsupported embedding pooling")

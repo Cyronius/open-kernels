@@ -109,7 +109,7 @@ inline __attribute__((noinline)) void quant(const void *a,int8 *q,int32 *pat,int
 #include "gelu_lut.h"
 #endif
 // erf GELU by a 128-piece table: linear_approx without its delay line, which Peano spills at each call.
-static inline v16bfloat16 gelu16(v16bfloat16 x) {
+static inline v16accfloat gelu16_acc(v16bfloat16 x) {
   const int8 *ab=(const int8*)gelu_lut_ab+(kGeluPieces/2)*16,*cd=(const int8*)gelu_lut_cd+(kGeluPieces/2)*16;
   v16int32 idx=::bfloat16_to_int(x,kGeluShift);
   idx=::min(::max(idx,::broadcast_to_v16int32(-(int)(kGeluPieces/2)*16)),::broadcast_to_v16int32((int)(kGeluPieces/2)*16-1));
@@ -117,7 +117,10 @@ static inline v16bfloat16 gelu16(v16bfloat16 x) {
   ::load_lut_2x_float(ab,cd,idx,c0,c1);
   v32accfloat acc=::set_v32accfloat(1,(v16accfloat)::shuffle(c0,c1,T32_16x2_hi));
   acc=::mac_elem_32(::shuffle(c0,c1,T16_16x4_lo),::set_v32bfloat16(1,x),acc);
-  return ::to_v16bfloat16(::extract_v16accfloat(acc,1));
+  return ::extract_v16accfloat(acc,1);
+}
+static inline v16bfloat16 gelu16(v16bfloat16 x) {
+  return ::to_v16bfloat16(gelu16_acc(x));
 }
 static inline bf64 gelu64(acc64f y) {
   const bf64 x=y.to_vector<bfloat16>();

@@ -22,6 +22,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "../../src/open_qwen36/weight_file.hpp"
 #include "npue.hpp"
 #include "tokenizer.hpp"
 #include "tokenizer_xlmr.hpp"
@@ -35,6 +36,7 @@ namespace npue::fused {
 
 inline constexpr int kRows = 8, kMaxWidth = 1024, kMaxTokens = 2048;
 inline constexpr size_t kElement = 8192;
+inline constexpr int kQ8Values = 32, kQ8Bytes = 34;
 // A core's rotary table: 4096 bytes. A position's part of it: [chunk 4][part 6][8] bf16 (README.md, Rotary).
 inline constexpr size_t kRopeCore = 4096, kRopeRow = 4 * 6 * 8;
 
@@ -66,6 +68,7 @@ class Encoder {
     std::unique_ptr<npue::Tokenizer> wordpiece_;
     std::unique_ptr<npue::XlmrTokenizer> xlmr_;
     const float *word_ = nullptr, *position_ = nullptr, *type_ = nullptr;
+    const int8_t* word_q8_ = nullptr;
     std::vector<uint16_t> rope_;     // [position][kRopeRow], empty without rotary positions
     size_t control_bytes_ = 0;       // the mask buffer's bytes before the rotary tables
     std::string repo_;
@@ -114,7 +117,21 @@ class Encoder {
     }
 
     void write_row(float* x, int r, int32_t id, int position) const {
-        const float* w = word_ + size_t(id) * width_;
+        std::array<float, kMaxWidth> decoded;
+        const float* w;
+        if (word_q8_) {
+            const int8_t* block = word_q8_ + size_t(id) * (width_ / kQ8Values) * kQ8Bytes;
+            for (int offset = 0; offset < width_; offset += kQ8Values, block += kQ8Bytes) {
+                uint16_t scale_bits;
+                std::memcpy(&scale_bits, block, sizeof(scale_bits));
+                const float scale = open_qwen36::fp16_to_f32(scale_bits);
+                for (int j = 0; j < kQ8Values; ++j)
+                    decoded[offset + j] = scale * block[sizeof(scale_bits) + j];
+            }
+            w = decoded.data();
+        } else {
+            w = word_ + size_t(id) * width_;
+        }
         float* base = row_base(x, r);
         if (!position_) {
             for (int g = 0; g < width_ / 8; ++g)
@@ -338,15 +355,22 @@ public:
         const auto pooling = pack_.config_string("pooling");
         if (pooling != "mean" && pooling != "cls") throw std::runtime_error("unsupported pooling " + pooling);
         cls_ = pooling == "cls";
-        const auto& word = pack_.info("embeddings.word");
+        const bool q8 = pack_.has("embeddings.word.q8_0");
+        const char* word_name = q8 ? "embeddings.word.q8_0" : "embeddings.word";
+        const auto& word = pack_.info(word_name);
+        const auto word_data = pack_.raw(word_name);
+        const int row_bytes = q8 ? (width_ / kQ8Values) * kQ8Bytes : width_ * int(sizeof(float));
         vocab_ = word.logical_shape.at(0);
         // The XLM-R embedding table has spare rows after the tokenizer's pieces.
         const bool vocabulary = wordpiece_ ? static_cast<size_t>(vocab_) == wordpiece_->vocab_size() :
                                              static_cast<size_t>(vocab_) >= xlmr_->vocab_size();
-        if (word.logical_shape.at(1) != width_ || !vocabulary ||
+        if (word.logical_shape.size() != 2 || word.logical_shape[1] != (q8 ? row_bytes : width_) ||
+            word.dtype != (q8 ? "U8" : "F32") || vocab_ <= 0 || !vocabulary ||
+            size_t(vocab_) != word_data.bytes / row_bytes || word_data.bytes % row_bytes != 0 ||
             pack_.raw("embeddings.token_type").bytes != width_ * sizeof(float))
             throw std::runtime_error("the embedding pack has unexpected embedding tables");
-        word_ = pack_.raw("embeddings.word").as<float>();
+        if (q8) word_q8_ = word_data.as<int8_t>();
+        else word_ = word_data.as<float>();
         type_ = pack_.raw("embeddings.token_type").as<float>();
         if (rotary) {
             const auto frequencies = pack_.raw("rope.frequencies");

@@ -176,6 +176,8 @@ Json embed(npue::enc::Embedder& model, const Json& request,
                 {"host_attention", device.t_attn * 1000},
                 {"host_softmax", device.t_hostsm * 1000},
                 {"host_normalization", device.t_hostln * 1000},
+                {"normalization_npu", device.t_device_norm * 1000},
+                {"qkv_prepare_npu", device.t_device_qkv * 1000},
                 {"host_activation", device.t_hostgelu * 1000},
                 {"host_rotary", device.t_rope * 1000},
                 {"attention_io", attention ? attention->io_ms : 0},
@@ -302,16 +304,38 @@ int main(int argc, char** argv) {
         std::optional<npue::npu::BertAttentionFiles> files;
         if (argc == 4) files = npue::npu::load_bert_attention(argv[3]);
         std::unique_ptr<npue::npu::BertAttention> attention;
-        if (argc == 4 && std::filesystem::exists(std::filesystem::path(argv[3]) / "full.elf")) {
-            // compose_bert_elf.py output: the ELF must come from exactly this projection design.
-            const auto directory = std::filesystem::path(argv[3]);
+        const bool share_attention = argc == 4 && std::filesystem::exists(std::filesystem::path(argv[3]) / "full.elf");
+        const auto projection_elf = std::filesystem::path(argv[2]) / "projection-elf";
+        const bool has_projection_elf = std::filesystem::exists(projection_elf / "full.elf");
+        bool device_attention = false;
+        if (share_attention && has_projection_elf)
+            throw std::runtime_error("select one BERT projection ELF");
+        if (share_attention || has_projection_elf) {
+            const auto directory = share_attention ? std::filesystem::path(argv[3]) : projection_elf;
             std::ifstream file(directory / "full.json");
             if (!file) throw std::runtime_error("full.elf has no full.json beside it");
             const auto meta = Json::parse(file);
             if (!std::filesystem::equivalent(meta.at("design").get<std::string>(),
-                                             std::filesystem::path(argv[2]) / "gemm_rtp"))
+                                             npue::enc::projection_directory(argv[2])))
                 throw std::runtime_error("full.elf was composed from another projection design");
-            npue::npu::full_elf() = std::make_shared<npue::npu::ElfContext>((directory / "full.elf").string());
+            unsigned norm_cores = 0;
+            bool norm_by_batch = false;
+            if (meta.contains("layernorm")) {
+                norm_cores = meta.at("layernorm").at("cores_per_column").get<unsigned>();
+                norm_by_batch = meta.at("layernorm").value("per_batch_config", false);
+                if (norm_cores != 1 && norm_cores != 2)
+                    throw std::runtime_error("invalid BERT LayerNorm core geometry");
+            }
+            if (!share_attention && !norm_cores)
+                throw std::runtime_error("projection-only BERT ELF requires LayerNorm kernels");
+            if (meta.contains("qkv_prepare")) {
+                if (!files || !norm_cores ||
+                    meta.at("qkv_prepare").at("layout").get<std::string>() != "batch,QKV,head,row,channel")
+                    throw std::runtime_error("BERT QKV preparation requires compatible NPU attention");
+                device_attention = true;
+            }
+            npue::npu::full_elf() = std::make_shared<npue::npu::ElfContext>(
+                (directory / "full.elf").string(), norm_cores, device_attention, norm_by_batch);
         }
         npue::enc::Embedder model({argv[1], argv[2], 12, 1});
         std::optional<npue::enc::GteSparseHead> sparse;
@@ -326,8 +350,23 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("BERT attention geometry disagrees with the encoder");
             attention = std::make_unique<npue::npu::BertAttention>(
                 files->image, files->instructions, model.seq(), files->heads, files->head_width,
-                npue::enc::bf16_fill, npue::enc::bf16_read);
-            model.set_attention_probe(std::ref(*attention));
+                npue::enc::bf16_fill, npue::enc::bf16_read, share_attention, device_attention);
+            const auto release_attention_config = [&] {
+                if (!share_attention && npue::npu::full_elf()) npue::npu::full_elf()->invalidate();
+            };
+            if (device_attention) {
+                model.set_device_attention([&, release_attention_config](
+                        const auto& qkv, const auto& mask, const auto& output, auto batch) {
+                    attention->run_device(qkv, mask, output, batch);
+                    release_attention_config();
+                });
+            } else {
+                model.set_attention_probe([&, release_attention_config](
+                        const auto& qkv, const auto& mask, auto& output, auto batch) {
+                    (*attention)(qkv, mask, output, batch);
+                    release_attention_config();
+                });
+            }
             files.reset();
         }
         reply(protocol, {{"ok", true}, {"protocol", 1}, {"dimensions", model.hidden()},

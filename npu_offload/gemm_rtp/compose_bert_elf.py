@@ -1,5 +1,4 @@
-r"""compose_bert_elf: a BERT design set's GEMM streams and its attention image as one full ELF,
-so a layer's projections and attention run in one hardware context (R-0003).
+r"""Compose BERT's GEMM streams with attention or LayerNorm in one hardware context.
 
 The ELF holds a `gemm` device whose kernels are the design's streams (`gemm:<op>_b<batch>`),
 an `fa` device with the attention stream (`fa:attn`), and a `main` device with configure-only
@@ -10,8 +9,8 @@ issues a configure only when the set changes. Built from the kept per-stream pro
     source .plans/bert/iron_env.sh   # aiecc and aiebu-asm on PATH
     python npu_offload/gemm_rtp/compose_bert_elf.py --design <dir>/gemm_rtp --attention <dir> --out <dir>
 
-The output directory is also a valid attention directory (its attention.json, final.xclbin and
-insts.bin are copied), plus full.elf and full.json. The NPUE worker uses the ELF when it finds it.
+When supplied, attention is copied to the output directory. LayerNorm can also be composed
+with only the projection streams for a route with a separate attention context.
 """
 from __future__ import annotations
 
@@ -33,18 +32,63 @@ import compose_elf as ce  # noqa: E402
 CACHE = Path.home() / ".npu" / "cache"
 
 
-def streams(design: Path, attention: Path) -> dict[tuple[str, str], Path]:
+def streams(design: Path, attention: Path | None, norm: dict[int, Path],
+            qkv: dict[int, Path]) -> dict[tuple[str, str], Path]:
     meta = json.loads((design / "design.json").read_text(encoding="utf-8"))
     out = {}
     for s in meta.get("streams") or meta["stream_meta"]:
-        prj = CACHE / s["src"]
+        prj = design / s["elf_project"] if "elf_project" in s else CACHE / s["src"]
         if not (prj / "aie.mlir").is_file():
-            raise SystemExit(f"{prj}: the build of {s['op']}@b{s['batch']} is not in the IRON cache")
+            raise SystemExit(f"{prj}: missing MLIR project for {s['op']}@b{s['batch']}")
         out[("gemm", f"{s['op']}_b{s['batch']}")] = prj
-    out[("fa", "attn")] = attention / "final.prj"
-    if not (out[("fa", "attn")] / "aie.mlir").is_file():
-        raise SystemExit(f"{attention}/final.prj/aie.mlir is missing")
+    if attention:
+        out[("fa", "attn")] = attention / "final.prj"
+    for batch, directory in sorted(norm.items()):
+        name = f"norm_b{batch}"
+        out[(name if len(norm) > 1 else "norm", name)] = directory / "final.prj"
+    for batch, directory in sorted(qkv.items()):
+        name = f"qkv_b{batch}"
+        out[(name, name)] = directory / "final.prj"
+    for project in out.values():
+        if not (project / "aie.mlir").is_file():
+            raise SystemExit(f"{project}/aie.mlir is missing")
     return out
+
+
+def norm_metadata(design: Path, norm: dict[int, Path]) -> dict | None:
+    if not norm:
+        return None
+    meta = json.loads((design / "design.json").read_text(encoding="utf-8"))
+    tiers = {s["batch"]: s["M"] for s in meta["streams"] if s["op"] == "qkv"}
+    if not meta.get("bert_gate") or norm.keys() != tiers.keys():
+        raise SystemExit("LayerNorm requires a gated projection and one graph per batch tier")
+    graphs = [json.loads((norm[batch] / "layernorm.json").read_text(encoding="utf-8")) for batch in sorted(norm)]
+    columns = graphs[0]["cores_per_column"]
+    if columns not in (1, 2):
+        raise SystemExit("LayerNorm graph has unsupported core geometry")
+    for batch, graph in zip(sorted(norm), graphs):
+        if (graph["rows"], graph["width"], graph["cores_per_column"]) != (tiers[batch], 768, columns):
+            raise SystemExit(f"LayerNorm graph for batch {batch} has wrong geometry")
+    return {"cores_per_column": columns, "tiers": sorted(norm)}
+
+
+def qkv_metadata(design: Path, qkv: dict[int, Path], norm: dict[int, Path]) -> dict | None:
+    meta = json.loads((design / "design.json").read_text(encoding="utf-8"))
+    if not qkv:
+        if meta.get("bert_attention_head_major"):
+            raise SystemExit("head-major attention output projection requires QKV preparation")
+        return None
+    tiers = {s["batch"]: s["M"] for s in meta["streams"] if s["op"] == "qkv"}
+    if qkv.keys() != tiers.keys() or qkv.keys() != norm.keys() or not meta.get("bert_attention_head_major"):
+        raise SystemExit("QKV preparation requires LayerNorm and head-major attention output projection")
+    layout = "batch,QKV,head,row,channel"
+    for batch, directory in qkv.items():
+        graph = json.loads((directory / "qkv.json").read_text(encoding="utf-8"))
+        expected = {"rows": tiers[batch], "sequence": meta["seq"], "heads": 12,
+                    "head_dim": 64, "layout": layout}
+        if graph != expected:
+            raise SystemExit(f"QKV graph for batch {batch} has wrong geometry or layout")
+    return {"layout": layout, "tiers": sorted(qkv)}
 
 
 def length_kernels(code: bytes, marker: int, capacity: int, directory: Path) -> list[dict]:
@@ -64,13 +108,19 @@ def length_kernels(code: bytes, marker: int, capacity: int, directory: Path) -> 
     return out
 
 
-def build(design: Path, attention: Path, out_dir: Path, jobs: int = 6) -> dict:
+def build(design: Path, attention: Path | None, out_dir: Path, jobs: int = 6,
+          layernorm: dict[int, Path] | None = None, prepare: dict[int, Path] | None = None) -> dict:
+    norm = layernorm or {}
+    qkv = prepare or {}
+    norm_info = norm_metadata(design, norm)
+    qkv_info = qkv_metadata(design, qkv, norm)
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("attention.json", "final.xclbin", "insts.bin"):
-        shutil.copy2(attention / name, out_dir / name)
+    if attention:
+        for name in ("attention.json", "final.xclbin", "insts.bin"):
+            shutil.copy2(attention / name, out_dir / name)
     out = out_dir / "full.elf"
-    prjs = streams(design, attention)
-    sets = ["gemm", "fa"]
+    prjs = streams(design, attention, norm, qkv)
+    sets = list(dict.fromkeys(s for s, _ in prjs))
     first = {s: next(n for (k, n) in prjs if k == s) for s in sets}
     work = out_dir / "build"
     cfg_text = ce.module_text([ce.device_text(prjs[(s, first[s])], s, first[s]) for s in sets], sets)
@@ -102,15 +152,14 @@ def build(design: Path, attention: Path, out_dir: Path, jobs: int = 6) -> dict:
             f.write_bytes(code)
             cfg_inst.append({"TXN_ctrl_code_file": str(f.resolve()), "id": name})
     out_kernels = [{"name": "main", "PDIs": pdis, "arguments": kernels["main"]["arguments"], "instance": cfg_inst}]
-    attn = json.loads((attention / "attention.json").read_text(encoding="utf-8"))
-    capacity, marker = int(attn["sequence"]), int(attn["length_marker"])
+    attn = json.loads((attention / "attention.json").read_text(encoding="utf-8")) if attention else None
     for s in sets:
         names = [n for (k, n) in prjs if k == s]
         inst = [{"TXN_ctrl_code_file": str((built[(s, n)] / f"npu_insts_full_elf_{s}_{n}.bin").resolve()), "id": n}
                 for n in names if s != "fa"]
         if s == "fa":
             inst += length_kernels((built[("fa", "attn")] / "npu_insts_full_elf_fa_attn.bin").read_bytes(),
-                                   marker, capacity, work / "vl")
+                                   int(attn["length_marker"]), int(attn["sequence"]), work / "vl")
         n_args = max(ce.arg_count(prjs[(s, n)]) for n in names)
         out_kernels.append({"name": s, "PDIs": pdis, "instance": inst,
                             "arguments": [{"name": f"arg_{i}", "offset": hex(8 * i), "type": "char *"}
@@ -122,10 +171,18 @@ def build(design: Path, attention: Path, out_dir: Path, jobs: int = 6) -> dict:
     if r.returncode or not out.is_file():
         raise SystemExit(f"aiebu-asm failed:\n{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
     meta = {"elf": out.name, "sha256": hashlib.sha256(out.read_bytes()).hexdigest(),
-            "design": str(design), "attention": str(attention),
-            "kernels": {s: [n for (k, n) in prjs if k == s] for s in sets}, "attention_capacity": capacity,
-            "valid_length_head": "fa:attn_vl{n}",
+            "design": str(design),
+            "kernels": {s: [n for (k, n) in prjs if k == s] for s in sets},
             "cfg": {s: [f"main:cfg_{s}_a", f"main:cfg_{s}_b"] for s in sets}}
+    if attn:
+        meta.update(attention=str(attention), attention_capacity=int(attn["sequence"]),
+                    valid_length_head="fa:attn_vl{n}")
+    if norm_info:
+        if len(norm) > 1:
+            norm_info["per_batch_config"] = True
+        meta["layernorm"] = norm_info
+    if qkv_info:
+        meta["qkv_prepare"] = qkv_info
     out.with_suffix(".json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return meta
 
@@ -133,11 +190,27 @@ def build(design: Path, attention: Path, out_dir: Path, jobs: int = 6) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--design", type=Path, required=True, help="a gemm_rtp design directory")
-    ap.add_argument("--attention", type=Path, required=True, help="an exported attention directory with final.prj")
+    ap.add_argument("--attention", type=Path, help="an exported attention directory with final.prj")
+    ap.add_argument("--layernorm", action="append", default=[], metavar="BATCH=DIR",
+                    help="an exported LayerNorm graph for one projection batch tier")
+    ap.add_argument("--qkv", action="append", default=[], metavar="BATCH=DIR",
+                    help="an exported QKV preparation graph for one projection batch tier")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--jobs", type=int, default=6)
     a = ap.parse_args()
-    meta = build(a.design.resolve(), a.attention.resolve(), a.out.resolve(), a.jobs)
+    if not a.attention and not a.layernorm:
+        ap.error("provide --attention or --layernorm")
+    def batch_graphs(items, operation):
+        graphs = {}
+        for item in items:
+            batch, sep, path = item.partition("=")
+            if not sep or not batch.isdecimal() or int(batch) <= 0 or int(batch) in graphs or not path:
+                ap.error(f"invalid {operation} batch and directory: {item}")
+            graphs[int(batch)] = Path(path).resolve()
+        return graphs
+
+    meta = build(a.design.resolve(), a.attention.resolve() if a.attention else None, a.out.resolve(), a.jobs,
+                 batch_graphs(a.layernorm, "LayerNorm"), batch_graphs(a.qkv, "QKV"))
     print(json.dumps({k: meta[k] for k in ("elf", "sha256")}))
     return 0
 

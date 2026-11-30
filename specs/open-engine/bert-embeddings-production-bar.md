@@ -12,15 +12,21 @@ metadata and artifact hashes. HTTP remains separately measured with
 
 ## Production bar
 
+The six BERT models meet the open-kernels production bar on the measured Windows
+NPU stack. The selected tiers passed Phlegm serving, quantized model quality,
+context limits and profiled throughput. The Windows NPU driver lost-command
+incident and clean restart retests are recorded below. OFLM integration is tracked
+separately under "OFLM side".
+
 | Gate | Evidence and remaining work |
 |---|---|
-| Block execution | Every layer runs its four projections as NPU streams of one resident xclbin, with batch tiers. Phlegm routes each request to the smallest length tier that fits: MiniLM 64/256, BGE 64/512, Nomic and GTE 64/512/2,048/8,192. Since 2026-11-29 MiniLM and the three BGE models run all layers in one fused dispatch at all their lengths, GTE for inputs to 2,048 tokens (tiers 128 to 2,048 fused, then 8,192) and Nomic for inputs to 512 tokens (then 2,048/8,192). |
-| Performance | Production-route context sweep for all six from Q8_0 GGUF, with matched four-thread FP32 CPU timings and per-stage costs, is in "Production routes and context sweep" (2026-11-28). Every model beats the CPU at every tested length on its current tiers. The fused encoder is 3 to 7 times faster than the GEMM route for MiniLM, 3 to 12 times for BGE-small, 1.3 to 5 times for BGE-base, 1.5 to 14 times for BGE-large, 1.4 to 11 times for Nomic and 1.6 to 13 times for GTE to 512 tokens (2026-11-29, quiet machine). Remaining: host normalization and conversion on the 8,192 tier of Nomic and GTE and on Nomic's 2,048 tier, attention I/O there. Host: Ryzen AI 9 HX PRO 370, Windows 26200, NPU driver 32.0.20102.3930. |
-| Context | MiniLM served its published 256-token limit and BGE served 512-token inputs. GTE matched the publisher at 8,192 tokens. The Nomic Q8_0 GGUF pack passed Phlegm HTTP parity at 2,048 and 8,192 tokens with dynamic RoPE, at all five Matryoshka widths and in both request orders (2026-11-28). Nomic and GTE need a 512-token tier between 64 and 8,192; see the 2026-11-28 results. |
-| NPU coverage | QKV projection, attention output projection, and both FFN projections dispatch to the NPU. GTE and Nomic run attention and softmax on the NPU. NPU attention passed end-to-end parity for all four absolute-position encoders, but each layer then switches between two xclbins. It is faster than compact host attention only for BGE-large and BGE-base at batch 4. Tokenization, embedding lookup, normalization, activation, and pooling remain on the host for the GEMM route. On the fused route (MiniLM and the three BGE models, all lengths) only tokenization, the embedding gather (0.05 ms at 256 x 1) and pooling (0.03 ms) are host stages. |
+| Block execution | MiniLM and the three BGE models run all layers in one fused dispatch at all lengths. GTE uses the fused route through 2,048 and Nomic through 512. For longer inputs, Phlegm selects Nomic's one-context 2,048-tier ELF or a two-context 4,096 or 8,192 tier. Projection, rotary preparation and attention stay on device. |
+| Performance | "Production routes and context sweep" records Q8_0 Phlegm measurements for all six models against four-thread FP32 CPU references. The fused encoder is 3 to 7 times faster than the GEMM route for MiniLM, 3 to 12 times for BGE-small, 1.3 to 5 times for BGE-base, 1.5 to 14 times for BGE-large, 1.4 to 11 times for Nomic and 1.6 to 13 times for GTE to 512 tokens. The device QKV route cut 8,192-token latency 18% for GTE and 16–17% for Nomic against LayerNorm alone. At 2,048, Nomic gained 15–21%. The dedicated 4,096 tier cut both models' 4,096-token latency about 58%. The resident sweep records the cost of compiled tier padding and the remaining host stages. Host: Ryzen AI 9 HX PRO 370, Windows 26200, NPU driver 32.0.20102.3930. |
+| Context | Phlegm served 256 tokens on MiniLM, 512 on the three BGE models, and 8,192 on GTE and Nomic. Long-context QKV candidates matched their publisher references, including Nomic dynamic RoPE. HTTP returned 400 at the configured limit plus one. |
+| NPU coverage | The fused route covers all encoder layers for MiniLM and BGE at their full lengths, GTE to 2,048, and Nomic to 512. The device QKV route runs attention, rotary transforms, activation, LayerNorm, residual and projections on the NPU on each long tier. Host stages are tokenization, input gather, rotary table construction and staging, attention binding, projection synchronization and pooling. Measured costs are in the route profiles. |
 | Speculative decode | Not applicable to an encoder. |
-| Published input weights | The registry currently pulls safetensors. The cold tool rebuilt all six Q8_0 candidates directly from GGUF. Serving evidence covers MiniLM at 256 and BGE, GTE and Nomic at 512. The long quantized Phlegm runs and automatic registry installation remain open. |
-| Serving and features | Run `oflm-test --embedding` on each tag. GTE sparse output passed live Phlegm parity at 13, 12 and 8,192 tokens (2026-11-28). Nomic Matryoshka widths passed live at 2,048 and 8,192. On the fused tiers (2026-11-29), GTE widths of 128, 256 and 512, GTE sparse output and Nomic widths of 64 to 512 passed through Phlegm HTTP at 64 to 512 tokens. |
+| Published input weights | All six served through Phlegm from publisher or community Q8_0 GGUF. The 2026-11-28 search found no compatible Unsloth GGUF, and the Q4 experiments missed quality at cosine 0.861–0.985. Nomic uses the publisher Q8_0 GGUF, following the owner decision. Registry installation is tracked under "OFLM side". |
+| Serving and features | Phlegm served GTE sparse output at 8,192 tokens and Nomic's five Matryoshka widths and four task prompts. On the fused tiers, GTE widths of 128, 256 and 512, GTE sparse output, and Nomic widths of 64 to 512 passed through Phlegm HTTP. OFLM-specific feature checks are under "OFLM side". |
 
 | Tag | Published input length to verify | Design family |
 |---|---:|---|
@@ -1353,15 +1359,13 @@ Evidence in `.plans/bert/fused/`:
 | `worker-gte-2048.log` | `7cfcd3912cf8b2c4bddbd354767ab3e54f02466343e10838b844d022e7b417ce` |
 | `worker-nomic-1024.log` | `de55e2c37cfb56347e8de6b03c7a6cad1afb345ae376227856a8acdd786f6558` |
 
-### Owner decisions and the tier table (2026-11-29)
+### Owner decisions and the tier table (2026-11-29 to 2026-11-30)
 
-The owner decided two open points on 2026-11-29.
-
-1. Nomic ships from its Q8_0 GGUF. The F16 file was judged too large. Nomic's fused tiers therefore stop at
+1. On 2026-11-29 the owner chose the Q8_0 GGUF for Nomic. Nomic's fused tiers therefore stop at
    512 tokens, and its eight-slot graph is not used. The F16 measurements above stay as evidence.
-2. The GEMM tiers that are left change to the one-context ELF route. The measurement below supports this
-   for Nomic's 2,048 tier. It does not support it for the 8,192 tier, so that tier stays on two contexts
-   until the owner confirms (see the warm-up table).
+2. Nomic's 2,048-token tier uses one-context ELF. On 2026-11-30 the owner confirmed two contexts for
+   Nomic and GTE at 8,192 tokens. That choice avoids about 26 seconds of startup and warm-up for
+   a measured steady-state latency difference of about 2%.
 
 | Model | Fused tiers (all layers on the NPU) | GEMM tiers |
 |---|---|---|
@@ -1403,9 +1407,15 @@ other tiers has no such cost (`e2e-latency.py`: 1,499 ms at 8,192 tokens after 2
 requests). For the 8,192 tier the ELF route costs about 26 s once per server start (12.8 s of start, 8.7 s
 and 4.4 s on two requests) for 2% of steady time. For the 2,048 tier it costs 1.6 s once for 27%.
 
-Phlegm HTTP with this tier table and the ELF route on the GEMM tiers: worst cosine 0.99641 for Nomic and
+Phlegm HTTP with one-context ELF on the GEMM tiers: worst cosine 0.99641 for Nomic and
 0.99889 for GTE over 13 lengths from 64 to 8,192 tokens, HTTP 400 above the limit, and a short request
 repeated bit for bit after a full-context request.
+
+On 2026-11-30, Phlegm served both Q8_0 GGUFs with the selected two-context 8,192-token tier and the compact
+packs on the fused tiers. Both models returned 256 dimensions at 8,192 tokens, GTE also returned sparse
+output, and both returned HTTP 400 at 8,193. The 64-token response matched exactly before and after the
+full-context request. Evidence is `.plans/bert/fused/q8-word-table/http-production.log` (SHA-256
+`0b845bdd955b3213c2c43ac7be4100c90c6874173c5ba5f06cc2adfae64351a3`).
 
 Evidence in `.plans/bert/fused/`:
 
@@ -1427,11 +1437,8 @@ Evidence in `.plans/bert/fused/`:
   the embedding gather, the rotary table copy and pooling.
 - On the GEMM route with host LayerNorm, conversion and bias: the 8,192 tier of GTE and Nomic, and
   Nomic's 2,048 tier. The reasons are measured (slot section above).
-- Owner confirmation: the 8,192 tier on two contexts, against the general decision for the ELF route
-  (warm-up table above). A warm-up at worker start would move the 26 s to the server start.
 - Nomic loses cosine with input length on int8 rows from its Q8_0 GGUF. Weight rounding with
   calibration activations is the open way to more fused tiers for it.
-- The fused word table is fp32 in the pack (GTE: 768 MB).
 - Batches of short texts gain least on the wide graphs (BGE-base 64 x 16: 0.77): 128 tokens a dispatch
   hold two 64-token texts. The slot graphs send each layer's weights once per slot, so 512 tokens cost
   about 5.3 times 128.
@@ -1440,6 +1447,516 @@ Evidence in `.plans/bert/fused/`:
 - GEMM route (Nomic, GTE): inputs between tiers pay the next tier's full cost; GTE spends 1,428.6 ms in
   conversion and bias at 8,192 x 4, against 509.3 ms for Nomic; attention I/O costs 0.41 to 0.77 s at
   the largest cases; each tier is a separate worker with its own staged weights.
+
+## Compact fused word tables (2026-11-30)
+
+The fused NPUE pack carries the source Q8_0 word blocks directly from the little-endian GGUF. The
+worker expands a row to FP32 during embedding lookup, before the position and token type additions.
+It reads earlier packs with FP32 word tables. New packs with Q8_0 word blocks require the updated
+worker.
+
+On Strix Point the worker returned identical JSON responses from the old and new packs for all six
+models. The comparison exercised each model at its full fused capacity, random token IDs including
+vocabulary endpoints, dense batches, reduced dimensions for Nomic and GTE, and GTE sparse output.
+All other tensor payloads matched. Pack sizes are decimal MB.
+
+| Model | FP32 word table pack | Q8_0 word table pack | Fused capacity | Publisher cosine minimum |
+|---|---:|---:|---:|---:|
+| MiniLM | 61.8 | 27.4 | 256 | — |
+| BGE-small | 76.4 | 42.0 | 512 | 0.99966 |
+| BGE-base | 209.0 | 140.2 | 512 | 0.99947 |
+| BGE-large | 432.1 | 340.3 | 512 | 0.99955 |
+| Nomic | 245.2 | 176.4 | 512 | 0.99524 |
+| GTE | 924.7 | 360.6 | 2,048 | 0.99892 |
+
+The GTE word table alone fell from 768.1 MB to 204.0 MB. Evidence is
+`.plans/bert/fused/q8-word-table/worker-parity.log` (SHA-256
+`a8e08e57e71e8909ed86f10c1da74d071c0a8264a9a9258e3c5b2d10c1cf2e4e`).
+
+With a cold pack cache, Phlegm served both models from their Q8_0 GGUFs using only the fused tiers.
+Nomic returned 256 dimensions at 512 tokens with its search-document prompt. GTE returned 256
+dimensions and sparse output at 2,048 tokens. Both returned HTTP 400 one token above the configured
+capacity and repeated the same 64-token response after the full-capacity request. Evidence is
+`.plans/bert/fused/q8-word-table/http-smoke.log` (SHA-256
+`865b1575808dbbae90f5459023d2bf6e2ec637bcc791e34332a230692a708962`).
+
+### GTE four-slot DMA experiment
+
+Shortening stream B's FIFO elements and shim reads from 4,096 to 3,456 bytes removes only the tail
+after the last field used by the kernels. This cuts the scheduled read volume by 106,414,080 bytes
+per 512-token dispatch. Each half of the array saves 640 bytes in each B read for the 1,538 weight
+pairs, two input-norm pairs and 192 K/V pairs per slot and layer. The core program was 15,520
+bytes and the worker returned identical dense and sparse values on the GTE 512-token fixtures.
+
+Strix Point with XRT power mode Default, under an Arbiter measurement hold. Each of three rounds
+ran baseline, candidate and baseline again. Each phase used three warm-ups and nine samples per
+batch size. The median candidate-to-bracket ratios for NPU time were 0.997 at batch one, 1.000 at
+batch four and 0.999 at batch sixteen. The largest baseline drift was 4.9%. The experiment was
+dropped because the latency gain was within the bracket drift.
+
+Each half of the array reads all K/V because its query rows can attend to any unmasked token. Sharing the two DDR reads would
+require a common fan-out route. Packing each 1,152-byte head and its 32 bytes of segment IDs into
+a 1,216-byte place would cut the K/V read volume by 40.6%, based on the layout. This needs coordinated
+changes to the shim transfers, host metadata writer and core offsets. See F-0204 and F-0238 in
+`xdna2-notes` for the long DMA run and alignment constraints.
+
+Raw samples are in `.plans/bert/fused/q8-word-table/bench-compact-b.json` (SHA-256
+`fa3999b733b60ebfeb9c4106488fc503958359ad0b82e7a598d4da96e2394b5b`).
+
+## Long-tier gated FFN offload
+
+The first target is the gated FFN entry projection on the long GEMM route. At 8,192 tokens and
+batch four, the existing host profile reported 1,428.6 ms of conversion and bias for GTE and
+509.3 ms for Nomic. That counter includes the gate and the conversion to the down projection's
+BF16 input. The current NPU GEMM writes both 3,072-channel halves to DDR before that host stage.
+
+The experimental RTP GEMM lets each core reduce the up tile into the existing BF16 output FIFO,
+then reduce the matching gate tile into the same FP32 accumulator. The gate overwrites the held
+FIFO tile with the 3,072-channel product. This uses one accumulator and one output FIFO and
+halves the FFN entry projection's output bytes. The other projection streams use one reduction
+per tile in the same worker. At a width of 768, the 64-by-48 tile and its 48-channel partner keep
+the same vector order through the multiply. The test repacked every FFN entry projection in both
+installed Q8_0 models into this tile order, compared the inverse tiling with the original matrices,
+and verified all 24 entry-projection biases are zero.
+
+On Strix Point in Default power mode, both standalone gate variants passed an exact CPU oracle on an
+8,192-by-3,072 input with Gaussian values and a 33,538-value BF16 gate grid. Relative L2 error was
+0.000639 for GELU and 0.000680 for SiLU. The elementwise error stayed within the table approximation
+and BF16 rounding bound. An earlier comparison used stale build output from a reused project directory.
+The passing images were built in fresh directories. Evidence is
+`.plans/bert/fused/gated-epilogue/standalone-r2/parity.jsonl` (SHA-256
+`90d7304c7ee30fd133780ad57dd26911ec047f01e914ac482c297ec20c2160e3`).
+
+With GTE's real Q8_0 weights and 256 input rows, the paired projection matched an exact GELU
+product of the control GEMM's BF16 outputs to 0.000296 relative L2. The paired and QKV images matched
+apart from UUID metadata, and both streams dispatched on one context. The sampled core image used
+2,656 bytes of program memory and 4,096 bytes of static LUT data. Evidence is
+`.plans/bert/fused/gated-epilogue/paired-gelu.json` (SHA-256
+`e2762d81f2109faee0e02025434cb5737ed80e14c313ab702fc04b2f07ff8ee4`).
+
+The worker recognizes the experimental `gemm_rtp_gated` export. It reorders the up and gate tiles
+when staging the existing NPUE weights and hands the gate output BO directly to the down projection.
+Both 8,192-token projection sets passed static image identity checks across all four GEMM streams.
+With the selected two-context attention route, publisher FP32 cosine minima across 2,048, 2,049,
+8,191 and 8,192 tokens were 0.99637 for Nomic and 0.99914 for GTE. GTE's sparse vector cosine to the
+control was 0.99990.
+
+The 8,192-token worker samples gave median projection conversion and bias times of 151, 90 and
+141 ms for Nomic and 361, 115 and 451 ms for GTE, in control, candidate and control order. Total
+encode latency drifted by more than 5% between control runs, so these samples show which host
+stage changed and leave the end-to-end speed comparison open. Evidence in
+`.plans/bert/fused/gated-epilogue/`:
+
+| File | SHA-256 |
+|---|---|
+| `nomic-8192-quality.json` | `b49960069d8b552988b292c2c0f7b10d1d02ba233096045dfb7d588d50a9a8b2` |
+| `gte-8192-quality.json` | `447fec4b57ea720d506a40a6589baa49b06cb3dda57e3294c66c3ed908f8e74e` |
+
+The Nomic 2,048-token full ELF was composed from eight streams. Publisher cosine was at least
+0.99655 at 512, 513, 2,047 and 2,048 tokens. The old ELF control timed out with XRT status 8 during
+one repeated timing run. The numerical comparison passed in a separate run. Phlegm served both
+8,192-token candidates from their Q8_0 GGUFs, including Nomic's 2,048-token route, 256-dimensional
+outputs, GTE sparse output, HTTP 400 at 8,193, and matching short vectors before and after the
+long request.
+
+| File | SHA-256 |
+|---|---|
+| `nomic-2048-quality.json` | `7e7722578a0e147cb86035a1fc2698252e820b4df0e251b8bcc5d729a741112f` |
+| `phlegm-gated.jsonl` | `775dfa33e5650e4be908fcb59cfb934861d5bdba020b9ef2dcdf3719e0286dfd` |
+
+An 8,192-token `phlegm bench embed` bracket on Strix Point used two warm-ups and three timed samples
+per case. The controls drifted by at most 1.2%. Times are median milliseconds for the first control,
+gated projection and second control.
+
+| Model | Batch | Original / gated / original | Gated attention I/O | Gated host LayerNorm |
+|---|---:|---:|---:|---:|
+| GTE | 1 | 1,779 / 1,488 / 1,758 | 228 | 68 |
+| GTE | 4 | 7,103 / 5,953 / 7,148 | 924 | 269 |
+| Nomic | 1 | 1,546 / 1,496 / 1,548 | 230 | 67 |
+| Nomic | 4 | 6,203 / 6,020 / 6,244 | 940 | 266 |
+
+Phlegm's benchmark hashes the artifact at `gemm_rtp`. The benchmarks gave it a byte-identical copy
+of the candidate projection alongside `gemm_rtp_gated`, which the updated worker loaded. Both
+candidates kept the separate attention context. Raw JSON under `.plans/bert/fused/gated-epilogue/`:
+
+| File | SHA-256 |
+|---|---|
+| `gte-8192-phlegm.UlCJYh/run-before.json` | `4b71781fc860a39f54794f55cd0e23e881c1c2202fb16b2f1ec55f9e49c11b11` |
+| `gte-8192-phlegm.UlCJYh/run-gated.json` | `2579988b047bb6ea6d32694270d81ba2fd5338d57de45c43792697ce379396d1` |
+| `gte-8192-phlegm.UlCJYh/run-after.json` | `f21b95e289cac8c8eed4cda5377638537473630d99d4809b112955791b32a9de` |
+| `nomic-8192-phlegm.Pm2pE1/run-before.json` | `90a755757f9a6e860625c401de39506eeca6da048cf45448bfcf7cba8e5a833c` |
+| `nomic-8192-phlegm.Pm2pE1/run-gated.json` | `8fd4524212e4ba19414ca188b62bd79f82a8436c93ef289a480d61437ed13d60` |
+| `nomic-8192-phlegm.Pm2pE1/run-after.json` | `516e65b3f8e2aa173a5069c851ba776630ce4e71ac325adebea2134a95ea1717` |
+
+The 2,048-token Nomic full ELF still needs stable performance measurements. LayerNorm, rotary
+positions and the remaining projection and attention conversions still run on the host.
+
+## Long-tier LayerNorm offload
+
+The LayerNorm graph reads the BF16 projection and FP32 residual and applies the projection bias,
+normalization, gamma and beta. It returns the FP32 residual and the next projection's BF16 input.
+Each column stages the parameters once before its token rows. The measured dispatch moves
+75.5 MB of input and output state at 8,192 tokens, excluding the parameter copies.
+
+On Strix Point, the eight- and sixteen-core graphs both matched the FP64 reference with relative L2
+error 0.00000683 and maximum absolute error 0.000121 on an 8,192-by-768 case with random, constant,
+near-constant and high-amplitude rows. The BF16 output matched rounding the graph's FP32 output.
+Median NPU dispatch time was 3.11 / 1.87 / 3.10 ms for eight cores, sixteen cores and eight cores
+again. The 32-core build hit memtile DMA placement limits with both input splits and output joins.
+Evidence in `.plans/bert/fused/long-layernorm/`:
+
+| File | SHA-256 |
+|---|---|
+| `before.json` | `07398bbab353279dec2d13231958168c690735e71b5b58422476b2383575406e` |
+| `parallel.json` | `42bd5f570a0f34df825e2c2fe8e374e7670056c55ba2fc9db0338ac8b6ca0cb2` |
+| `after.json` | `f9796462e5016c2646fc245a25101f975272814a28be6235e2e9a789a32ff7b1` |
+| `build-p4.log` | `685a450d2c3188e814e65a999d4f5bc4011a362d76913ef6426c549b8246ceae` |
+
+The experimental worker passes GEMM outputs directly to LayerNorm, keeps the FP32 residual in
+alternating device buffers, and passes normalized BF16 straight to the next projection. It also
+runs the initial LayerNorm on the NPU by feeding a zero projection and the host's embedding
+gather. At 8,192 tokens the projection and LayerNorm ELF uses a separate attention context.
+Nomic's 2,048-token ELF combines all three in one context.
+
+With all 25 LayerNorm sites on the NPU, GTE's 8,192-token route had minimum publisher FP32
+cosine 0.99910 and sparse cosine 0.99990 to the gate-only route. Nomic's minimum was 0.99636
+at 8,192 capacity and 0.99657 at 2,048 capacity. Tests included inputs immediately below
+and above the preceding tier and the final two lengths of each tier. In these checks, the
+8,192-token workers reported ready within 0.19 s. These startup samples use prepared NPUE packs.
+Phlegm served both models from Q8_0 GGUFs with all LayerNorm sites enabled on the NPU. The checks
+covered Nomic's 2,048 tier, both 8,192 tiers, 256-dimensional results, GTE sparse output, HTTP 400
+at 8,193, and identical 64-token results before and after the full-context request.
+
+| File | SHA-256 |
+|---|---|
+| `gte-8192-full-quality.json` | `e4844eaa8e5d6e6584c09f5808dc7b46add1b78f92c1e26f08fb378ca4a18f61` |
+| `nomic-8192-full-quality.json` | `d47d2648bcd0297b0b189e82e4c1debf039ddce9f58153c5c538db37d7679352` |
+| `nomic-2048-full-quality.json` | `01532a258e8dd30c1fe7e9eb45b892d4ae3fcf8efefa8312dc31ab554273050b` |
+| `phlegm-norm.jsonl` | `08bb963aee5f386684897766b53758425cc1ffd2fff1a50e0dc056afc96d4730` |
+
+At 8,192 tokens, `phlegm bench embed` compared the FFN gate route before and after the LayerNorm
+candidate. The runs used the same Strix Point Windows stack as the FFN gate benchmark.
+
+| Model | Batch | Gate only / NPU LayerNorm / gate only (ms) | NPU LayerNorm stage (ms) |
+|---|---:|---:|---:|
+| Nomic | 1 | 1,483 / 1,439 / 1,517 | 60 |
+| Nomic | 4 | 5,919 / 5,733 / 5,994 | 238 |
+| GTE | 1 | 1,977 / 1,471 / 1,493 | 58 |
+| GTE | 4 | 7,931 / 7,080 / 6,005 | 276 |
+
+Nomic's controls differed by at most 2.3%. Its candidate reduced median latency by 4.1% at batch
+one and 3.8% at batch four against the mean of the two control medians. GTE's controls differed
+by over 24%, exceeding the 5% stability gate at both batch sizes. GTE at 8,192 and Nomic at 2,048
+still need stable LayerNorm comparisons.
+
+Evidence in `.plans/bert/fused/long-layernorm/`:
+
+| File | SHA-256 |
+|---|---|
+| `nomic-8192-phlegm.MiBAPy/run-before.json` | `5079bb61569bc90603e4e1f66731d3171a494b171a68a98a973d5c33470f28a0` |
+| `nomic-8192-phlegm.MiBAPy/run-gated.json` | `55823bfd304af4bd97f3a2e47d6b242290cf7dd8e13a0862411c7c3b43c813b9` |
+| `nomic-8192-phlegm.MiBAPy/run-after.json` | `48f170aeaaafd9d07a4359bd5278aa80ce87cbc978b876088f9f5936b6b91c62` |
+| `gte-8192-phlegm.cln06l/run-before.json` | `471c2830964b05688f3bc09786fbc383bf457b59e62d1c9ec90cf386daeabaf2` |
+| `gte-8192-phlegm.cln06l/run-gated.json` | `885cf61612512ddc3b1842b05ddbfd6806a15e429d236edbd0c6678b94a19fe2` |
+| `gte-8192-phlegm.cln06l/run-after.json` | `4b7c8d4dc3a5c70eb4ef5a1cc1e1e15d1af3b3a00e2eba594970458c6c3b3b3c` |
+
+## Long-tier QKV preparation prototype
+
+The standalone graph applies projection bias and rotary positions to BF16 projection output.
+It writes Q, K and V in the head-major layout attention consumes. At 8,192 tokens on Strix Point,
+a test with real GTE projection bias, BF16 activations and repeated positions measured relative
+L2 errors of 0.000179 for Q and 0.000108 for K against an FP64 reference. V was bit-identical
+after BF16 rounding. The median of nine dispatches was 8.40 ms. The image SHA-256 is
+`c0416e0045179c31306c961ef11f5a788e480d697d0a9fae4f74b7a64eb11f6d`.
+
+The Nomic 2,048-token variants also passed the standalone comparison with the same GTE bias
+fixture. At batch one and four respectively, Q relative L2 was 0.000183 and 0.000180,
+K relative L2 was 0.000112 and 0.000110, and V was bit-identical. Median dispatch time was
+2.14 and 8.45 ms. The batch-four test verified the independent QKV planes per sequence.
+
+| Image under `.plans/bert/fused/long-qkv/` | SHA-256 |
+|---|---|
+| `s2048-b1/final.xclbin` | `58361b372fd9ac1f1d1082b04bc89707839c5f806f010a4bf202dfd5b990c6da` |
+| `s2048-b4/final.xclbin` | `682b3a43a2d5b5b5e17b0cb32ffa852d94e1b2269fda6089a6549ab9d4470903` |
+
+The opt-in projection exporter reads head-major attention output directly, and the worker passes
+device buffers between projection, QKV preparation and attention. The ELF configures each batch
+shape's QKV and LayerNorm programs independently when their trip counts differ.
+
+The one-context Nomic 2,048 route passed publisher comparison at 512, 513, 2,047 and 2,048
+tokens, with a minimum cosine of 0.99656. Encoding those four inputs together on the batch-four
+stream matched individual requests at cosine 0.99999999. The two-context GTE 8,192 route
+passed at 2,048, 2,049, 8,191 and 8,192 tokens, with a minimum publisher cosine of 0.99915
+and full-context sparse cosine of 0.99994 against the LayerNorm route. These runs validated the
+device buffer handoff within and between hardware contexts. Nomic at 8,192 used the two-context
+route and dynamic RoPE with a minimum publisher cosine of 0.99637 at the same four lengths.
+
+| Report under `.plans/bert/fused/long-qkv/` | SHA-256 |
+|---|---|
+| `nomic-2048-full-quality.json` | `0c5f97a3d3b81f29bbcee0382266f219702210e24904f644b257e70ce4f9828d` |
+| `gte-8192-full-quality.json` | `0ea4d9d54a7da1cc2d5e939e1175b11245ad146e3d571ca8f7a6511cf3b79de8` |
+| `nomic-8192-full-quality.json` | `45ede17ba261f8060f5fff42c01653c1d17b4d942b854541a2f00c96516fa08d` |
+
+Phlegm served the QKV route from Q8_0 GGUF on all three long tiers. At 8,192 tokens
+both models returned 256-dimensional embeddings and GTE returned sparse outputs. Both
+rejected 8,193 tokens with HTTP 400 and repeated their short embedding bit for bit
+after the longest request. Nomic also returned 256 dimensions at 2,048 tokens.
+The serving report is `phlegm-qkv.jsonl`, SHA-256
+`005a17f6d496e0f9374bd412866c431e5a1bab5b6e17d2de4355627ad14c0e25`.
+
+The first GTE Phlegm timing bracket covered 4,096 and 8,192 tokens at batches one and
+four. The LayerNorm-only control completed. The QKV candidate returned XRT timeout
+state 8 from `norm:norm_b1`, so this bracket provides no candidate latency comparison.
+A repeat completed its control and returned the same timeout state from `gemm_rtp`
+on the candidate. The candidate has passed serving and quality checks, and repeated
+requests remain an open reliability gate.
+
+The resident worker did complete 20 interleaved requests across the same four cases,
+with bit-identical results on every repeat. After the first pass, median 8,192-token
+single-input encode time was 1,177 ms. The profile attributed 672 ms to attention,
+342 ms to projections, 81 ms to device QKV preparation, 57 ms to LayerNorm, and
+0.16 ms to host attention I/O. The 4,096-token case still took 1,171 ms on the
+8,192-capacity design, including 676 ms attention and 337 ms projection. These
+worker samples identify the remaining padding cost.
+Evidence is `gte-8192-stress.jsonl`, SHA-256
+`c1fae4f1e335c06990ab7621c11bc2a40a93d8325f850911943b8a970e1bba36`.
+
+A second direct-worker test completed 20 requests grouped by case with bit-identical
+repeats, including both lengths and batches. Then an isolated `phlegm bench embed`
+candidate completed with medians of 1,185 and 4,708 ms at 4,096 tokens and 1,179 and
+4,730 ms at 8,192 tokens for batches one and four. Its median host attention I/O at
+8,192 tokens was 0.12 ms at batch one and 0.48 ms at batch four. In the two earlier
+control runs on LayerNorm, batch-one host attention I/O was 223–250 ms. The candidate
+also completed when the benchmark waited five seconds after the control worker exited.
+That experiment tests the worker handoff as a contributor to the timeout.
+
+| Artifact under `.plans/bert/fused/long-qkv/` | SHA-256 |
+|---|---|
+| `gte-8192-stress-case-major.jsonl` | `ce631eb1a98ce7df579348c23daaa159a2638f16ac014c1d4e35afdde1a6e832` |
+| `gte-8192-phlegm.ruInRc/run-gated.json` | `4fc797c2e5e9ede934dc4dd4da2147c5d16d1b72fea1235919094cd439cf8fe6` |
+
+GTE's completed comparison used two warm-ups and three Phlegm samples per case on the
+Strix Point Windows stack. All three arms used Arbiter measure reservations. The
+candidate started five seconds after the first control worker exited. The final
+control ran under a separate reservation after the benchmark script changed during
+the run. It used identical fixtures and flags. The controls differed by at most
+2.5%, within the 5% stability gate.
+
+| Tokens | Batch | LayerNorm / device QKV / LayerNorm (ms) | Latency reduction |
+|---:|---:|---:|---:|
+| 4,096 | 1 | 1,301 / 1,176 / 1,311 | 10.0% |
+| 4,096 | 4 | 5,173 / 4,702 / 5,270 | 9.9% |
+| 8,192 | 1 | 1,433 / 1,182 / 1,457 | 18.2% |
+| 8,192 | 4 | 5,664 / 4,702 / 5,805 | 18.0% |
+
+At 8,192 tokens and batch one, median host costs in milliseconds were 18.82 input
+preparation, 0.42 rotary table staging, 2.26 projection synchronization, 0.11
+attention binding and length setup, and 0.013 pooling. Attention took 670 ms,
+projections 343 ms, QKV preparation 81 ms, and LayerNorm 59 ms on the NPU,
+including each stage's configure calls. Projections delivered about 5.4 TFLOPS
+of logical GEMM work, near the 4–6 TFLOPS measured range for the BFP16-emulated
+path in xdna2-notes R-0012. Attention is the largest stage. On this capacity,
+its runtime valid length masks keys and leaves the scheduled matrix geometry fixed.
+
+| Artifact under `.plans/bert/fused/long-qkv/gte-8192-phlegm.7o2ygo/` | SHA-256 |
+|---|---|
+| `run-before.json` | `2dc6c4ee30b799ecbeee0bdc7a7cbea841f72607162328be7c62026fb501cdf2` |
+| `run-gated.json` | `5ebe593a201dd3cdc4b0e7607e1fdd69c1c73a95893e699848d7a1949832df7b` |
+| `run-after.json` | `602b7ac4a585b85116f45f7fe9d4bd35b12e564a81c3ab00d24162a289e0124b` |
+
+### Nomic 8,192-token two-context comparison
+
+Phlegm measured two warm-ups and three samples per case with five seconds
+between worker processes. The LayerNorm-only controls differed by at most
+0.7%. The two-context candidate kept device QKV preparation and the output
+projection layout used by GTE.
+
+| Tokens | Batch | LayerNorm / device QKV / LayerNorm (ms) | Latency reduction |
+|---:|---:|---:|---:|
+| 4,096 | 1 | 1,327 / 1,179 / 1,319 | 10.9% |
+| 4,096 | 4 | 5,237 / 4,729 / 5,266 | 10.0% |
+| 8,192 | 1 | 1,420 / 1,191 / 1,428 | 16.4% |
+| 8,192 | 4 | 5,690 / 4,741 / 5,723 | 16.9% |
+
+At 8,192 tokens and batch one, NPU attention took 672 ms, projections took
+344 ms, QKV preparation took 84 ms, and LayerNorm took 60 ms. Host costs were
+13.47 ms input preparation, 4.65 ms dynamic rotary table generation and staging,
+3.66 ms pooling, 2.59 ms projection synchronization and 0.15 ms attention
+binding. The LayerNorm-only route spent 222–231 ms in host attention I/O and
+about 30 ms in host rotary work.
+
+| Artifact under `.plans/bert/fused/long-qkv/nomic-8192-phlegm.7VNwIB/` | SHA-256 |
+|---|---|
+| `run-before.json` | `94ff86a1001a09a19009d9898405c3f83ccfd4c15c3a60f7610c9bdb178716a9` |
+| `run-gated.json` | `8600ada83b5caa28072ab2cdee96ac0c18fdd4b901e80d5101a40cab17cee4ee` |
+| `run-after.json` | `537c17eee91351f4a91ee0514cbe7a0998d0d767929f76cdeea8c9f94f779332` |
+
+### Nomic 2,048-token single-context comparison
+
+Phlegm ran three warm-ups and five measured requests per case with a matched
+LayerNorm-only ELF and a five-second interval between workers. Batch-four controls
+differed by at most 3.3%. The first batch-one controls differed by 6.2% and 6.7%,
+above the 5% stability gate. A batch-one repeat used five warm-ups and five
+measured requests per case. Its controls differed by less than 0.9%.
+
+| Tokens | Batch | LayerNorm / device QKV / LayerNorm (ms) | Latency reduction |
+|---:|---:|---:|---:|
+| 1,024 | 1 | 261 / 240 / 263 | 8.2% |
+| 1,024 | 4 | 833 / 755 / 860 | 10.8% |
+| 2,048 | 1 | 286 / 243 / 288 | 15.4% |
+| 2,048 | 4 | 952 / 757 / 966 | 21.1% |
+
+At 2,048 tokens and batch one, projections took 111 ms, attention 74 ms, QKV
+preparation 22 ms and LayerNorm 27 ms. Host costs were 3.49 ms input preparation,
+1.24 ms pooling, 0.61 ms projection synchronization, 0.10 ms rotary table staging
+and 0.05 ms attention binding. At batch four, the candidate spent 331 ms in projections, 260 ms
+in attention, 81 ms in QKV preparation, and 55 ms in LayerNorm. Host costs were
+13.31 ms input preparation, 3.55 ms pooling, 2.20 ms projection synchronization,
+0.26 ms attention binding and 0.22 ms rotary table staging.
+
+| Artifact under `.plans/bert/fused/long-qkv/` | SHA-256 |
+|---|---|
+| `nomic-2048-phlegm.kXsgYg/run-before.json` | `4d921d2e4481d9c88bf43c912ee3346c7670c81f1c3b38690e1bae7c59a1818d` |
+| `nomic-2048-phlegm.kXsgYg/run-qkv.json` | `fe69f11a54f8c42e8a6344eaca3a0b24d41ae2e4331be58308be46229bf68aee` |
+| `nomic-2048-phlegm.kXsgYg/run-after.json` | `f6504364bed6fdc995f537c847a0ce67b9f09ad1561545dfb33a22fdfb30dc25` |
+| `nomic-2048-phlegm.L5eW2o/run-before.json` | `784f925695259c78e351d6dec196e1ca7fef3e43bbbafb7fcd3e6db905807a24` |
+| `nomic-2048-phlegm.L5eW2o/run-qkv.json` | `9d8d4df3277e6e150c8fd6ed27a9baf5cb1e3937566e253e625fd62a0e098bd8` |
+| `nomic-2048-phlegm.L5eW2o/run-after.json` | `6655eaeb181ffef308e845ffb6223020f130225185d707f47333b7bd05c3370f` |
+
+### Dedicated 4,096-token tier
+
+The 4,096-token experiment uses the projection ELF and a separate 12-head, width-64
+attention context. It halves the projection, QKV preparation and LayerNorm row
+counts and schedules both attention axes at 4,096. Inputs above 4,096 still use the
+8,192 tier.
+
+GTE passed publisher checks at 2,048, 2,049, 4,095 and 4,096 tokens. Its minimum
+dense cosine was 0.99906. The 4,096-token sparse result matched the 8,192-capacity
+route at cosine 0.99992. Nomic passed the same four publisher checks with dynamic
+RoPE and a minimum cosine of 0.99654. Both mixed batches matched individual
+requests at cosine 0.99999999.
+
+Phlegm loaded the 4,096 tier alongside the short and 8,192 tiers for both models.
+Each returned the same 4,096-token embedding before and after requests at 8,192
+and 4,097 tokens. The checks also covered 256 dimensions, GTE sparse output,
+Nomic at 2,048, and HTTP 400 at 8,193. The first stand-alone Nomic quality run
+timed out in GEMM on its first candidate request. The test passed on a retry with
+five seconds between successive workers. The Phlegm comparisons used the same
+4,096-token fixtures on the 8,192 and 4,096 routes. Nomic control drift was at most
+1.6%. GTE's final control timed out at LayerNorm on the 8,192 route. It completed
+under a separate reservation with the same fixtures and flags. Its controls differed
+by at most 1.1%.
+
+| Model | Batch | 8,192 capacity / 4,096 capacity / 8,192 capacity (ms) | Latency reduction |
+|---|---:|---:|---:|
+| Nomic | 1 | 1,185 / 494 / 1,167 | 58.0% |
+| Nomic | 4 | 4,741 / 1,957 / 4,743 | 58.7% |
+| GTE | 1 | 1,178 / 485 / 1,165 | 58.6% |
+| GTE | 4 | 4,699 / 1,971 / 4,668 | 57.9% |
+
+At batch one the dedicated capacity spent 211 ms on attention, 190 ms on projections,
+40 ms on QKV and 37 ms on LayerNorm. Host costs were 6.99 ms input preparation,
+2.47 ms rotary generation and staging, 1.69 ms pooling, 1.32 ms synchronization
+and 0.07 ms attention binding for Nomic. At batch one GTE spent 207 ms
+on attention, 188 ms on projections, 38 ms on QKV and 36 ms on LayerNorm.
+Host costs were 9.42 ms input preparation, 1.37 ms projection synchronization,
+0.17 ms rotary staging, 0.08 ms attention binding and 0.01 ms pooling.
+
+| Artifact under `.plans/bert/` | SHA-256 |
+|---|---|
+| `attention-tracked-4096/final.xclbin` | `989adca1e5775e15c0423f46495ebc4f65dbe64408b1c52bf44124a2ea23763d` |
+| `fused/long-qkv/gelu-4096/projection-elf/full.elf` | `ef550ceff9798e21af4bc69d7b1d429ca463839f5e5bea2b5882684413cc732c` |
+| `fused/long-qkv/gte-4096-full-quality.json` | `b40fab764a6f34ee3910dfbe937b0da63d82956000c5688bcde88cecc7d3f457` |
+| `fused/long-qkv/silu-4096/projection-elf/full.elf` | `d8aaa98c268910e31d2f8c27d3f59c4071842c755115bbe5fe3b94082b0a54f3` |
+| `fused/long-qkv/nomic-4096-full-quality.json` | `764093e67e201efd283cdedd9255212b5e03dd56ebee0e7514381084396d5272` |
+| `fused/long-qkv/phlegm-qkv-4096.jsonl` | `c6e8dd4b0bc76ec0c86049c8189ab823760b5cb4c981b9ddab34180108af0a67` |
+| `fused/long-qkv/nomic-4096-phlegm.lWV5nE/run-before.json` | `1d4ec4a19427173ee1fe0b4a1d2e9b26cb068c4bd93a81422e4bbe9e0ebbdb29` |
+| `fused/long-qkv/nomic-4096-phlegm.lWV5nE/run-gated.json` | `12ce2945d62e1b6fb79366becf5e1bff844fb05ca7a1fd662308b055035ca12b` |
+| `fused/long-qkv/nomic-4096-phlegm.lWV5nE/run-after.json` | `c816d9d3d153fda0914490e6c7d2f7b356c55b7a93f5ba958286f18a1b4d0694` |
+| `fused/long-qkv/gte-4096-phlegm.9OPcvw/run-before.json` | `c526f0e2029c86a5478df499c2c9403de0f7c03ed29c49bed1a26354f43e3b74` |
+| `fused/long-qkv/gte-4096-phlegm.9OPcvw/run-gated.json` | `c9dd099a9a9fa34c5caa761f5dd2afb80fb8865c3eecc9bcd1e7bc4dcb93062d` |
+| `fused/long-qkv/gte-4096-phlegm.9OPcvw/run-after.json` | `4b8c18fba4a1e11a6995fc515c1760c5e896a28d7d8811b6ae56af1676fbc8b2` |
+
+### Restart reliability
+
+The resident worker completed 24 consecutive process lifetimes, alternating
+between the 8,192 and 4,096 GTE routes without a teardown interval. Twelve
+workers exited on stdin EOF and twelve were terminated after their last reply,
+matching the Windows Phlegm worker shutdown. All 48 requests completed and the
+embedding matched bit for bit across process lifetimes on each route.
+Nomic also completed 12 successive worker lifetimes with forced shutdowns,
+alternating the same capacities. All 24 requests returned repeatable embeddings.
+
+The direct test did not reproduce the Phlegm timing runs' XRT state 8 failures.
+The same Phlegm fixtures then passed six consecutive worker lifetimes with no
+teardown interval, alternating 8,192 and 4,096 capacity. Each lifetime ran two
+warm-ups and three samples at batches one and four, for 60 requests in total.
+Five seconds between workers helped several earlier runs, and GTE's final
+4,096 control timed out once with that interval. The successful repeats
+establish that the delay is unnecessary in those runs. They leave the earlier
+timeouts unexplained.
+
+The Windows System log recorded PCI event 3 (record 227789) at 13:07:48 local
+time during GTE's unsuccessful final control. The candidate report was saved
+at 13:07:35 and Phlegm logged its control error by 13:07:56. The device
+`\Device\NTPNP_PCI0033`, transaction marker `TxnOp=ffffffff` and four zero
+fatal-error fields match the Windows NPU lost-command signature in xdna2-notes
+F-0108. The trigger remains unknown. The clean restart tests and routed
+benchmarks cover the normal worker path with no added teardown delay.
+
+| Artifact under `.plans/bert/fused/long-qkv/` | SHA-256 |
+|---|---|
+| `restart-gte-4096-8192-eof.jsonl` | `86ba8754196a0392f571c0c8cf9aa43f7969b2427efca9e036c7da102546efb1` |
+| `restart-gte-4096-8192-kill.jsonl` | `5bad061fa3a978ad62accc7a777e81162fec7f52dd1c3343a9e1f365a33f929f` |
+| `restart-nomic-4096-8192-kill.jsonl` | `d56187523c8439848bdef63388415d6ea82c2e8d067a39944c6d37d683b0dc0a` |
+| `gte-phlegm-restarts.CKqVYP/1-4096.json` | `52e26fd125310cb1df937ec5fdb83445d5ed70b9ad9a26dc92817d42bf397d98` |
+| `gte-phlegm-restarts.CKqVYP/1-8192.json` | `666e5a408fddc1e17f4a5e1821049b5420c17b3b9dcaabad20761e9c58ae4499` |
+| `gte-phlegm-restarts.CKqVYP/2-4096.json` | `5296eb6905a119524a9c7bccf1248661e867a4aa1c4128f46d0c8f0c32c9eb29` |
+| `gte-phlegm-restarts.CKqVYP/2-8192.json` | `f0f15bd17de00f6b80256ccae00a934ba3abcc3108896d7513491ed903a909f3` |
+| `gte-phlegm-restarts.CKqVYP/3-4096.json` | `79994499e8e43a7b63cfe566b3d41d4ab1c6f1b2820a38b98ab98c94479a9ec3` |
+| `gte-phlegm-restarts.CKqVYP/3-8192.json` | `854dc237b7e479ebccd66e3a0989e438644dee77776c78bccfa5f45a6bcd9812` |
+
+### Phlegm sweep with all selected tiers resident
+
+Phlegm benchmarked both Q8_0 GGUFs with the same set of resident tiers used
+for HTTP serving. Each case used two warm-ups and three measured requests
+under Arbiter measure on the Ryzen AI 9 HX PRO 370, Windows build 26200,
+NPU driver 32.0.20102.3930, Balanced power profile. Timings include the Phlegm
+worker path and IPC. Each recorded profile selected the expected capacity.
+
+| Input tokens | GTE capacity | GTE batch one / four (ms) | Nomic capacity | Nomic batch one / four (ms) |
+|---:|---:|---:|---:|---:|
+| 64 | 128 | 9.47 / 19.76 | 128 | 11.31 / 19.44 |
+| 128 | 128 | 10.97 / 36.54 | 128 | 10.51 / 35.77 |
+| 512 | 512 | 50.56 / 190.62 | 512 | 50.78 / 187.58 |
+| 1,024 | 1,024 | 119.43 / 456.20 | 2,048 | 243.63 / 779.81 |
+| 2,048 | 2,048 | 311.58 / 1,226.88 | 2,048 | 246.27 / 797.17 |
+| 4,096 | 4,096 | 532.45 / 2,093.64 | 4,096 | 507.89 / 2,034.95 |
+| 8,192 | 8,192 | 1,268.76 / 4,984.39 | 8,192 | 1,223.59 / 4,858.45 |
+
+At 8,192 tokens, GTE processed 6,457 and 6,574 tokens/s at batches one and four.
+Nomic processed 6,695 and 6,745 tokens/s. Requests between capacities still
+pay the larger tier's compiled projection and attention geometry. In particular,
+the 8,192 tier handles inputs from 4,097 to 8,192.
+
+Phlegm HTTP verified Nomic's five Matryoshka widths at exactly 8,192 tokens.
+The minimum cosine against the centered, normalized prefix was 0.999991.
+All four task prompts produced distinct embeddings on the full tier. GTE
+returned widths 128, 129, 256, 512, 767 and 768 at 8,192 tokens, with a
+minimum prefix cosine of 0.99999999 and identical sparse scores at every width.
+Both servers returned HTTP 400 at 8,193 and preserved their short and 4,096-token
+outputs across tier changes.
+
+| Artifact under `.plans/bert/fused/long-qkv/` | SHA-256 |
+|---|---|
+| `gte-routed-phlegm.ktmPgV/run.json` | `d0a174d7978655fb59cf97e95259c5418453f082e6b22ff621bcb2252bc59c0f` |
+| `nomic-routed-phlegm.xlabzp/run.json` | `371406ba35fec1dfa019118f8d49aee7dbbb25c1616495097e02e9ca9b277dcd` |
+| `phlegm-final-features.jsonl` | `453b508f78796d91728ea02c76036daef4b7be8ee9f9870cf6d00c6da40f29cc` |
+
+The Phlegm binary SHA-256 was
+`b67fedda16489f27faaebb623788890cc5904f4a2a678d5ef112c3be8f513818`.
+The NPUE worker SHA-256 was
+`fac42430fddc01a9c669ea87ae31399b2bc245b0bf1446ed835a9df83cb0ca4e`.
 
 ## Cold packing from GGUF
 

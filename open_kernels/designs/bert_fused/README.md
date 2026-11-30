@@ -48,11 +48,15 @@ python open_kernels/designs/bert_fused/check.py --packed PACKED --cases cases.np
 
 The embedding worker selects this route when its design folder has `bert_fused/design.json`.
 `utilities/bert-embeddings/pack_gguf.py` then writes one `.npue` with the weight stream, the embedding
-tables and the vocabulary. Phlegm needs no option beyond `--embed-design DESIGN`. BGE-small uses the
-512-token graph as its full design and the 256-token graph as its short tier (`--embed-short-design`);
+tables and the vocabulary. Packs from a little-endian Q8_0 word table store its original 34-byte
+blocks in `embeddings.word.q8_0`. The worker widens each requested row before adding position and token
+type embeddings. It also reads existing FP32 tables. Phlegm needs no option beyond
+`--embed-design DESIGN`. BGE-small uses the 512-token graph as its full design and the 256-token
+graph as its short tier (`--embed-short-design`);
 both read one pack. Nomic and GTE use the 128-token graph as the short tier and the slot graphs as mid
-tiers (`--embed-mid-design A;B;C`): GTE to 16 slots, Nomic to 4 slots and then the 2,048-token GEMM
-design. The fused tiers share one pack.
+tiers (`--embed-mid-design A;B;C`): GTE to 16 slots, Nomic to 4 slots and then the one-context
+2,048-token GEMM design. At 8,192 tokens both models use the GEMM route with separate projection and
+attention contexts. The fused tiers share one pack.
 For GTE, `pack_gguf.py` gets the XLM-R tokenizer table from the packer tool (`pack-npue xlmr-table`).
 
 ## Dataflow
@@ -242,6 +246,9 @@ broadcast buffers 16,384, tables 4,788). The two-slot graph: program 14,304 byte
 - Column equalization and calibrated bias correction of the int8 weights: no gain in the numerical model.
 - A clipped least-squares row scale for Nomic: its rows peak at 3.4 standard deviations and use the full
   code range, so the relative error stayed 0.77% and the cosine did not change.
+- Shortening the B stream from 4,096 to 3,456 bytes in GTE's four-slot graph saved 106 MB of DMA
+  reads per dispatch and gave identical responses. Median NPU time stayed within 0.3% of the
+  baseline across the three batch sizes. See the BERT production audit.
 
 ## Open
 
@@ -253,4 +260,4 @@ broadcast buffers 16,384, tables 4,788). The two-slot graph: program 14,304 byte
 - Weight rounding that uses calibration activations, for the models that are sensitive to int8 rows.
 - The stream holds 640 unused bytes a weight packet, and the K/V come back to all cores (2.4 MB a
   dispatch for MiniLM).
-- Pooling on the cores, and int8 embedding tables on the host (the fp32 word table is 47 MB).
+- Pooling on the cores.

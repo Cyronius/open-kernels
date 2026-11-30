@@ -27,8 +27,14 @@ public:
     xrt::device device{0u};
     xrt::elf elf;
     xrt::hw_context context;
+    const unsigned norm_cores;
+    const bool prepare_qkv;
+    const bool norm_by_batch;
 
-    explicit ElfContext(const std::string& path) : elf(path), context(device, elf) {}
+    explicit ElfContext(const std::string& path, unsigned cores = 0, bool qkv = false,
+                        bool batch_norm_configs = false)
+        : elf(path), context(device, elf), norm_cores(cores), prepare_qkv(qkv),
+          norm_by_batch(batch_norm_configs) {}
 
     xrt::ext::kernel& kernel(const std::string& name) {
         std::lock_guard<std::mutex> lock(mu);
