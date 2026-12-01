@@ -33,6 +33,7 @@
 #include <initializer_list>
 #include <map>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -4562,11 +4563,9 @@ private:
     // A stream's usual launch time in microseconds, by its instruction buffer.
     std::vector<std::pair<const void*, float>> usual_us_;
 
-    // `key` names the stream (its usual duration is kept by it). `team`: while the machine is quiet the host's
-    // team of threads polls along from team_lead_us before the launch is due, so that the loops that follow the
-    // launch start on cores that are awake (prefill blocks; see team_lead_us). `steady` false: the stream's
-    // launches differ in length (the expert legs, whose slots empty through a visit), so there is no nap and the
-    // thread, and the team with it, polls from the start.
+    // `key` identifies the stream for the usual launch duration. `team` allows waking host workers early on a
+    // quiet machine. A positive `team_threads` selects the small decode team. With `steady` false the stream's
+    // launches differ in length (expert legs), so polling starts without a nap.
     void poll_for(const xrt::run& run, const void* key, std::chrono::steady_clock::time_point started,
                   bool team = false, bool steady = true, int team_threads = 0) {
         auto entry = std::find_if(usual_us_.begin(), usual_us_.end(), [key](const auto& e) { return e.first == key; });
@@ -4578,17 +4577,18 @@ private:
             return std::chrono::duration<float, std::micro>(std::chrono::steady_clock::now() - started).count();
         };
         const float margin = static_cast<float>(poll_us_);
+        float lead = margin;
 #ifdef _OPENMP
-        // `team_threads`: a decode launch wakes only the threads that a decode row's host stages use, two
-        // margins before it is due.
+        // By default only the small team wakes early, two margins before a decode launch is due.
+        // An explicit zero also disables the small team for comparisons.
+        const float team_lead = team_threads > 0 && team_lead_us != 0.0f ? 2 * margin : team_lead_us.value_or(0.0f);
         const int threads = team_threads > 0 ? std::min(team_threads, omp_get_max_threads()) : omp_get_max_threads();
-        team = team && team_lead_us > 0 && host_quiet.load(std::memory_order_relaxed) && !omp_in_parallel() &&
+        team = team && team_lead > 0 && host_quiet.load(std::memory_order_relaxed) && !omp_in_parallel() &&
                threads > 1;
+        if (team) lead = std::max(margin, team_lead);
 #else
-        const int threads = 1;
         team = false;
 #endif
-        const float lead = team ? std::max(margin, team_threads > 0 ? 2 * margin : team_lead_us) : margin;
         if (steady) {
             const float nap = entry->second - lead - elapsed();
             if (nap > 50.0f) std::this_thread::sleep_for(std::chrono::microseconds(static_cast<long>(nap)));
@@ -4639,19 +4639,12 @@ private:
 #endif
     }
 
-    // A prefill launch is followed by loops over its rows on every thread, and with OMP_WAIT_POLICY=PASSIVE (what
-    // Phlegm sets) the team sleeps through the launch: its cores then leave an idle state first (up to 350 us for
-    // the deepest one of a Ryzen AI Max) and the loops start late. While the machine is quiet (host_quiet, the
-    // look that binds the team) the team is woken this long before a launch is due, or for the whole wait of a
-    // launch of no steady length, and polls along until it lands. On a quiet machine OMP_WAIT_POLICY=ACTIVE, which
-    // keeps the team awake everywhere and all the time, took a 1K prefill from 2,584 to 2,390 ms. The region that
-    // keeps the team awake ends only when every thread has run, so with the machine oversubscribed it stalls the
-    // launch thread (a 1K prefill 30 s against 9.5): hence only while quiet. A launch through dispatch() (decode,
-    // verify) wakes three threads the same way, 200 us before it is due.
-    // Test-only: INKLING2_TEST_TEAM_LEAD_US=<microseconds> sets the lead, 0 leaves the team asleep.
-    static inline const float team_lead_us = [] {
+    // Waking the full team through the OpenMP region lengthened both quiet dev-21 prefill comparisons.
+    // INKLING2_TEST_TEAM_LEAD_US=<microseconds> restores the experiment. Zero disables all team wake-ups.
+    static inline const std::optional<float> team_lead_us = []() -> std::optional<float> {
         const char* text = std::getenv("INKLING2_TEST_TEAM_LEAD_US");
-        return text ? std::max(0.0f, static_cast<float>(std::atof(text))) : 400.0f;
+        if (!text) return std::nullopt;
+        return std::max(0.0f, static_cast<float>(std::atof(text)));
     }();
     // How long a launch of no steady length is polled before the blocking wait.
     static constexpr float unsteady_poll_us = 3000.0f;

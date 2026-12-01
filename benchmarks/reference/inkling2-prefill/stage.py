@@ -153,7 +153,26 @@ def instrument_npu(src):
                      '            if (poll_us_) poll_for(run, flying_key, flying_started, true);\n'
                      '            const auto landed_state = run.wait(timeout_);\n'
                      '            perf::add(perf::attention_blocks_wait, landed_start);')
+        npu = change(npu, '            flying_output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, Near::output_values * sizeof(float), 0);',
+                     '            perf::Measure readback{perf::attention_blocks_readback};\n'
+                     '            flying_output.sync(XCL_BO_SYNC_BO_FROM_DEVICE, Near::output_values * sizeof(float), 0);')
+        npu = insert(npu, '        const auto finish = [&](const float* tile, std::unique_ptr<Block> block) {',
+                     '            const auto merge_start = perf::Clock::now();')
+        npu = change(npu, '            done(block->index, std::move(block->out));',
+                     '            perf::add(perf::attention_blocks_merge, merge_start);\n'
+                     '            done(block->index, std::move(block->out));')
     if 'std::vector<float> project_near(' in npu:
+        npu = insert(npu, '    void pack_query(const Inkling2AttentionView& view, size_t skipped = 0) {',
+                     '        perf::Measure pack{perf::attention_near_query_pack};')
+        npu = change(npu, '        query.sync(XCL_BO_SYNC_BO_TO_DEVICE, query_bytes, 0);',
+                     '        perf::Measure sync{perf::attention_near_query_sync};\n'
+                     '        query.sync(XCL_BO_SYNC_BO_TO_DEVICE, query_bytes, 0);')
+        npu = insert(npu, '    void pack_kv(const Inkling2AttentionView& view, long kbase, long low, bool reuse, size_t count = 0) {',
+                     '        const auto pack_start = perf::Clock::now();')
+        npu = change(npu, '        kv.sync(XCL_BO_SYNC_BO_TO_DEVICE, 2 * kv_heads * chunks * key_bytes, 0);',
+                     '        perf::add(perf::attention_near_kv_pack, pack_start);\n'
+                     '        perf::Measure sync{perf::attention_near_kv_sync};\n'
+                     '        kv.sync(XCL_BO_SYNC_BO_TO_DEVICE, 2 * kv_heads * chunks * key_bytes, 0);')
         anchor = '        const auto& strips = attention.layer_strips(device_, view);'
         npu = change(npu, anchor, '        auto near_stage = perf::Clock::now();\n' + anchor)
         anchor = '            const auto* state = dispatch(attention.kernel, stream.insts,'

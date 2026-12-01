@@ -6508,11 +6508,11 @@ The host's team is bound to cores while the machine is quiet (`place_host_thread
 first on a core of its own, both hardware threads, when the other work on the machine (the processors' busy time
 less the process's own, looked at once a second at the start of a visit) is under a quarter of the cores, and
 released to the scheduler above that. `INKLING2_TEST_NO_THREAD_SPREAD=1` never binds;
-`INKLING2_TEST_THREAD_SPREAD=1` always does. While the team is bound, a prefill launch's wait also keeps it awake:
-the team polls along with the launching thread from 400 us before a dense or near-attention launch is due, and
-for the whole wait of an expert leg, so that the loops over the launch's rows start on cores that have not gone
-idle; a decode or verify launch wakes the three threads that a decode row's host stages use, 200 us before it is
-due (`poll_for`; `INKLING2_TEST_TEAM_LEAD_US=0` leaves the team asleep).
+`INKLING2_TEST_THREAD_SPREAD=1` always does. While the machine is quiet, synchronous dispatches wake the three
+threads used by a decode row's host stages, two polling margins before completion is due (200 us with the
+Linux default). The full prefill team sleeps through launches by default. `INKLING2_TEST_TEAM_LEAD_US=400`
+restores full-team polling from 400 us before a steady launch or from the start of an expert wait. Setting it to
+zero disables all team wake-ups.
 
 A launch is met awake (`INKLING2_POLL_US`, 100 us on Linux): the thread naps until the stream's usual length less
 the margin and then polls the command's state, for up to four margins past the usual length before it falls back

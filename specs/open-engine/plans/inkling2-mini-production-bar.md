@@ -7449,6 +7449,134 @@ new. With the machine busy (load average 8-13) forcing it on measured the same a
 a decode row's looped controllers and bias lines run on three threads between launches. The quiet measurement of
 both is still to come.
 
+**Quiet `dev-21`, 2026-11-29 at 19:36.** Phlegm `a77637f` pins engine `cbade8b`, with `bundle-l1` on the Strix Halo
+NPU (Linux 7.2.15-1-omarchy, firmware 1.1.2.65, XRT 2.27, performance mode, 16 host threads). The GPU stayed
+reserved and read 0% at the checkpoints. Other CPU work was 0.32 cores immediately before the benchmark and 0.37
+before the warm controls. XRT reported no active hardware contexts before the run. The development benchmark used
+layer-major fast prefill and NPU decode, batch 1, one warmup and three measured 128-output-token samples per length.
+
+| Input tokens | Prefill tok/s (min-max) | Decode tok/s (min-max) | First token ms |
+| ---: | ---: | ---: | ---: |
+| 512 | 348.5 (346.8-350.0) | 11.36 (11.32-11.37) | 1,469 |
+| 1,024 | 432.3 (432.2-437.5) | 11.05 (11.04-11.05) | 2,369 |
+| 2,048 | 480.5 (480.1-485.2) | 10.79 (10.78-10.80) | 4,262 |
+| 4,096 | 494.0 (492.9-494.4) | 10.60 (10.60-10.61) | 8,292 |
+
+At 1K this is 91.6% of Artlite's reported prefill and 96.1% of its decode speed. Gains over `dev-19` at 1K were
+1.9% and 0.3%. `phlegm serve` passed nine of nine cases, including streamed output, tools, vision and reasoning.
+The application report is `.plans/inkling2-dev21/q21.8MPgVIlU/dev-21.json` (SHA-256
+`10b8228d3fab2d9f3777825265f86553f19888818add67b13f1db3233400b4f6`). `phase.log` in the same directory records
+the smoke, load checkpoints and warm comparisons (SHA-256 `890124c70a91e050e726ba0b26ae0b2103e0b70e9800257788dcb09da3b223`).
+
+| Warm 1K profile, two rounds | Prefill ms | Decode ms/token |
+| --- | ---: | ---: |
+| `dev-19` bridge and `bundle-k1` | 2,334 / 2,335 | 89.3 / 89.4 |
+| Rebuilt current bridge and `bundle-l1` | 2,397 / 2,343 | 88.3 / 88.9 |
+| Current, all team wake-ups disabled | 2,267 / 2,263 | 89.4 / 89.4 |
+| Current, threads unbound | 2,352 / 2,333 | 89.6 / 89.0 |
+| Current, `OMP_WAIT_POLICY=ACTIVE` reference | 2,181 / 2,133 | 88.4 / 88.2 |
+
+All arms produced bit-identical prefill logits and 24 decode rows. The polling estimate recovered dense output
+time (121 to 88–90 ms per prompt). Disabling team wake-ups reduced prefill by 80–130 ms, including 15–16 ms in
+near attention, and added 0.5–1.1 ms per decode token. The active-wait arm reached the 1K prefill target in one of
+two samples and keeps every worker awake across idle periods. The follow-up tests a default that wakes only the
+small team for decode-style dispatches. Near-attention timers now cover Q and K/V packing, their uploads,
+readback and merge. The first 512- and 1,024-token traces exercised the counters with the GPU at 99–100%. At 1K,
+packing took 51 ms for Q and 49 ms for K/V, input sync 36 ms combined, overlapped readback 50 ms and merge 93 ms.
+These times include overlap with the device and describe the loaded run.
+
+**Repeat acceptance and quality, `cbade8b` and `bundle-l1`.** Partial accept at prefixes 5, 1,021 and 3,000
+passed 30 of 30 exact cases with the merge off. With the merge on, changed-suffix state and logits matched the
+verify trial in 15 of 15 cases. Plain decode and verify agreed on 56 of 60 top tokens, with maximum KL 0.04785.
+Against the saved llama.cpp F16 logits, 1,024-token prefill KL was 0.01866 and mean KL over 64 decode rows was
+0.01204, with 62 of 65 top tokens matching across both. The `dev-21` results repeat the `bundle-k1` quality scores.
+Captures are in `.plans/inkling2-dev21/verify.iGMba1MY/`, with the partial-accept JSONL files keyed by merge policy.
+
+**Prefill wake-up policy follow-up, 2026-11-30.** The candidate leaves the full prefill team asleep while keeping
+the three-thread wake-up for synchronous dispatches. On `bundle-l1`, the candidate and `cbade8b` produced the same
+prefill logits and all 24 decode rows at each of 512, 1,024 and 8,193 tokens. The 8,193-token case crosses the
+boundary after two 4,096-token chunks. Hashes are under `.plans/inkling2-dev21/gate22.KkIhwh3S/logit-hashes.json`
+(SHA-256 `2f17af324b7833680900f5ae890425db4c5c9ec1f5408202ceb73941db34a419`). Partial accept passed the same 30
+exact cases with the merge off and 15 verify-trial cases with the merge on. The isolated Phlegm `11c0ef0` build
+with the matching engine and bridge passed nine of nine `serve` cases (`.plans/inkling2-dev21/serve22.sGRZfxuA/`).
+The first dev-22 timing attempt expired with other CPU work above 1.5 cores. The second expired with 2–5% GPU
+activity and a startup check that required 0%.
+
+**`dev-22` and the same-build control, 2026-11-30 at 19:00.** The isolated Phlegm build and `bundle-l1` ran
+with the GPU reserved and 0% at the checkpoints, in NPU performance mode. The benchmark used one warmup and three
+128-output-token samples per case. Both arms used the same bridge (`8f65b1e3fc56b28f` engine tree) and 16 host
+threads. The control restored the previous policy with `INKLING2_TEST_TEAM_LEAD_US=400`.
+
+| Input tokens | Prefill tok/s, full team | Prefill tok/s, dev-22 (min-max) | Decode tok/s, dev-22 |
+| ---: | ---: | ---: | ---: |
+| 512 | 352.1 | 350.5 (350.3–352.4) | 11.37 |
+| 1,024 | 435.5 | 438.9 (436.9–439.0) | 11.05 |
+| 2,048 | 480.1 | 481.0 (478.7–482.1) | 10.82 |
+| 4,096 | 491.6 | 488.9 (487.9–490.7) | 10.62 |
+
+At 1K `dev-22` reached 93.0% of Artlite's reported 472 tok/s, up 1.5% from `dev-21` and 0.8% from the same-build
+control. It ran 0.6% slower at 4K than in the same-build control. The direct comparison overlapped at 1K, where the
+full-team arm ranged from 435.1 to 442.6 tok/s. Of 498 per-second host load readings, 496 were below 1.5 other
+CPU cores. The repeated native logits check passed. Captures are in `.plans/inkling2-dev21/q22.HIzcTO2L/`.
+`dev-22.json` SHA-256 is `ad8da1207cb9f420ca7457301beacdef1c17050de61bb209976c76d7c7e4e781` and `full-team.json`
+SHA-256 is `52fe92304d36023add7bc947f18a8cb72614f5ce1d0789c610bca042d0716f9d`.
+
+**Direct output for overlapped sliding attention, 2026-11-30.** The isolated prototype folds the sink merge and
+normalization into one threaded pass, writing into the chunk's final attention buffer. The one-segment result
+keeps the same FP32 products, additions and division. Full-attention and other fallback blocks use the existing
+path. On the quiet GPU-reserved machine (`.plans/inkling2-dev21/q22.HIzcTO2L/near-ab/`, two warm reversed-order
+1K pairs, 16 threads, `bundle-l1`), the prototype took 2,317 and 2,311 ms versus 2,318 and 2,334 ms for control.
+The prefill logits and 24 decode rows matched bit for bit in both pairs. The attention-block stage fell from
+371–372 to 348 ms and its merge from 47–55 to 18–19 ms, while the overlapped launch waits rose by 41–44 ms.
+Some of the work removed was hidden behind the device. Private memory after prefill fell by about 40 MiB.
+The prototype stays in `.plans/` until a larger or more repeatable end-to-end gain justifies changing the
+projector's destination interface.
+
+**Remaining wake-ups and host thread count, 2026-11-30.** Two reversed-order warm 1K rounds on `bundle-l1`
+with the GPU reserved and reading 3% at every arm (`.plans/inkling2-dev21/q23.IThrV6hz/`). Some arms started
+with 2.7–4.3 other CPU cores. The second default and all-team-off arms started at 0.33 and 0.61 cores.
+
+| Host configuration | Prefill ms, round 1 | Prefill ms, round 2 |
+| --- | ---: | ---: |
+| 16 threads, dev-22 | 2,423 | 2,351 |
+| All team wake-ups disabled | 2,384 | 2,279 |
+| 12 threads | 2,485 | 2,489 |
+| 16 threads, `GOMP_SPINCOUNT=10000` | 2,320 | 2,429 |
+| 16 threads, `OMP_WAIT_POLICY=ACTIVE` | 2,253 | 2,294 |
+
+All prefill logits and 10 forced decode rows matched bit for bit. Removing all wake-ups saved 39 and 72 ms and
+retained the same expert flight time. Part of the change appeared in host work after attention, including
+residual mix, expert activation packing and accumulation. Dev-22 still woke three threads on standalone near
+attention, even though the following host loops use the full team. The follow-up isolated those synchronous
+dispatches. A 1K prompt needs 2,169 ms to match 472 tok/s, leaving 164 ms from the dev-22 median. In the quiet 1K
+profile the experts were in flight for about 1,063 ms.
+
+**Standalone prefill wake-up, 2026-12-01.** `dev-24` skipped the small team on standalone near and wide older-key
+prefill attention. Its same-build control restored dev-22 behavior. The GPU was reserved and read 0% before both
+benchmarks. Phlegm used 16 threads, NPU performance mode, one warmup and three measured samples per length.
+
+| Input tokens | Prefill tok/s, dev-22 policy | Prefill tok/s, dev-24 | Decode tok/s, dev-24 |
+| ---: | ---: | ---: | ---: |
+| 512 | 352.8 | 350.6 | 11.32 |
+| 1,024 | 441.6 | 442.0 | 11.06 |
+| 2,048 | 484.4 | 481.8 | 10.79 |
+| 4,096 | 494.7 | 493.7 | 10.60 |
+
+The 1K ranges overlap (440.5–441.9 tok/s for the control and 440.3–444.1 for the candidate). The 0.1% median
+gain at 1K and 0.5% loss at 2K leave dev-22 as the retained policy. The 1K test reached 93.7% of Artlite's
+reported 472 tok/s. The benchmark reports are in `.plans/inkling2-dev21/q24.YXUZa1IF/`.
+`dev-24.json` SHA-256 is `bf0cace343009e557ddc5f1768189fae5747245804ff7ef6fb79b813faf85527` and
+`prefill-row-team.json` SHA-256 is `6ad97abb3b7eba9dd18f66f8d03f5043525d9bfa9f2915ecd7fed20e429113bd`.
+The candidate again matched the prefill logits and 24 decode rows at all three prefixes and passed all nine
+`serve` smoke cases. The retained source matches the native dev-22 bridge's engine input byte for byte.
+
+**Expert conversion compiler probe, 2026-11-30.** For IQ4_NL only, the signed code fits after negating it for a
+negative scale. The prototype uses one signed-by-unsigned multiply with the scale factor in 0–255, after a
+masked negate of the code. That produces the same integer product as the existing multiply and two MACs.
+Peano scheduled 59 bundles per two sub-tiles versus 40 in `bundle-l1`'s source and flags. Four sub-tiles per
+iteration took 136 bundles. The mixed-signedness approach was dropped before packaging or NPU timing.
+Compiler reports and the experimental source are in `.plans/inkling2-dev21/iq4-factor/`.
+
 ## Rebuild the v11 kernel bundle
 
 From the repository root, use the IRON Python environment with Peano and the XRT packaging tools
