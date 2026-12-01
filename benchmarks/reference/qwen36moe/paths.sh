@@ -11,7 +11,7 @@ if [ -n "${WINDIR:-}" ]; then
   : "${QPY:=python}"
   qpath() { cygpath -w "$1"; }                       # a path as the native tools want it
 else
-  : "${QR:=$HOME/code/open-kernels}"
+  : "${QR:=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)}"
   : "${QPH:=$HOME/code/phlegm-wt/qwen36moe-bar}"
   : "${QW:=$HOME/models/qwen36moe}"
   : "${QCLI:=$QW/cli/open_qwen36_cli}"
@@ -31,6 +31,8 @@ else
   fi
   if [ -n "${QXRT:-}" ]; then
     export XILINX_XRT=$QXRT XRT_INCLUDE_DIR=$QXRT/include XRT_LIB_DIR=$QXRT/lib
+    # xrt-smi must come from the same XRT tree as the libraries below.
+    case "$PATH:" in "$QXRT/bin:"*) ;; *) [ ! -x "$QXRT/bin/xrt-smi" ] || export PATH="$QXRT/bin:$PATH" ;; esac
     case ":${LD_LIBRARY_PATH:-}:" in *":$QXRT/lib:"*) ;; *) export LD_LIBRARY_PATH=$QXRT/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} ;; esac
   fi
   qpath() { printf '%s' "$1"; }

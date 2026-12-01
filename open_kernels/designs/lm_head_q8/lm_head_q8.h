@@ -368,7 +368,7 @@ __attribute__((noinline)) inline void gemv_q8_tile2(const uint8_t *__restrict ti
 }
 #endif
 
-#if LMHEAD_Q6 && LMHEAD_ROWS == 2
+#if LMHEAD_Q6 && (LMHEAD_ROWS == 2 || LMHEAD_ROWS == 4)
 // The Q6 tile for two token rows (gemv_q8_tile2's form: A rows 0 and 1 hold the tokens), the verify pass's head.
 __attribute__((noinline)) inline void gemv_q6_tile2(const uint8_t *__restrict tile, const uint8_t *__restrict tab,
                                                     unsigned kt, bool first, float *__restrict y0,

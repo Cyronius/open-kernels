@@ -8,9 +8,20 @@ if [ -z "${WINDIR:-}" ]; then
   # Linux: arbiter run makes its own process group, so it waits, runs and releases in one call
   m=(); [ -n "${NPUQ_MEASURE:-}" ] && m=(--measure)
   exec arbiter run npu "${m[@]}" --label "${NPUQ_LABEL:-qwen36moe}" --eta "${NPUQ_ETA:-20m}" -- bash -c '
-    xrt-smi examine -r aie-partitions 2>&1 | grep -q "No hardware contexts" ||
-      echo "npuq $(date +%H:%M:%S): NPU contexts already open when the run started" >&2
-    exec "$@"' npuq "$@"
+    xrt_root=$1; shift
+    # Arbiter measurement can launch with a different PATH. Match xrt-smi to the chosen XRT.
+    if [ -n "$xrt_root" ] && [ -x "$xrt_root/bin/xrt-smi" ]; then
+      export PATH="$xrt_root/bin:$PATH"
+    fi
+    if partitions=$(xrt-smi examine -r aie-partitions 2>&1); then
+      case "$partitions" in
+        *"No hardware contexts"*) ;;
+        *) echo "npuq $(date +%H:%M:%S): NPU contexts already open when the run started" >&2 ;;
+      esac
+    else
+      echo "npuq $(date +%H:%M:%S): could not inspect NPU contexts: $partitions" >&2
+    fi
+    exec "$@"' npuq "${XILINX_XRT:-}" "$@"
 fi
 others() {
   # any process with an NPU hardware context, except Windows' own (their contexts sit idle on the NPU)

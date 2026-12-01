@@ -216,6 +216,19 @@
         "src/open_qwen36/gguf_pack_test.cpp": "aa207aa23e1d0b20a8f1a122542f6b12c5bce394ea6188fff1c4d557601c015c",
         "src/open_qwen36/manifest_test.cpp": "713adfa5a0e19523cd9557f02f8f82a5ac05afba06693183782e8e7b8aa729ae"
       }
+    },
+    {
+      "id": "qwen36moe-cheaper-speculative-cycle",
+      "origin": "open-kernels: exact four-row verify, row-range buffers, optional four-row Q6 verify tail, chained MTP with optional 32K draft vocabulary, and fixed-continuation checks (specs/open-engine/plans/qwen36moe-exact-four-row.md)",
+      "files": {
+        "src/open_qwen36/cli.cpp": "f402339e308f8442d4d18ff7c68d22037332ede6042eb5cfab79888ba0292a05",
+        "src/open_qwen36/core.cpp": "796be0bfcee1597ce602ae845ec5baaf4c4817bdb2bc1965447ca6eda457d003",
+        "src/open_qwen36/core.hpp": "8bf7c232edf463753a44a5d1bd78ed1693078cb39d5f2892c50aebbd3b8a992b",
+        "src/open_qwen36/manifest.cpp": "578ffec23dca816e200b1b5b8568dd3b1a83909ee3b3435570ab1f384e5e5b4d",
+        "src/open_qwen36/manifest.hpp": "e3e945a644529a29a02d28426fdd48d81f55598e4ad02d78d632f7649edfe851",
+        "src/open_qwen36/pools.cpp": "b68e467a4622049ca47254a3b5b58f85fabc01faa552868ea92c7c99b7232791",
+        "src/open_qwen36/pools.hpp": "35be7079d45c46172ac6ce0e3d5ee192b7e216b97724ca4656147062df5d91ce"
+      }
     }
   ]
 }

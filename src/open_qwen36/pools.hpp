@@ -134,6 +134,8 @@ void pack_pool(const Manifest& m, const LayerType& lt, const WeightFile& f, int 
 void pack_consts(const Manifest& m, const LayerType& lt, const WeightFile& f, int layer, uint8_t* dst);
 /// The lm_head pool (m.lmhead_pool_bytes): the manifest's pack.lm_head ops.
 void pack_lmhead(const Manifest& m, const WeightFile& f, uint8_t* dst);
+/// OPEN-DRAFT-HEAD-VOCAB: m.draft_head.ops into the dlmpool global (pool_bytes)
+void pack_draft_head(const Manifest& m, const WeightFile& f, uint8_t* dst);
 /// A small weight (a layernorm) as bf16: the q4nx container stores it bf16, a
 /// GGUF may store f32/f16 — converted exactly as the container does.
 /// `div`: every value is divided by it before the one rounding to bf16 (Gemma 4's folded

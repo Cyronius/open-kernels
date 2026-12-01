@@ -337,6 +337,10 @@ public:
     // position pos, token the one after it -- and returns its guess for the token after that (-1 unless want).
     bool mtp_ready() const { return mtp_on_; }
     int mtp_step(int token, const float* h, int pos, bool want);
+    /// A chained draft (llama.cpp graph_mtp's `h_nextn`): the layer runs again at `pos` on (token, the previous
+    /// wanted mtp_step's head-normed output) and guesses one token further. It writes MTP cache row `pos` from a
+    /// guess, so the caller rewrites that row with mtp_step once the real token and hidden state are known.
+    int mtp_chain(int token, int pos);
     /// the main model's pre-norm output after the last step (row 0) or verify pass (row r)
     std::vector<float> hidden_row(bool verify, size_t r);
     bool has_draft() const { return !lora_.empty(); }
@@ -421,6 +425,7 @@ private:
 
     CoreConfig cfg_;
     Manifest man_;
+    bool draft_head_on_ = false;               ///< OPEN-DRAFT-HEAD-VOCAB: mtp_step scores w_->draft_head's tokens only
     const Manifest* w_ = nullptr;              ///< the weights view (man_ or man_.gguf.get())
     bool gguf_ = false;                        ///< the weights are a GGUF (model.gguf)
     std::unique_ptr<WeightFile> file_;
@@ -779,6 +784,7 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
     std::vector<float> mtp_enorm_, mtp_hnorm_, out_norm_;
     double mtp_eps_ = 1e-6;
     size_t verify_rows_ = 0;
+    int mtp_step_impl(int token, const float* h, int pos, bool want, bool chained);
     // a linear layer's state_ is a view of its ring at state_base_: a commit moves the view, not the state
     static constexpr size_t kStateRing = 16;
     std::vector<xrt::bo> state_ring_;          ///< per layer: the kStateRing-slot parent, empty when not a ring

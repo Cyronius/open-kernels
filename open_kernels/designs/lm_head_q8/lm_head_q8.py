@@ -51,8 +51,10 @@ K = int(os.environ.get("LMHEAD_K", 2048))      # the hidden width; 2048 for the 
 PER_BAND = ROW_SPLIT * (K // 256)              # chunks per band: K/256 k-tiles x 4 row quarters (32 at K=2048)
 BAND_BYTES = PER_BAND * TILE_BYTES             # 278528 at K = 2048
 
-RW = int(os.environ.get("LMHEAD_ROWS", 1))    # token rows a dispatch takes (1 | 2; gptoss/gx_rows.h's shared tile)
-assert RW in (1, 2)
+RW = int(os.environ.get("LMHEAD_ROWS", 1))
+assert RW in (1, 2) or (RW == 4 and Q6), "LMHEAD_ROWS=4 requires Q6"
+TAB_BYTES = 2 * RW * K + (K // 4 if RW == 1 else RW * K // 8)
+Y_DEPTH = max(2, RW)
 N = int(os.environ.get("LMHEAD_N", 248320))
 N_CORES = int(os.environ.get("LMHEAD_CORES", 8))
 PER_CALL = 2            # 2 x 8704 = 17408 B per element, x2 buffered -> 34 KB of L1
@@ -72,7 +74,7 @@ assert WRING <= 24, "lm_head_q8: a memtile ring deeper than 24 does not fit one 
 
 def _core_bytes(per_call: int) -> int:
     """A core's L1: the 4 KB stack, two weight elements, the activation table, the whole x, two results."""
-    return 0x1000 + 2 * per_call * TILE_BYTES + (2 * RW * K + K // 4) + 2 * K + 2 * RW * BAND_ROWS * 4
+    return 0x1000 + 2 * per_call * TILE_BYTES + TAB_BYTES + 2 * K + 2 * RW * BAND_ROWS * 4
 
 
 # One chunk per element where two do not fit beside a wide x (Nanbeige4.3, K = 7168: 70 400 B at two,
@@ -108,7 +110,7 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
 
     elem_ty = np.ndarray[(call_bytes,), np.dtype[np.uint8]]
     x_ty = np.ndarray[(K,), np.dtype[bfloat16]]
-    tab_ty = np.ndarray[(2 * K + K // 4 if RW == 1 else 4 * K + K // 4,), np.dtype[np.uint8]]   # table, 2 tokens
+    tab_ty = np.ndarray[(TAB_BYTES,), np.dtype[np.uint8]]
     acc_ty = np.ndarray[(BAND_ROWS,), np.dtype[np.float32]]
     w_ty = np.ndarray[(bands * BAND_BYTES,), np.dtype[np.uint8]]
     y_ty = np.ndarray[(RW * n,), np.dtype[np.float32]]
@@ -117,9 +119,9 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
     kflags = ([f"-DLMHEAD_PER_CALL={per_call}", f"-DLMHEAD_K={K}"] + EXTRA_FLAGS
               + ([f"-DLMHEAD_ROWS={RW}"] if RW > 1 else []))
     kernel = ExternalFunction(
-        KERNEL_SYM if RW == 1 else KERNEL_SYM + "2",
+        KERNEL_SYM if RW == 1 else KERNEL_SYM + str(RW),
         source_file=str(HERE / "lm_head_q8.cc"),
-        arg_types=[elem_ty, tab_ty, acc_ty, np.int32] if RW == 1 else [elem_ty, tab_ty, acc_ty, acc_ty, np.int32],
+        arg_types=[elem_ty, tab_ty, *([acc_ty] * RW), np.int32],
         include_dirs=_include_dirs(),
         compile_flags=kflags,
     )
@@ -145,7 +147,7 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
         for c in range(n_cores):
             ObjectFifoLink(of_wm[c].cons(channel=0), [of_w[c].prod(channel=1)], Tile(c, 1), [], [0])
         w_src = of_wm
-    of_y = [ObjectFifo(acc_ty, name=f"y{c}", depth=2) for c in range(n_cores)]
+    of_y = [ObjectFifo(acc_ty, name=f"y{c}", depth=Y_DEPTH) for c in range(n_cores)]
     of_x = ObjectFifo(x_ty, name="x", depth=1)
 
     def make_body(nb: int):
@@ -160,19 +162,7 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
                     win.release(1)
                 yout.release(1)
             xin.release(1)
-        def core_body2(win, xin, yout, tab, fprep, fn):
-            for t in range(2):
-                xe = xin.acquire(1)
-                fprep(xe, tab, t)                # token t's block-quantised x into the 2-token table
-                xin.release(1)
-            for _ in range_(nb):
-                ye = yout.acquire(2)
-                for g in range_(n_groups):
-                    we = win.acquire(1)
-                    fn(we, tab, ye[0], ye[1], g)
-                    win.release(1)
-                yout.release(2)
-        return core_body if RW == 1 else core_body2
+        return core_body if RW == 1 else _batched_body(nb, n_groups)
 
     workers = [
         Worker(make_body(counts[c]),
@@ -209,6 +199,22 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
     return Program(iron.get_current_device(), rt, workers=workers).resolve_program()
 
 
+def _batched_body(nb, n_groups):
+    def body(win, xin, yout, tab, fprep, fn):
+        for t in range(RW):
+            xe = xin.acquire(1)
+            fprep(xe, tab, t)
+            xin.release(1)
+        for _ in range_(nb):
+            ye = yout.acquire(RW)
+            for g in range_(n_groups):
+                we = win.acquire(1)
+                fn(we, tab, *[ye[t] for t in range(RW)], g)
+                win.release(1)
+            yout.release(RW)
+    return body
+
+
 def _split_program(n, n_cores, per_call, bands, n_groups, call_bytes, elem_ty, x_ty, tab_ty, acc_ty, w_ty, y_ty, xs_ty,
                    kernel, prep):
     S = SPLIT
@@ -216,12 +222,12 @@ def _split_program(n, n_cores, per_call, bands, n_groups, call_bytes, elem_ty, x
     elems_ty = np.ndarray[(S * call_bytes,), np.dtype[np.uint8]]
     accs_ty = np.ndarray[(S * BAND_ROWS,), np.dtype[np.float32]]
     of_wm = [ObjectFifo(elems_ty, name=f"wm{c}", depth=2) for c in range(n_cores)]
-    of_ym = [ObjectFifo(accs_ty, name=f"ym{c}", depth=2) for c in range(n_cores)]
+    of_ym = [ObjectFifo(accs_ty, name=f"ym{c}", depth=Y_DEPTH) for c in range(n_cores)]
     of_x = ObjectFifo(x_ty, name="x", depth=1)
     w_parts = [of_wm[c].cons().split([j * call_bytes for j in range(S)], tile=Tile(c, 1), depths=[2] * S,
                                      obj_types=[elem_ty] * S, names=[f"w{c}_{j}" for j in range(S)])
                for c in range(n_cores)]
-    y_parts = [of_ym[c].prod().join([j * BAND_ROWS for j in range(S)], tile=Tile(c, 1), depths=[2] * S,
+    y_parts = [of_ym[c].prod().join([j * BAND_ROWS for j in range(S)], tile=Tile(c, 1), depths=[Y_DEPTH] * S,
                                     obj_types=[acc_ty] * S, names=[f"y{c}_{j}" for j in range(S)])
                for c in range(n_cores)]
 
@@ -238,19 +244,7 @@ def _split_program(n, n_cores, per_call, bands, n_groups, call_bytes, elem_ty, x
                     win.release(1)
                 yout.release(1)
 
-        def core_body2(win, xin, yout, tab, fprep, fn):
-            for t in range(2):
-                xe = xin.acquire(1)
-                fprep(xe, tab, t)
-                xin.release(1)
-            for _ in range_(nb):
-                ye = yout.acquire(2)
-                for g in range_(n_groups):
-                    we = win.acquire(1)
-                    fn(we, tab, ye[0], ye[1], g)
-                    win.release(1)
-                yout.release(2)
-        return core_body if RW == 1 else core_body2
+        return core_body if RW == 1 else _batched_body(nb, n_groups)
 
     workers = [Worker(make_body(sets[c]),
                       fn_args=[w_parts[c][j].cons(), of_x.cons(), y_parts[c][j].prod(),

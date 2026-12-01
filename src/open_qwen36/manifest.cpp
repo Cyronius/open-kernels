@@ -34,6 +34,26 @@ T get(const json& j, const char* key, const std::string& where) {
     }
 }
 
+// RFC 4648 base64 (the manifest's draft_head.vocab_bitmap); padding optional, no whitespace
+std::vector<uint8_t> base64_decode(const std::string& s, const std::string& where) {
+    std::vector<uint8_t> out;
+    uint32_t acc = 0;
+    int nbits = 0;
+    for (char ch : s) {
+        if (ch == '=') break;
+        int v = ch >= 'A' && ch <= 'Z' ? ch - 'A' : ch >= 'a' && ch <= 'z' ? ch - 'a' + 26
+              : ch >= '0' && ch <= '9' ? ch - '0' + 52 : ch == '+' ? 62 : ch == '/' ? 63 : -1;
+        if (v < 0) fail(where, "not base64");
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        nbits += 6;
+        if (nbits >= 8) {
+            nbits -= 8;
+            out.push_back(static_cast<uint8_t>(acc >> nbits));
+        }
+    }
+    return out;
+}
+
 PackOp parse_op(const json& j, const std::string& where) {
     PackOp p;
     p.op = get<std::string>(j, "op", where);
@@ -998,6 +1018,10 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
         m.verify_tail = parse_program(j.at("verify_tail"), where + " verify_tail");
         for (const auto& s : m.verify_tail) check_step(m, s, where, "verify_tail");
     }
+    if (j.contains("verify_tail_q6")) {
+        m.verify_tail_q6 = parse_program(j.at("verify_tail_q6"), where + " verify_tail_q6");
+        for (const auto& s : m.verify_tail_q6) check_step(m, s, where, "verify_tail_q6");
+    }
     for (const auto& [k, v] : need(j, "globals", where).items()) {
         if (v.is_number()) {
             m.globals[k] = v.get<uint64_t>();
@@ -1057,6 +1081,28 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
         m.lmhead_q6_chunk_bytes = get<size_t>(q6, "chunk_bytes", where + " pack.lm_head_q6");
         if (m.lmhead_q6_ops.empty()) fail(where, "pack.lm_head_q6 has no ops");
         if (!m.kernels.count("lm_q6")) fail(where, "pack.lm_head_q6 without an lm_q6 kernel");
+    }
+    if (j.contains("draft_head")) {
+        // OPEN-DRAFT-HEAD-VOCAB: bit t of the bitmap (little-endian bits) puts token t in the draft head's rows
+        const auto& d = j["draft_head"];
+        const std::string w = where + " draft_head";
+        m.draft_head.kernel = get<std::string>(d, "kernel", w);
+        m.draft_head.pool_bytes = get<size_t>(d, "pool_bytes", w);
+        const std::vector<uint8_t> bits = base64_decode(get<std::string>(d, "vocab_bitmap", w), w);
+        if (bits.size() * 8 != m.vocab) fail(w, "vocab_bitmap covers " + std::to_string(bits.size() * 8) + " tokens, not vocab " + std::to_string(m.vocab));
+        for (size_t t = 0; t < m.vocab; ++t)
+            if (bits[t / 8] >> (t % 8) & 1) m.draft_head.ids.push_back(static_cast<uint32_t>(t));
+        if (m.draft_head.ids.size() != get<size_t>(d, "rows", w)) fail(w, "vocab_bitmap does not hold `rows` tokens");
+        if (!m.draft_head.ids.empty() && m.draft_head.ids.back() >= m.real_vocab) fail(w, "a draft token past real_vocab");
+        for (const auto& o : need(d, "ops", w)) {
+            m.draft_head.ops.push_back(parse_op(o, w));
+            m.draft_head.ops.back().row_ids = m.draft_head.ids;
+        }
+        if (m.draft_head.ops.empty()) fail(w, "no ops");
+        if (!m.kernels.count(m.draft_head.kernel)) fail(w, "kernel " + m.draft_head.kernel + " is not in kernels");
+        for (const char* g : {"dlmpool", "dlogits"})
+            if (!m.globals.count(g)) fail(w, std::string("needs the global ") + g);
+        if (m.globals.at("dlogits") != m.draft_head.ids.size() * 4) fail(w, "dlogits is not rows x 4 B");
     }
     m.hf_config_check = need(j, "hf_config_check", where);
     if (j.contains("hf_config_defaults")) {

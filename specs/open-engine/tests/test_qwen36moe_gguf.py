@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from recipes import qwen36moe as Q
+from recipes.cache import build_key
 from recipes.load import default_spec
 from recipes.manifest import manifest
 
@@ -67,6 +68,40 @@ def test_view_carries_the_q6_head():
     assert g["kernels"]["lm_q6"] == {"context": "lm6", "insts": "lm_head_q6/insts.bin", "build": "lm_head_q6"}
     assert g["contexts"]["lm6"] == "lm_head_q6/final.xclbin"
     assert "lm_head_q6" not in m["pack"] and "lm_q6" not in m["kernels"]
+
+
+def test_four_row_native_q6_head_preserves_the_paired_fallback(monkeypatch):
+    spec = replace(default_spec(), quant=dict.fromkeys(("attn", "linear", "linear_out", "shared"), "q8"))
+    monkeypatch.setenv("VUX_ROWS", "4")
+    monkeypatch.setenv("VUX_TAB_NORTH", "1")
+    monkeypatch.delenv("QWEN36MOE_VERIFY_HEAD4", raising=False)
+    paired = manifest(spec)
+    assert "verify_tail_q6" not in paired["gguf"]
+    paired_key = build_key(spec)
+
+    monkeypatch.setenv("QWEN36MOE_VERIFY_HEAD4", "1")
+    shared = manifest(spec)
+    assert build_key(spec) != paired_key
+    assert shared["verify_tail"] == shared["gguf"]["verify_tail"] == paired["verify_tail"]
+    assert shared["gguf"]["verify_tail_q6"] == paired["verify_tail"][:4] + [
+        {"op": "run", "kernel": "lmv4_q6", "args": ["lmpool", "vhn", "vlogits"]},
+    ]
+    assert shared["gguf"]["kernels"]["lmv4_q6"]["build"] == "lmv6_r4"
+    assert shared["builds"]["lmv6_r4"]["env"]["LMHEAD_ROWS"] == "4"
+
+
+def test_trimmed_draft_head_requires_opt_in(monkeypatch):
+    spec = replace(default_spec(), quant=dict.fromkeys(("attn", "linear", "linear_out", "shared"), "q8"))
+    monkeypatch.setenv("VUX_ROWS", "4")
+    monkeypatch.setenv("VUX_TAB_NORTH", "1")
+    monkeypatch.delenv("QWEN36MOE_DRAFT_VOCAB", raising=False)
+    assert "draft_head" not in manifest(spec)["gguf"]
+    full_key = build_key(spec)
+    monkeypatch.setenv("QWEN36MOE_DRAFT_VOCAB", "1")
+    assert build_key(spec) != full_key
+    trimmed = manifest(spec)
+    assert trimmed["gguf"]["draft_head"]["rows"] == 32768
+    assert trimmed["builds"]["lmd6"]["env"]["LMHEAD_N"] == "32768"
 
 
 def test_q_gate_split_and_value_head_untile_fields():

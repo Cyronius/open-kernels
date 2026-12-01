@@ -428,11 +428,24 @@ Core::Core(const CoreConfig& cfg, xrt::device* dev) : cfg_(cfg) {
         if (gf && gf->has(head) && gf->tensor(head).type == GgufFile::Type::Q6_K && !(e && std::string(e) == "0")) {
             g.kernels["lm"] = g.kernels.at("lm_q6");
             if (g.kernels.count("lmv") && g.kernels.count("lmv_q6")) g.kernels["lmv"] = g.kernels.at("lmv_q6");
+            if (!g.verify_tail_q6.empty()) g.verify_tail = std::move(g.verify_tail_q6);
             g.lmhead_ops = g.lmhead_q6_ops;
             g.lmhead_pool_bytes = g.lmhead_q6_pool_bytes;
             g.lmhead_chunk_bytes = g.lmhead_q6_chunk_bytes;
             g.globals["lmpool"] = g.lmhead_q6_pool_bytes;
             log("lm_head: the GGUF's Q6_K codes (OPEN-LMHEAD-Q6; OFLM_OPEN_LMHEAD_Q6=0 runs the q8 head)");
+        } else {
+            g.draft_head = {};      // the draft head is the Q6 head's rows: no Q6 head, no draft head
+        }
+    }
+    // OPEN-DRAFT-HEAD-VOCAB: OFLM_OPEN_DRAFT_HEAD=0 drafts over the full head
+    for (Manifest* v : {&man_, man_.gguf ? &*man_.gguf : nullptr}) {
+        if (!v) continue;
+        const char* e = std::getenv("OFLM_OPEN_DRAFT_HEAD");
+        if (!gguf_ || (e && std::string(e) == "0")) v->draft_head = {};
+        if (v->draft_head.kernel.empty()) {
+            v->globals.erase("dlmpool");
+            v->globals.erase("dlogits");
         }
     }
     nlohmann::json j;
@@ -622,6 +635,12 @@ Core::Core(const CoreConfig& cfg, xrt::device* dev) : cfg_(cfg) {
         verify_on_ = verify_rows_ > 0;
         for (const auto& s : w_->verify_tail) verify_kerns.insert(s.kernel);
         for (const auto& n : verify_kerns) wanted[n] = true;
+    }
+    // OPEN-DRAFT-HEAD-VOCAB: the MTP draft's own head, when MTP can run (a verify pass and MTP asked for)
+    {
+        const char* me = std::getenv("OFLM_OPEN_MTP");
+        draft_head_on_ = verify_on_ && !w_->draft_head.kernel.empty() && ((me && std::string(me) == "1") || cfg_.mtp);
+        if (draft_head_on_) wanted[w_->draft_head.kernel] = true;
     }
     if (rows_l()) {
         wanted[w_->rows.kernel] = true;
@@ -1562,6 +1581,15 @@ for (const PackOp& o : gw.pack) bytes = std::max<size_t>(bytes, o.dst + pools::o
             pools::pack_lmhead(*w_, *file_, lm.map<uint8_t*>());
             lm.sync(XCL_BO_SYNC_BO_TO_DEVICE);
             globals_[name] = std::move(lm);
+        } else if ((name == "dlmpool" || name == "dlogits") && !draft_head_on_) {
+            continue;
+        } else if (name == "dlmpool") {
+            xrt::bo lm = device_bo(bytes);
+            pools::pack_draft_head(*w_, *file_, lm.map<uint8_t*>());
+            lm.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            globals_[name] = std::move(lm);
+            log("draft head: " + std::to_string(w_->draft_head.ids.size()) + " tokens (OPEN-DRAFT-HEAD-VOCAB; "
+                "OFLM_OPEN_DRAFT_HEAD=0 drafts over the full head)");
         } else if (name == "normw") {
             if (bytes != w_->norm_bytes) throw std::runtime_error("open_qwen36: global normw is " + std::to_string(bytes) + " B, pack.norm says " + std::to_string(w_->norm_bytes));
             std::vector<uint8_t> nw(bytes);
@@ -1729,15 +1757,18 @@ xrt::bo& Core::buffer(const std::string& name, int layer) {
     if (name == "act") return act_[layer];
     if (name == "vact") return vact_.at(layer);
     if (const size_t at = name.find('@'); at != std::string::npos && verify_on_) {
-        // row r of a verify global: an R-row buffer split evenly
+        // row r of a verify global (`name@r`), or n rows from row r (`name@r:n`, for a head that takes fewer rows
+        // than the pass has): an R-row buffer split evenly
         auto it = vrow_sub_.find(name);
         if (it == vrow_sub_.end()) {
-            const std::string base = name.substr(0, at);
+            const std::string base = name.substr(0, at), spec = name.substr(at + 1);
             xrt::bo& whole = buffer(base, layer);
             // the manifest's size, not the BO's: an allocation may be rounded up
-            const size_t r = std::stoul(name.substr(at + 1)), rb = w_->globals.at(base) / verify_rows_;
-            if (r >= verify_rows_) throw std::runtime_error("open_qwen36: no row " + std::to_string(r) + " in '" + name + "'");
-            it = vrow_sub_.emplace(name, xrt::bo(whole, rb, r * rb)).first;
+            const size_t colon = spec.find(':');
+            const size_t r = std::stoul(spec.substr(0, colon)), rb = w_->globals.at(base) / verify_rows_;
+            const size_t n = colon == std::string::npos ? 1 : std::stoul(spec.substr(colon + 1));
+            if (!n || r >= verify_rows_ || n > verify_rows_ - r) throw std::runtime_error("open_qwen36: no rows " + spec + " in '" + name + "'");
+            it = vrow_sub_.emplace(name, xrt::bo(whole, n * rb, r * rb)).first;
         }
         return it->second;
     }
@@ -2772,6 +2803,7 @@ void Core::step_verify(const int* ids, int* argmax, bool want_logits) {
         const size_t row_bytes = types_[l]->verify.act_bytes / R;
         std::vector<const Step*> shared;
         int nrun = 0;
+        Kern* routed = nullptr;                    // OPEN-VERIFY-MOE-UNION: the stream route_union picked
         for (size_t i = 0; i < prog.size(); ++i) {
             const Step& s = prog[i];
             Kern& k = kerns_.at(s.kernel);
@@ -2811,7 +2843,8 @@ void Core::step_verify(const int* ids, int* argmax, bool want_logits) {
     verify_logits_.resize(R);
     const auto th = std::chrono::steady_clock::now();
     if (!w_->verify_tail.empty()) {
-        for (const Step& s : w_->verify_tail) run(kerns_.at(s.kernel), s.args, 0);
+        for (const Step& s : w_->verify_tail) per_kernel["tail:" + s.kernel] += run(kerns_.at(s.kernel), s.args, 0);
+        const auto tt = std::chrono::steady_clock::now();
         xrt::bo& lg = buffer("vlogits", 0);
         const size_t nv = w_->vocab;
         read_back(lg, R * nv * 4, 0);
@@ -2821,6 +2854,7 @@ void Core::step_verify(const int* ids, int* argmax, bool want_logits) {
             argmax[r] = host::argmax_bf16_row(logits_host_.data(), w_->real_vocab);
             if (want_logits) verify_logits_[r] = logits_host_;
         }
+        per_kernel["tail:host"] += ms_since(tt);
     } else {
         read_back(vx, R * hid * 4, 0);
         std::vector<float> rows(vx.map<float*>(), vx.map<float*>() + R * hid);
@@ -2845,14 +2879,34 @@ std::vector<float> Core::hidden_row(bool verify, size_t r) {
     return std::vector<float>(p, p + hid);
 }
 
+int Core::mtp_chain(int token, int pos) {
+    // the last wanted step's head input: norm(MTP output) as bf16, still in `hn`
+    const size_t hid = w_->hidden;
+    xrt::bo& hb = buffer("hn", 0);
+    read_back(hb, hid * 2, 0);
+    std::vector<float> hprev(hid);
+    const uint16_t* b = hb.map<uint16_t*>();
+    for (size_t i = 0; i < hid; ++i) {
+        const uint32_t u = static_cast<uint32_t>(b[i]) << 16;
+        std::memcpy(&hprev[i], &u, 4);
+    }
+    return mtp_step_impl(token, hprev.data(), pos, true, true);
+}
+
 int Core::mtp_step(int token, const float* h, int pos, bool want) {
+    return mtp_step_impl(token, h, pos, want, false);
+}
+
+int Core::mtp_step_impl(int token, const float* h, int pos, bool want, bool chained) {
     if (!mtp_on_) throw std::runtime_error("open_qwen36: no MTP layer (OFLM_OPEN_MTP=1 and a GGUF with one)");
     if (pos < 0 || static_cast<size_t>(pos) >= cfg_.max_ctx) throw std::runtime_error("open_qwen36: mtp_step position");
     const size_t hid = w_->hidden;
-    // llama.cpp qwen35moe graph_mtp: eh_proj([enorm(emb token) | hnorm(output_norm(h))])
+    // llama.cpp qwen35moe graph_mtp: eh_proj([enorm(emb token) | hnorm(output_norm(h))]); a chained step's h is the
+    // previous step's normed output (`h_nextn`), which takes no output norm again
     std::vector<float> e(hid), hn(hid), cat(2 * hid), x(hid);
     embedding_row(static_cast<size_t>(token), e.data());
-    host::rmsnorm_rows(h, 1, hid, out_norm_.data(), mtp_eps_, hn.data());
+    if (chained) std::memcpy(hn.data(), h, hid * 4);
+    else host::rmsnorm_rows(h, 1, hid, out_norm_.data(), mtp_eps_, hn.data());
     host::rmsnorm_rows(e.data(), 1, hid, mtp_enorm_.data(), mtp_eps_, cat.data());
     host::rmsnorm_rows(hn.data(), 1, hid, mtp_hnorm_.data(), mtp_eps_, cat.data() + hid);
     host::q8_gemv(mtp_eh_, cat.data(), x.data());
@@ -2870,6 +2924,15 @@ int Core::mtp_step(int token, const float* h, int pos, bool want) {
     }
     if (!want) return -1;
     run(kerns_.at(w_->tail.front().kernel), {"xres", "zero", "mtp_normw", "xresf", "hn"}, 0);
+    if (draft_head_on_) {
+        // OPEN-DRAFT-HEAD-VOCAB: score only the draft tokens; a token outside them is never drafted
+        const auto& ids = w_->draft_head.ids;
+        run(kerns_.at(w_->draft_head.kernel), {"dlmpool", "hn", "dlogits"}, 0);
+        xrt::bo& dl = buffer("dlogits", 0);
+        read_back(dl, ids.size() * 4, 0);
+        const int best = host::argmax_bf16_row(dl.map<float*>(), ids.size());
+        return static_cast<int>(ids[static_cast<size_t>(best)]);
+    }
     for (size_t i = 1; i < w_->tail.size(); ++i) run(kerns_.at(w_->tail[i].kernel), w_->tail[i].args, 0);
     xrt::bo& lg = buffer("logits", 0);
     read_back(lg, w_->vocab * 4, 0);

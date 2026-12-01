@@ -50,6 +50,9 @@ struct PackOp {
                                                                         ///< [q_h|gate_h|...], the pool
                                                                         ///< [all q|all gate]
     bool qgate_gate = false;                                            ///< ... and which half this op takes
+    /// q35_lmhead6 (OPEN-DRAFT-HEAD-VOCAB): the head rows this pool takes, in order (empty = every row); filled
+    /// from draft_head.vocab_bitmap, not from the op's own JSON
+    std::vector<uint32_t> row_ids;
     std::string split;                                                  ///< std_perm of a q8 source: "hi" |
                                                                         ///< "lo", one half of its exact q4_1
                                                                         ///< split ("" = the whole tensor)
@@ -399,6 +402,7 @@ struct Manifest {
     std::map<std::string, LayerType> layer_types;
     std::vector<Step> tail;
     std::vector<Step> verify_tail;           ///< OPEN-VERIFY-ROWS-QWEN36MOE: the rows' norms and one head pass (`name@r`: row r)
+    std::vector<Step> verify_tail_q6;        ///< Optional alternate when the GGUF head is selected in its native Q6_K format
     RowsDesc rows;
     GptossPrefill gptoss;                             ///< OPEN-PREFILL-GPTOSS, when the set carries it
     std::map<std::string, uint64_t> globals;          ///< fixed-size global buffers (bytes)
@@ -410,6 +414,15 @@ struct Manifest {
     /// engine takes it in place of lm_head when the GGUF's head tensor is Q6_K (empty = the kernel set has none)
     std::vector<PackOp> lmhead_q6_ops;
     size_t lmhead_q6_pool_bytes = 0, lmhead_q6_chunk_bytes = 0;
+    /// OPEN-DRAFT-HEAD-VOCAB: the MTP draft's head over a token subset (`draft_head`): its kernel (args dlmpool, hn,
+    /// dlogits), the pack ops into the dlmpool global, and the token of each logit row (ascending). Empty kernel =
+    /// none; the engine drops it unless the full head runs on the GGUF's Q6_K codes.
+    struct DraftHead {
+        std::string kernel;
+        std::vector<PackOp> ops;
+        size_t pool_bytes = 0;
+        std::vector<uint32_t> ids;
+    } draft_head;
     size_t norm_bytes = 0;
     nlohmann::json hf_config_check;
     /// What a key ABSENT from config.json means, for the keys of hf_config_check a config

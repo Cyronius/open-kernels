@@ -109,6 +109,8 @@ def manifest(spec: ModelSpec, max_ctx: int = 4096, key: str | None = None) -> di
         m["rows"] = prog["rows"]
     if "verify" in prog:          # speculative decode's verify image (OPEN-DECODE-SPECULATIVE-VERIFY)
         m["verify"] = prog["verify"]
+    if "verify_tail" in prog:     # the verify rows' norms and ONE head pass for all rows (OPEN-VERIFY-ROWS-QWEN36MOE);
+        m["verify_tail"] = prog["verify_tail"]   # without it the engine runs the decode tail once a row
     if "gptoss_prefill" in prog:  # GPT-OSS's block prefill (OPEN-PREFILL-GPTOSS): its GEMMs, weights and tensors
         m["gptoss_prefill"] = prog["gptoss_prefill"]
     plan = F.pack_plan(spec)

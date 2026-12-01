@@ -7,9 +7,8 @@ at (2..2+ACORES-1, 3), the norm + router at (0, 3)), each fed by one layer type'
 
     part 0 = vlx's part 0   part 1 = vlx's MoE   part 2 = vax's part 0   part 3 = vax's MoE
 
-Every core and helper runs the calls it ran in vlx / vax in the same order on the same bytes: every row is still
-bit-identical to a decode step. Args (both types): pool, xres f32[2][HID], consts, state | kv, act, ptab (the
-linear stream never touches ptab).
+Each row uses the decode arithmetic. Four rows share projection weights and keep the DeltaNet state chain.
+Args (both types): pool, xres f32[NR][HID], consts, state | kv, act, ptab (the linear stream never touches ptab).
 Build: VUX_PART=<0..3> OPEN_KERNELS_SPEC=<spec.json> python build_design.py designs/layer_x/vux.py designs/layer_x/build_vux<part>
 """
 
@@ -78,9 +77,18 @@ XRES_T = NR * HID
 PART = int(os.environ.get("VUX_PART", 0))
 if PART not in (0, 1, 2, 3):
     sys.exit(f"vux.py: VUX_PART={PART} (0 = vlx0, 1 = vlx1, 2 = vax0, 3 = vax1)")
-GLUE_TILE = Tile(2, 4)
+# Four rows place the additional activation tables north of the main cores.
+TAB_NORTH = os.environ.get("VUX_TAB_NORTH", "0") == "1"
+if NR not in (2, 4) or (NR == 4 and not TAB_NORTH):
+    sys.exit(f"vux.py: VUX_ROWS={NR} (2, or 4 with VUX_TAB_NORTH=1)")
+MOE_RT = NR == 4
+# At four rows, the slice and MoE counts are runtime words to keep the core program in memory.
+RTP_MOE = 3
+RTP_WORDS = 9 if MOE_RT else 2
+HROW = 4 if TAB_NORTH else 3
+GLUE_TILE = Tile(2, HROW + 1)
 bt = X.bt
-X.ROLLED = True     # band loops keep one call site, as in vlx.py
+X.ROLLED = True
 
 
 def rows3(tt: int, slot: int) -> TensorAccessPattern:
@@ -109,7 +117,7 @@ def vux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
     state_ty = np.ndarray[(STATE_TOT,), np.dtype[np.uint8]]
     act_ty = np.ndarray[(ACT_TOT,), np.dtype[np.uint8]]
     ptab_ty = np.ndarray[(PTAB_BYTES,), np.dtype[np.uint8]]
-    rtp_ty = np.ndarray[(2,), np.dtype[np.int32]]
+    rtp_ty = np.ndarray[(RTP_WORDS,), np.dtype[np.int32]]
 
     inc = include_dirs() + [str(GEMV), str(GLUE), str(POST), str(ATTN), str(X.LN), str(X.LINL), str(X.RT),
                             str(HERE.parent / "moe_experts")]
@@ -119,41 +127,80 @@ def vux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
     afns = XL.attn_kernels(inc, a)
 
     of_w, of_y, of_x = XL.main_fifos(t)
+    if NR > 2:
+        from aie.iron import ObjectFifo
+        of_y = [ObjectFifo(t["y"], name=f"y{c}", depth=NR) for c in range(N_CORES)]   # a band's y element of every row
     w_src = XL.weight_ring(of_w, t)   # one context: no switch for the ring to slow down (OPEN-DECODE-STREAM-LX)
     of_lni, of_lno = XL.ln_fifos(tl)
     of_side, of_gact, of_gout, of_pin, of_pout = XL.glue_post_fifos(g)
     of_ain, of_aout, of_og = XL.attn_fifos(a)
-    rtp = [Buffer(rtp_ty, name=f"rtp{c}", initial_value=np.zeros(2, dtype=np.int32), use_write_rtp=True)
+    rtp = [Buffer(rtp_ty, name=f"rtp{c}", initial_value=np.zeros(RTP_WORDS, dtype=np.int32), use_write_rtp=True)
            for c in range(N_CORES)]
 
-    def main_body(win, xin, yout, my_rtp, tab1, *args):
+    def moe_row_body_rt(win, ain, yout, B, K, my_rtp):
+        """X.moe_body for one row's routed slots (the shared expert is the host's), every loop count an RTP word."""
+        tab, ms = B["tab"], B["ms"]
+        xm = ain.acquire(1)
+        n_slots, n_hdr, n_up = my_rtp[RTP_MOE], my_rtp[RTP_MOE + 1], my_rtp[RTP_MOE + 2]
+        n_down, n_out, n_ug = my_rtp[RTP_MOE + 3], my_rtp[RTP_MOE + 4], my_rtp[RTP_MOE + 5]
+        K["prep2048"](xm, tab)
+        for mode in range_(n_hdr):
+            we = win.acquire(1)
+            K["hdr"](we, xm, ms, mode)
+            win.release(1)
+        ain.release(1)
+        for e in range_(n_slots):
+            for b in range_(n_ug):                          # u then g
+                for gg in range_(n_up):
+                    we = win.acquire(1)
+                    K["gup"](we, tab, ms, gg, b)
+                    win.release(1)
+            he = yout.acquire(1)
+            K["silu"](ms, he)
+            yout.release(1)
+            hh = ain.acquire(1)
+            K["prepf"](hh, tab)
+            ain.release(1)
+            for j in range_(n_down):
+                we = win.acquire(1)
+                K["gdown"](we, tab, ms, j, e)
+                win.release(1)
+            K["accfin"](ms, e)
+        K["accfin"](ms, -1)
+        for j in range_(n_out):
+            ye = yout.acquire(1)
+            K["out"](ms, ye, j)
+            yout.release(1)
+
+    def main_body(win, xin, yout, my_rtp, *args):
+        tabr, args = list(args[:NR - 1]), args[NR - 1:]     # rows 1 .. NR - 1's tables
         B, K = X.unpack_args(args)
         tab0 = B["tab"]
+        tabs = [tab0] + tabr
         # row 0's xn element first: it orders the RTP reads behind the stream's write32s (ux.py)
-        xe = xin.acquire(1)
-        nbands = my_rtp[0]                                  # linear | full projection bands
-        nheads = my_rtp[1]                                  # DeltaNet heads | 0
-        K["prep2048"](xe, tab0)
-        xin.release(1)
-        xe = xin.acquire(1)
-        K["prep2048"](xe, tab1)
-        xin.release(1)
-        V.gemv2_bands(win, yout, tab0, tab1, K["gy8"], nbands, X.role_groups("linear", HID),
-                      X.role_per_band("linear", HID), 4)
+        for r, tb in enumerate(tabs):
+            xe = xin.acquire(1)
+            if r == 0:
+                nbands = my_rtp[0]                      # linear | full projection bands
+                nheads = my_rtp[1]                      # DeltaNet heads | 0
+                nslices = my_rtp[2] if NR > 2 else X.DN_SLICES
+            K["prep2048"](xe, tb)
+            xin.release(1)
+        V.gemv_rows_bands(win, yout, tabs, K["gy8"], nbands, X.role_groups("linear", HID),
+                          X.role_per_band("linear", HID), 4)
         for _ in range_(NR):
-            X.dn_body(win, yout, B, K, nheads)
-        V.prep2(xin, tab0, tab1, [K["prep4096a"], K["prep4096b"]])
-        V.role_gemv2(win, yout, tab0, tab1, K, "linear_out", OUT_PC, OUT_K)
-        for _ in range_(NR):
-            X.moe_body(win, xin, yout, B, K, nx=X.NX_DECODE)
+            X.dn_body(win, yout, B, K, nheads, nslices)
+        V.prep_rows(xin, tabs, [K["prep4096a"], K["prep4096b"]])
+        V.role_gemv_rows(win, yout, tabs, K, "linear_out", OUT_PC, OUT_K)
+        if MOE_RT:
+            for _ in range_(NR):
+                moe_row_body_rt(win, xin, yout, B, K, my_rtp)
+        else:
+            for _ in range_(NR):
+                X.moe_body(win, xin, yout, B, K, nx=X.NX_DECODE)
 
-    def glue2(*args):
-        for _ in range_(NR):
-            XL.glue_body(*args)
-
-    def post2(*args):
-        for _ in range_(NR):
-            XL.post_body(*args)
+    glue2 = twice(XL.glue_body)
+    post2 = twice(XL.post_body)
 
     attn_body, make_attn_body = XL._attn_bodies()
 
@@ -165,19 +212,30 @@ def vux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
                 Buffer(a["fml"], name=f"ml{s}"), Buffer(a["pb"], name=f"pb{s}")]
 
     attn_workers = [Worker(twice(attn_body), fn_args=[of_ain.cons(), of_aout.prod()] + abufs(0) + afns,
-                           tile=Tile(2, 3), stack_size=XL.STACK)]
+                           tile=Tile(2, HROW), stack_size=XL.STACK)]
     for c in range(1, ACORES):
         attn_workers.append(Worker(twice(make_attn_body(c)), fn_args=[of_ain.cons(), of_og[c - 1].prod()] + abufs(c) + afns,
-                                   tile=Tile(2 + c, 3), stack_size=XL.STACK))
+                                   tile=Tile(2 + c, HROW), stack_size=XL.STACK))
     f32, facc = g["f32"], g["facc"]
-    workers = ([Worker(V.ln_router2, fn_args=[of_lni.cons(), of_lno.prod(), Buffer(tl["xb"], name="rxs"),
-                                              Buffer(tl["racc"], name="racc"), Buffer(tl["xb"], name="rxs1"),
-                                              Buffer(tl["racc"], name="racc1"), L["ln_nr"], L["ln"], L["rcopy"],
-                                              L["racc"], L["rfin"]], tile=Tile(0, 3), stack_size=XL.STACK)]
+    def suffix(r):                                         # buffer names: row 1's are the two-row image's
+        return "" if r == 0 else "1" if r == 1 else f"r{r}"
+    # the norm / router helper's own 64 KB holds two rows' xm and router sums beside its fifos; rows 2 and 3 keep
+    # theirs in the empty tile north of it
+    ln_north = lambda r: Tile(0, HROW + 1) if r >= 2 else None
+    ln_bufs = [b for r in range(NR) for b in (Buffer(tl["xb"], name="rxs" + suffix(r), tile=ln_north(r)),
+                                              Buffer(tl["racc"], name="racc" + suffix(r), tile=ln_north(r)))]
+
+    def tabr_bufs(c):
+        return [Buffer(t["tab"], name=f"tabr{c}" if r == 1 else f"tabr{c}_{r}", tile=Tile(c, 3) if TAB_NORTH else None)
+                for r in range(1, NR)]
+    workers = ([Worker(V.ln_router_rows, fn_args=[of_lni.cons(), of_lno.prod(), *ln_bufs, L["ln_nr"], L["ln"],
+                                                  L["rcopy"], L["racc"], L["rfin"]],
+                       tile=Tile(0, HROW), stack_size=XL.STACK)]
                + XL.main_workers(main_body, of_w, of_x, of_y, t, K,
-                                 extra=lambda c: [rtp[c], Buffer(t["tab"], name=f"tabr{c}")])
-               + [Worker(post2, fn_args=[of_pin.cons(), of_pout.prod(), Buffer(g["nw"], name="nwb"),
-                                         GK["post"], GK["post_copy"]], tile=Tile(1, 3), stack_size=XL.STACK),
+                                 extra=lambda c: [rtp[c], *tabr_bufs(c)])
+               + [Worker(post2,
+                         fn_args=[of_pin.cons(), of_pout.prod(), Buffer(g["nw"], name="nwb"),
+                                  GK["post"], GK["post_copy"]], tile=Tile(1, HROW), stack_size=XL.STACK),
                   Worker(glue2, fn_args=[of_side.cons(), of_gact.cons(), of_gout.prod(),
                                          Buffer(facc, name="acc_a"), Buffer(facc, name="acc_b"),
                                          Buffer(f32, name="decay"), Buffer(f32, name="beta"),
@@ -189,17 +247,29 @@ def vux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
 
     BB_HID, BB_OUT = X.role_band_bytes("linear", HID), X.role_band_bytes("linear_out", OUT_K)
 
+    def norm_group(tg, r):
+        """The entry norms' transfers hold three shim BDs a row on tile (0, 0) until their group is awaited, beside
+        core 0's first weight fills and y drains; the tile has 16. At four rows the first pair's group is awaited
+        before the second pair is issued (the full front was 18 otherwise)."""
+        if r % 2 == 1 and r + 1 < NR:
+            tg.finish()
+            return TaskGroup()
+        return tg
+
     def lin_front(a_pool, c_xres, a_consts, a_state, a_act, lni, lno, w_prods, x_prod, y_conss,
               side_p, gact_p, gout_c, pin_p, pout_c):
         for c in range(N_CORES):
             rtp[c][0] = NBANDS_LIN
             rtp[c][1] = DN_HEADS_PC
+            if NR > 2:
+                rtp[c][2] = X.DN_SLICES
         # 1. both rows' entry norms
         tg = TaskGroup()
         for r in range(NR):
             lni.fill(c_xres, tap=bt(XRES_T, r * HID, HID), wait=True, group=tg)
             lni.fill(a_consts, tap=bt(CONSTS_T, C_LNW, ELEM), wait=True, group=tg)
             lno.drain(a_act, tap=bt(ACT_TOT, r * A_BYTES + A_XN, ELEM), wait=True, group=tg)
+            tg = norm_group(tg, r)
         # 2. qkv | z for both rows: one weight pass
         pw, py, px = Pipeline(3), Pipeline(3), Pipeline(3)
         for c in range(N_CORES):
@@ -258,14 +328,29 @@ def vux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
                 yield
             pipe.finish()
 
-        V.interleave(glue(0))
-        V.interleave(deltanet(0), glue(1))               # glue(1) reads conv slot 1, which glue(0) wrote
-        V.interleave(deltanet(1), post(0))
+        if NR > 2:
+            # Keep the exact state chain. While row r reads its state, prepare the records for r + 1
+            # on the glue core and run the post of row r - 1 on the post core.
+            V.interleave(glue(0))
+            for r in range(NR):
+                stages = [deltanet(r)]
+                if r + 1 < NR:
+                    stages.append(glue(r + 1))
+                if r > 0:
+                    stages.append(post(r - 1))
+                V.interleave(*stages)
+            late_posts = [post(NR - 1)]
+        else:
+            V.interleave(glue(0))
+            V.interleave(deltanet(0), glue(1))   # glue(1) reads conv slot 1, which glue(0) wrote
+            V.interleave(deltanet(1), post(0))
+            late_posts = [post(1)]
         # 6a. the out projection's weights and both rows' drains
         for c in range(N_CORES):
             pw.fill(w_prods[c], a_consts, bt(CONSTS_T, C_WOUT + c * OUT_PC * BB_OUT, OUT_PC * BB_OUT))
             py.drain(y_conss[c], a_act, V.y2_tap(ACT_TOT, A_BYTES, A_OUT + c * OUT_PC * YB, OUT_PC * YB))
-        V.interleave(post(1))
+        for gen in late_posts:
+            V.interleave(gen)
         # 6b. out against both rows' og
         for r in range(NR):
             px.fill(x_prod, a_act, bt(ACT_TOT, r * A_BYTES + A_OG, VW * 2))
@@ -279,7 +364,15 @@ def vux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
         pw.finish()
         px.finish()
 
+    def moe_rt_counts():
+        # moe_row_body_rt's loop counts (the core reads them behind the stream's first x element)
+        for c in range(N_CORES):
+            for i, v in enumerate((X.NX_DECODE, X.N_HDR, X.C.UP_ELEMS, X.C.DOWN_ELEMS, X.C.OUT_ELEMS, 2)):
+                rtp[c][RTP_MOE + i] = v
+
     def lin_moe(a_pool, c_xres, a_consts, a_act, w_prods, x_prod, y_conss):
+        if MOE_RT:
+            moe_rt_counts()
         # decode's MoE stream once a row: X.moe_sequence on that row's act half and xres row
         for r in range(NR):
             X.moe_sequence(Pipeline(3), Pipeline(3), Pipeline(3), a_pool, a_consts, a_act, c_xres, w_prods, x_prod,
@@ -294,12 +387,15 @@ def vux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
         for c in range(N_CORES):
             rtp[c][0] = NBANDS_FULL
             rtp[c][1] = 0
+            if NR > 2:
+                rtp[c][2] = X.DN_SLICES
         # both rows' entry norms
         tg = TaskGroup()
         for r in range(NR):
             lni.fill(c_xres, tap=bt(XRES_T, r * HID, HID), wait=True, group=tg)
             lni.fill(a_consts, tap=bt(CONSTS_T, CA_LNW, ELEM), wait=True, group=tg)
             lno.drain(a_act, tap=bt(ACT_TOT, r * AA_BYTES + AA_XN, ELEM), wait=True, group=tg)
+            tg = norm_group(tg, r)
         # q | gate | k | v for both rows: one weight pass
         pw, py, px = Pipeline(3), Pipeline(3), Pipeline(3)
         # only three transfers a channel before xn: a fourth would wait (Pipeline) on q's, which waits on xn
@@ -361,6 +457,8 @@ def vux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
             full_front(a_pool, c_xres, a_consts, a_state, a_act, a_ptab, lni, lno, w_prods, x_prod, y_conss,
                        ain_p, aout_c, og_cs)
         else:
+            if MOE_RT:
+                moe_rt_counts()
             for r in range(NR):
                 X.moe_sequence(Pipeline(3), Pipeline(3), Pipeline(3), a_pool, a_consts, a_act, c_xres, w_prods, x_prod,
                                y_conss, ACT_TOT, CONSTS_T, r * AA_BYTES + AA_XM, r * AA_BYTES + AA_ROUT,
@@ -390,5 +488,6 @@ _src = b"".join(sorted(f.read_bytes() for f in HERE.glob("*.cc")) + sorted(f.rea
                 + [(X.LN / "ln.cc").read_bytes(), (X.LN / "ln.h").read_bytes(), (X.LINL / "ln_nr.cc").read_bytes(),
                    (GEMV / "gemv_q4.h").read_bytes(), (GEMV / "gemv_q8.h").read_bytes(), (GEMV / "gemv_tab.h").read_bytes(),
                    (HERE.parent.parent / "include" / "vecmath.h").read_bytes(),
-                   (HERE.parent.parent / "include" / "scalar_fp.h").read_bytes(), SPEC.spec_hash().encode()])
+                   (HERE.parent.parent / "include" / "scalar_fp.h").read_bytes(), SPEC.spec_hash().encode(),
+                   b"north" if TAB_NORTH else b"", b"rows%d" % NR])
 SPECIALIZE = {"part": PART, "srchash": int(hashlib.sha1(_src).hexdigest()[:8], 16)}

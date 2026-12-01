@@ -1896,12 +1896,16 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
         const std::string name = with_layer(op.tensor, layer);
         const Q35Tensor t = q35_tensor(m, name, 0);
         const size_t S = op.groups, P = op.width, nk = op.in_dim / 256, per_band = 4 * nk;
+        // OPEN-DRAFT-HEAD-VOCAB: a draft head takes only op.row_ids, in order
+        const size_t nrows = op.row_ids.empty() ? t.rows : op.row_ids.size();
+        for (uint32_t id : op.row_ids)
+            if (id >= t.rows) fail("q35_lmhead6 " + name + ": row " + std::to_string(id) + " past its " + std::to_string(t.rows));
         if (t.type != GgufFile::Type::Q6_K) fail("q35_lmhead6 " + name + " is not Q6_K");
-        if (t.cols != op.in_dim || op.in_dim % 256 || t.rows % (128 * S) || !S || !P || per_band % P)
+        if (t.cols != op.in_dim || op.in_dim % 256 || nrows % (128 * S) || !S || !P || per_band % P)
             fail("q35_lmhead6 " + name + ": [" + std::to_string(t.rows) + ", " + std::to_string(t.cols) + "] vs in_dim " +
                  std::to_string(op.in_dim) + ", split " + std::to_string(S) + ", per call " + std::to_string(P));
         constexpr size_t Q6C = 6784;
-        const size_t nch = t.rows / 32 * nk;
+        const size_t nch = nrows / 32 * nk;
         bounds(op, nch * Q6C, dst_bytes);
 #pragma omp parallel for schedule(dynamic)
         for (long long kk = 0; kk < static_cast<long long>(nch); ++kk) {
@@ -1912,7 +1916,8 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
             uint8_t* c = dst + op.dst + k * Q6C;
             std::memset(c + 640, 0, Q6C - 640);
             for (unsigned r = 0; r < 32; ++r) {
-                const uint8_t* B = t.row(0, 32 * rb + r) + kt * 210;     // ql[128] qh[64] sc[16] d(f16)
+                const size_t row = op.row_ids.empty() ? 32 * rb + r : op.row_ids[32 * rb + r];
+                const uint8_t* B = t.row(0, row) + kt * 210;     // ql[128] qh[64] sc[16] d(f16)
                 uint16_t h;
                 std::memcpy(&h, B + 208, 2);
                 const float d = fp16_to_f32(h);
@@ -2525,6 +2530,11 @@ void pack_consts(const Manifest& m, const LayerType& lt, const WeightFile& f, in
 void pack_lmhead(const Manifest& m, const WeightFile& f, uint8_t* out) {
     std::memset(out, 0, m.lmhead_pool_bytes);
     for (const auto& op : m.lmhead_ops) apply_op(op, f, 0, out, m.lmhead_pool_bytes, m.chunk_bytes, m.real_vocab);
+}
+
+void pack_draft_head(const Manifest& m, const WeightFile& f, uint8_t* out) {
+    std::memset(out, 0, m.draft_head.pool_bytes);
+    for (const auto& op : m.draft_head.ops) apply_op(op, f, 0, out, m.draft_head.pool_bytes, m.chunk_bytes, m.real_vocab);
 }
 
 // Which of (t, h, w) rotary pair i takes. transformers' apply_interleaved_mrope: every pair

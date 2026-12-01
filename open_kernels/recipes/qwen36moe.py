@@ -94,7 +94,10 @@ def router_split(spec: ModelSpec | None = None) -> bool:
 
 # Timing-only ablations of the layer_x main cores (xcommon.py): outputs are garbage, the DMA
 # is unchanged. In the build key so a probe set never shares a key with a real one.
-_LAYER_PROBE_VARS = ("UX_WRING", "UX_WORDER", "UX_RSPLIT", "UX_SEQ", "LX_NULL_GEMV", "LX_NULL_DN", "X_WRING", "X_WORDER", "X_SEQ", "X_SEQ_FULL", "X_WRING_AX", "X_WUG", "QWEN36MOE_MB_NT", "QWEN36MOE_LMHEAD_Q6", "QWEN36MOE_LMHEAD_Q6_SPLIT")
+_LAYER_PROBE_VARS = ("UX_WRING", "UX_WORDER", "UX_RSPLIT", "UX_SEQ", "LX_NULL_GEMV", "LX_NULL_DN", "X_WRING", "X_WORDER", "X_SEQ", "X_SEQ_FULL", "X_WRING_AX", "X_WUG", "QWEN36MOE_MB_NT", "QWEN36MOE_LMHEAD_Q6", "QWEN36MOE_LMHEAD_Q6_SPLIT", "QWEN36MOE_DRAFT_VOCAB")
+
+
+_VERIFY_BUILD_VARS = ("VUX_ROWS", "VUX_TAB_NORTH", "QWEN36MOE_VERIFY_HEAD4")
 
 
 def probe_env() -> dict[str, str]:
@@ -109,7 +112,7 @@ def probe_env() -> dict[str, str]:
         e["OPEN_LAYER_MERGED_Q8"] = os.environ["OPEN_LAYER_MERGED_Q8"]
     if os.environ.get("OPEN_VERIFY_ONE_CTX"):
         e["OPEN_VERIFY_ONE_CTX"] = os.environ["OPEN_VERIFY_ONE_CTX"]
-    for k in _LAYER_PROBE_VARS:
+    for k in (*_LAYER_PROBE_VARS, *_VERIFY_BUILD_VARS, "OFLM_EXPORT_VERIFY"):
         if os.environ.get(k):
             e[k] = os.environ[k]
     return e
@@ -1718,9 +1721,6 @@ def shared_steps(spec: ModelSpec, kernel: str, a_xm: int, a_res: int) -> list[di
              "down": pre + "mlp.share_down_exps_proj.weight", "gate_inp": pre + "shared_expert_gate.weight"}]
 
 
-VERIFY_ROWS = 2
-
-
 def merged_verify(spec: ModelSpec) -> bool:
     """The verify pass on one image too (designs/layer_x/vux.py, OPEN-VERIFY-ONE-CONTEXT) when decode is merged;
     `OPEN_VERIFY_ONE_CTX=0` keeps vlx / vax on two contexts."""
@@ -1728,12 +1728,19 @@ def merged_verify(spec: ModelSpec) -> bool:
 
 
 def verify_rows(spec: ModelSpec) -> int:
-    """Rows of the MoE verify pass (designs/layer_x/vlx.py, vax.py): the q8-projection MoE spec with both layer
-    types, two contexts and the shared expert on the host; 0 for every other spec, whose export does not change."""
+    """Rows of the verify pass for a q8-projection MoE with both layer types and the shared expert on the host."""
     q8 = set(spec.q8_roles) if spec.q8_roles else set()
     ok = (spec.num_experts and spec.has_linear and spec.has_full and shared_host(spec)
           and {"attn", "linear", "linear_out"} <= q8 and os.environ.get("OFLM_EXPORT_VERIFY", "1") != "0")
-    return VERIFY_ROWS if ok else 0
+    if not ok:
+        return 0
+    rows = int(os.environ.get("VUX_ROWS", "2"))
+    if rows == 4 and not (merged_image(spec) and os.environ.get("OPEN_VERIFY_ONE_CTX", "1") != "0"
+                          and os.environ.get("VUX_TAB_NORTH") == "1"):
+        raise ValueError("VUX_ROWS=4 requires the merged verify image and VUX_TAB_NORTH=1")
+    if rows not in (2, 4):
+        raise ValueError(f"VUX_ROWS={rows}; expected 2 or 4")
+    return rows
 
 
 def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
@@ -1798,14 +1805,18 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
         # OPEN-VERIFY-ROWS-QWEN36MOE: row r's routed slot j is placeholder expert r * topk + j (moe_sequence slot0),
         # its state is slot r -> r + 1 of a (nr + 1)-slot linear state, its cache row and record are row r + 1
         out["globals"]["vxres"] = nr * spec.hidden * 4
-        out["globals"]["vhn"] = nr * spec.hidden * 2
-        out["globals"]["vlogits"] = nr * spec.vocab * 4
-        out["contexts"]["lmv"] = "lmv/final.xclbin"
-        out["kernels"]["lmv"] = {"context": "lmv", "insts": "lmv/insts.bin", "build": "lmv"}
-        # each row's final norm, then one head pass for every row (lm_head_q8 LMHEAD_ROWS); `name@r` is row r of a global
-        out["verify_tail"] = ([{"op": "run", "kernel": "ln", "args": [f"vxres@{r}", "zero", "normw", "xresf", f"vhn@{r}"]}
-                               for r in range(nr)]
-                              + [{"op": "run", "kernel": "lmv", "args": ["lmpool", "vhn", "vlogits"]}])
+        if nr % 2 == 0:
+            out["globals"]["vhn"] = nr * spec.hidden * 2
+            out["globals"]["vlogits"] = nr * spec.vocab * 4
+            out["contexts"]["lmv"] = "lmv/final.xclbin"
+            out["kernels"]["lmv"] = {"context": "lmv", "insts": "lmv/insts.bin", "build": "lmv"}
+            # each row's final norm, then the two-row head (lm_head_q8 LMHEAD_ROWS = 2): one pass for both rows at 2,
+            # one pass a pair at 4. `name@r` is row r of a global, `name@r:n` n rows from row r.
+            heads = ([["lmpool", "vhn", "vlogits"]] if nr == 2
+                     else [["lmpool", f"vhn@{r}:2", f"vlogits@{r}:2"] for r in range(0, nr, 2)])
+            out["verify_tail"] = ([{"op": "run", "kernel": "ln", "args": [f"vxres@{r}", "zero", "normw", "xresf", f"vhn@{r}"]}
+                                   for r in range(nr)]
+                                  + [{"op": "run", "kernel": "lmv", "args": a} for a in heads])
         vmerged = merged_verify(spec)
         vl_ctx, va_ctx = ("vlayer", "vlayer") if vmerged else ("vlx", "vax")
         out["contexts"][vl_ctx] = "vlx0/final.xclbin"
@@ -1979,6 +1990,23 @@ def gguf_view(spec: ModelSpec, base: dict) -> dict | None:
         if "lmv" in g["kernels"]:
             g["contexts"]["lmv6"] = "lmv6/final.xclbin"
             g["kernels"]["lmv_q6"] = {"context": "lmv6", "insts": "lmv6/insts.bin", "build": "lmv6"}
+            if verify_head4(spec):
+                g["contexts"]["lmv6_r4"] = "lmv6_r4/final.xclbin"
+                g["kernels"]["lmv4_q6"] = {"context": "lmv6_r4", "insts": "lmv6_r4/insts.bin", "build": "lmv6_r4"}
+                g["verify_tail_q6"] = ([step for step in g["verify_tail"] if step["kernel"] != "lmv"]
+                                       + [{"op": "run", "kernel": "lmv4_q6", "args": ["lmpool", "vhn", "vlogits"]}])
+        dv = draft_vocab(spec)
+        if dv is not None:
+            # OPEN-DRAFT-HEAD-VOCAB: the MTP draft's head over the DRAFT_VOCAB_N tokens the family writes most, on the
+            # GGUF's Q6_K codes of those rows (the same chunk format and split order as lm_head_q6)
+            n = DRAFT_VOCAB_N
+            g["draft_head"] = {"kernel": "lmd_q6", "rows": n, "vocab_bitmap": dv,
+                               "pool_bytes": roundup(n // 32 * (spec.hidden // 256) * LMHEAD_Q6_CHUNK, MB),
+                               "ops": [dict(pk["lm_head_q6"]["ops"][0])]}
+            g["globals"]["dlmpool"] = g["draft_head"]["pool_bytes"]
+            g["globals"]["dlogits"] = n * 4
+            g["contexts"]["lmd6"] = "lmd6/final.xclbin"
+            g["kernels"]["lmd_q6"] = {"context": "lmd6", "insts": "lmd6/insts.bin", "build": "lmd6"}
     pk["embed"]["tensor"] = GGUF_GLOBALS[pk["embed"]["tensor"]]
     pk["norm"]["tensor"] = GGUF_GLOBALS[pk["norm"]["tensor"]]
     return g
@@ -1991,10 +2019,33 @@ LMHEAD_Q6_CHUNK, LMHEAD_Q6_PER_CALL = 6784, 2
 LMHEAD_Q6_SPLIT = int(os.environ.get("QWEN36MOE_LMHEAD_Q6_SPLIT", "2"))
 
 
+# OPEN-DRAFT-HEAD-VOCAB: the MTP draft scores only these tokens (make_draft_vocab.py; 32,768 of Qwen3.5/3.6's 248,320,
+# 98.1 % of the 9B's code tokens and 98.7 % of its chat / math tokens). QWEN36MOE_DRAFT_VOCAB=1 at export enables it.
+DRAFT_VOCAB_N = 32768
+DRAFT_VOCAB_FILE = os.path.join(os.path.dirname(__file__), "data", "qwen35_draft_vocab_32k.bits")
+
+
+def draft_vocab(spec: ModelSpec) -> str | None:
+    """The draft head's vocabulary as a base64 bitmap over spec.vocab (bit t = token t, little-endian bits), or None
+    when the set carries no draft head (no verify pass, no Q6 head, another vocabulary, or switched off)."""
+    import base64
+    if os.environ.get("QWEN36MOE_DRAFT_VOCAB") != "1" or verify_rows(spec) != 4 or not lmhead_q6_on(spec):
+        return None
+    raw = open(DRAFT_VOCAB_FILE, "rb").read()
+    if len(raw) * 8 != spec.vocab or sum(bin(b).count("1") for b in raw) != DRAFT_VOCAB_N:
+        return None
+    return base64.b64encode(raw).decode()
+
+
 def lmhead_q6_on(spec: ModelSpec) -> bool:
     """Whether the kernel set carries the Q6 head (QWEN36MOE_LMHEAD_Q6=0 at export leaves it out)."""
     return (os.environ.get("QWEN36MOE_LMHEAD_Q6", "1") != "0" and spec.vocab % (128 * LMHEAD_Q6_SPLIT) == 0
             and spec.hidden % 256 == 0 and not spec.hadamard)
+
+
+def verify_head4(spec: ModelSpec) -> bool:
+    """Opt in to sharing the Q6 verify head's weight stream between both pairs of rows."""
+    return os.environ.get("QWEN36MOE_VERIFY_HEAD4") == "1" and verify_rows(spec) == 4
 
 
 # GGUF projection types the q4_1 law holds with their codes kept (q35_put)
@@ -2081,14 +2132,17 @@ def builds(spec: ModelSpec, max_ctx: int = 4096) -> dict[str, dict]:
         if spec.has_full:
             b["ax0"] = {"design": "layer_x/ax.py", "build_dir": f"layer_x/build_ax0{sfx}", "env": {"AX_PART": "0"}}
             b["ax1"] = {"design": "layer_x/ax.py", "build_dir": f"layer_x/build_ax1{sfx}", "env": {"AX_PART": "1"}}
-    if verify_rows(spec):
+    if verify_rows(spec) and verify_rows(spec) % 2 == 0:
+        # the two-row head, once a pair of rows
         b["lmv"] = {"design": "lm_head_q8/lm_head_q8.py", "build_dir": "lm_head_q8/build_rows2",
                     "env": {"LMHEAD_N": str(spec.vocab), "LMHEAD_K": str(spec.hidden),
-                            "LMHEAD_CORES": str(LIMITS["n_cols"]), "LMHEAD_ROWS": str(verify_rows(spec))}}
+                            "LMHEAD_CORES": str(LIMITS["n_cols"]), "LMHEAD_ROWS": "2"}}
+    if verify_rows(spec):
         if merged_verify(spec):
+            vux_env = {v: os.environ[v] for v in ("VUX_ROWS", "VUX_TAB_NORTH") if os.environ.get(v)}
             for name, part in (("vlx0", 0), ("vlx1", 1), ("vax0", 2), ("vax1", 3)):
                 b[name] = {"design": "layer_x/vux.py", "build_dir": f"layer_x/build_vux{part}{sfx}",
-                           "env": {"VUX_PART": str(part)}}
+                           "env": {"VUX_PART": str(part), **vux_env}}
         else:
             for d in ("vlx", "vax"):
                 for part in (0, 1):
@@ -2106,6 +2160,12 @@ def builds(spec: ModelSpec, max_ctx: int = 4096) -> dict[str, dict]:
         if "lmv" in b:
             b["lmv6"] = {"design": "lm_head_q8/lm_head_q8.py", "build_dir": "lm_head_q8/build_q6_rows2",
                          "env": {**b["lmv"]["env"], **q6}}
+            if verify_head4(spec):
+                b["lmv6_r4"] = {"design": b["lmv6"]["design"], "build_dir": "lm_head_q8/build_q6_rows4",
+                                "env": {**b["lmv6"]["env"], "LMHEAD_ROWS": "4"}}
+        if draft_vocab(spec) is not None:
+            b["lmd6"] = {"design": "lm_head_q8/lm_head_q8.py", "build_dir": f"lm_head_q8/build_q6_n{DRAFT_VOCAB_N}",
+                         "env": {**b["lm_head_q8"]["env"], **q6, "LMHEAD_N": str(DRAFT_VOCAB_N)}}
     if spec.quant == "q4_1":
         # The GGUF-direct twins: the same layer designs against the f32-scale pool
         # layout (the q4_1 codes with f32 block scales). The env says which variant
@@ -2122,6 +2182,7 @@ def builds(spec: ModelSpec, max_ctx: int = 4096) -> dict[str, dict]:
 # the design sources a build of this recipe depends on (for the build key), relative to open_kernels/
 GEN_KERNELS = "designs/layer_x/gen_kernels.py"      # the design's kernel-TU generator (export_qwen36_kernels.py runs it per spec)
 KERNEL_SOURCES = [
+    "recipes/data/qwen35_draft_vocab_32k.bits",
     "designs/layer_x/*.py", "designs/layer_x/*.h",
     "designs/gemv_q4/gemv_q4.h", "designs/gemv_q4/gemv_tab.h", "designs/gemv_q4/gemv_q4.py",
     "designs/attn/*.cc", "designs/attn/*.h",

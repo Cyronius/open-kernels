@@ -158,6 +158,7 @@ struct Args {
     int bench_step = 0;             // --bench-step N: the REAL step, min of N, at --at-position
     std::string bench_kernel;       // --bench-kernel NAME:REPS[:LAYER]: one kernel, over and over
     int verify_check = 0;           // --verify-check N: N verify passes against plain steps (OPEN-VERIFY-ROWS-QWEN36MOE)
+    std::vector<int> continuation;  // --continuation-ids-file: teacher forcing for the verify or MTP check
     int mtp_accept = 0;             // --mtp-accept N: N greedy plain steps, each scored against the MTP layer's draft
     int spec_mtp = 0;               // --spec-mtp N: N greedy tokens plain, then by MTP draft + verify pass; compared and timed
     std::string pmode = "performance";   // --pmode: the NPU power mode to set first ("none" leaves it)
@@ -282,6 +283,13 @@ Args parse(int argc, char** argv) {
         else if (k == "--bench-step") a.bench_step = std::atoi(val().c_str());
         else if (k == "--bench-kernel") a.bench_kernel = val();
         else if (k == "--verify-check") a.verify_check = std::atoi(val().c_str());
+        else if (k == "--continuation-ids-file") {
+            const auto path = val();
+            std::ifstream f(path);
+            std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            a.continuation = parse_ids(s);
+            if (a.continuation.empty()) { std::fprintf(stderr, "no continuation IDs in %s\n", path.c_str()); std::exit(2); }
+        }
         else if (k == "--mtp-accept") a.mtp_accept = std::atoi(val().c_str());
         else if (k == "--spec-mtp") a.spec_mtp = std::atoi(val().c_str());
         else if (k == "--pmode") a.pmode = val();
@@ -312,13 +320,19 @@ Args parse(int argc, char** argv) {
         else { std::fprintf(stderr, "unknown option %s\n", k.c_str()); std::exit(2); }
     }
     if (no_draft) a.cfg.draft = false;
+    if (!a.continuation.empty() && a.verify_check <= 0 && a.spec_mtp <= 0) {
+        std::fprintf(stderr, "--continuation-ids-file requires --verify-check N or --spec-mtp N\n");
+        std::exit(2);
+    }
     if (a.cfg.model_dir.empty() || a.cfg.kernel_dir.empty() || (a.ids.empty() && a.ids_list.empty())) {
         std::fprintf(stderr, "usage: open_qwen36_cli --model <dir> --kernels <dir> --ids 1,2,3 [--max-tokens N] "
                              "[--layers N] [--max-ctx N] [--dump-logits <prefix>] [--twice] [--at-position P] "
                              "[--gemm-block] [--block-major] [--prefill-logits] [--bench N[:LAYER]] [--bench-decode N] "
                              "[--bench-step N] [--bench-kernel NAME:REPS[:LAYER]] [--pmode MODE] "
                              "[--prefill-mode fast|lean|accurate|bfp16] [--ids2 1,2 | --ids2-file <path>] "
-                             "[--ids-list <file> --list-out <dir>] [--rows-check N] [--uno N] "
+                             "[--ids-list <file> --list-out <dir>] [--verify-check N | --spec-mtp N] "
+                             "[--continuation-ids-file <path>] "
+                             "[--rows-check N] [--uno N] "
                              "[--spec N [--spec-mode adaptive|lookup|lookup-uno|uno|plain] [--spec-ngram NMAX[:NMIN]] "
                              "[--spec-no-extend] [--no-draft]] [--spec-probe N --spec-dump <json> [--spec-probe-seed]]\n");
         std::exit(2);
@@ -930,6 +944,12 @@ int main(int argc, char** argv) {
     try {
         auto t0 = std::chrono::steady_clock::now();
         Core core(a.cfg);
+        if (std::any_of(a.continuation.begin(), a.continuation.end(), [&](int id) {
+                return id < 0 || static_cast<size_t>(id) >= core.real_vocab();
+            })) {
+            std::fprintf(stderr, "--continuation-ids-file contains a token outside the model vocabulary\n");
+            return 2;
+        }
         core.load_weights();
         // Stage 2.7: the runtime decode route (env only set the initial one).
         // Stage 2.10 P6: auto is the default when nothing named a route --
@@ -947,12 +967,21 @@ int main(int argc, char** argv) {
         }
         if (!a.images.empty()) return run_images(core, a);
         if (a.spec_mtp) {
-            if (!core.mtp_ready() || core.verify_rows() != 2) {
-                std::fprintf(stderr, "--spec-mtp: needs OFLM_OPEN_MTP=1, OFLM_OPEN_VERIFY=1 and a 2-row verify pass\n");
+            if (!core.mtp_ready() || core.verify_rows() < 2) {
+                std::fprintf(stderr, "--spec-mtp: needs OFLM_OPEN_MTP=1, OFLM_OPEN_VERIFY=1 and a verify pass\n");
+                return 2;
+            }
+            const bool fixed = !a.continuation.empty();
+            if (a.spec_mtp < 2 || (fixed && static_cast<size_t>(a.spec_mtp) > a.continuation.size())) {
+                std::fprintf(stderr, "--spec-mtp needs at least two tokens and N continuation IDs when teacher forced\n");
                 return 2;
             }
             using Ms = std::chrono::duration<double, std::milli>;
             const size_t P = a.ids.size(), nv = core.logits().size(), N = static_cast<size_t>(a.spec_mtp);
+            if (P == 0 || P > core.max_ctx() || N - 1 > core.max_ctx() - P) {
+                std::fprintf(stderr, "--spec-mtp: prompt and continuation exceed context capacity\n");
+                return 2;
+            }
             // the prompt by plain steps, the MTP cache row i written from (token i + 1, h_i) as it goes
             std::vector<float> h;
             for (size_t i = 0; i < P; ++i) {
@@ -960,14 +989,14 @@ int main(int argc, char** argv) {
                 h = core.hidden_row(false, 0);
                 if (i + 1 < P && !std::getenv("OFLM_MTP_NOWARM")) core.mtp_step(a.ids[i + 1], h.data(), static_cast<int>(i), false);
             }
-            const int seed0 = argmax_bf16(core.logits(), nv);
+            const int seed0 = fixed ? a.continuation.front() : argmax_bf16(core.logits(), nv);
             const auto h0 = h;
             const auto snap = core.checkpoint();
             std::vector<int> plain{seed0};
             auto tp = std::chrono::steady_clock::now();
             while (plain.size() < N) {
                 core.step(plain.back(), true);
-                plain.push_back(argmax_bf16(core.logits(), nv));
+                plain.push_back(fixed ? a.continuation[plain.size()] : argmax_bf16(core.logits(), nv));
             }
             const double plain_ms = Ms(std::chrono::steady_clock::now() - tp).count() / (N - 1);
             core.restore(snap);
@@ -975,44 +1004,80 @@ int main(int argc, char** argv) {
             int p = static_cast<int>(P), s = seed0, cycles = 0, two = 0;
             std::vector<float> hp = h0;
             double draft_ms = 0, verify_ms = 0, commit_ms = 0;
+            const size_t R = core.verify_rows();
+            std::vector<size_t> taken_hist(R, 0);       // cycles by drafts taken
+            size_t drafted = 0, kept = 0;
             auto ts = std::chrono::steady_clock::now();
             while (spec.size() < N) {
-                auto t1 = std::chrono::steady_clock::now();
-                const int d = core.mtp_step(s, hp.data(), p - 1, true);
-                auto t2 = std::chrono::steady_clock::now();
-                const int rows[2] = {s, d};
-                int am[2];
-                core.step_verify(rows, am, false);
-                auto t3 = std::chrono::steady_clock::now();
-                const auto h_p = core.hidden_row(true, 0), h_p1 = core.hidden_row(true, 1);
-                ++cycles;
-                if (am[0] == d) {
-                    ++two;
-                    core.verify_commit(2);
-                    spec.push_back(d);
-                    spec.push_back(am[1]);
-                    core.mtp_step(d, h_p.data(), p, false);
-                    s = am[1];
-                    hp = h_p1;
-                    p += 2;
-                } else {
-                    core.verify_commit(1);
-                    spec.push_back(am[0]);
-                    s = am[0];
-                    hp = h_p;
-                    p += 1;
+                const size_t remaining = core.max_ctx() - static_cast<size_t>(p);
+                if (remaining < R) {
+                    core.step(s, true);
+                    hp = core.hidden_row(false, 0);
+                    s = fixed ? plain[spec.size()] : argmax_bf16(core.logits(), nv);
+                    spec.push_back(s);
+                    ++p;
+                    continue;
                 }
+                const auto t1 = std::chrono::steady_clock::now();
+                std::vector<int> drafts{core.mtp_step(s, hp.data(), p - 1, true)};
+                while (drafts.size() < R - 1)
+                    drafts.push_back(core.mtp_chain(drafts.back(), p - 1 + static_cast<int>(drafts.size())));
+                auto t2b = std::chrono::steady_clock::now();
+                std::vector<int> rows(R, drafts.back()), am(R);
+                rows[0] = s;
+                for (size_t i = 0; i < drafts.size(); ++i) rows[i + 1] = drafts[i];
+                core.step_verify(rows.data(), am.data(), false);
+                size_t n = 0;                               // drafts taken: row i's own token is draft i
+                while (n < drafts.size()) {
+                    const size_t t = spec.size() + n;
+                    if (fixed && t >= N) break;
+                    if (drafts[n] != (fixed ? plain[t] : am[n])) break;
+                    ++n;
+                }
+                auto t3 = std::chrono::steady_clock::now();
+                std::vector<std::vector<float>> hrow(n + 1);
+                for (size_t i = 0; i <= n; ++i) hrow[i] = core.hidden_row(true, i);
+                ++cycles;
+                ++taken_hist[n];
+                drafted += drafts.size();
+                kept += n;
+                // rows 0 .. n are kept; each taken draft's MTP cache row is rewritten from its real hidden state
+                core.verify_commit(n + 1);
+                two += n >= 1;
+                for (size_t i = 0; i < n; ++i) {
+                    spec.push_back(drafts[i]);
+                    core.mtp_step(drafts[i], hrow[i].data(), p + static_cast<int>(i), false);
+                }
+                if (!fixed || spec.size() < N) {
+                    s = fixed ? plain[spec.size()] : am[n];
+                    spec.push_back(s);
+                }
+                hp = hrow[n];
+                p += static_cast<int>(n) + 1;
                 auto t4 = std::chrono::steady_clock::now();
-                draft_ms += Ms(t2 - t1).count();
-                verify_ms += Ms(t3 - t2).count();
+                draft_ms += Ms(t2b - t1).count();
+                verify_ms += Ms(t3 - t2b).count();
                 commit_ms += Ms(t4 - t3).count();
             }
             const double spec_ms = Ms(std::chrono::steady_clock::now() - ts).count() / (spec.size() - 1);
             spec.resize(N);
             std::printf("plain %.1f ms/token; MTP+verify %.1f ms/token (%.2fx), %d cycles, %d took both rows (%.1f %%)\n",
-                        plain_ms, spec_ms, plain_ms / spec_ms, cycles, two, 100.0 * two / cycles);
-            std::printf("  per cycle: draft %.1f, verify %.1f, commit + catch-up %.1f ms\n", draft_ms / cycles,
-                        verify_ms / cycles, commit_ms / cycles);
+                        plain_ms, spec_ms, plain_ms / spec_ms, cycles, two, cycles ? 100.0 * two / cycles : 0.0);
+            if (R > 2 && cycles) {
+                size_t toks = 0;
+                for (size_t n = 0; n < R; ++n) toks += (n + 1) * taken_hist[n];
+                std::printf("  %zu rows a pass: %.2f tokens a cycle, %.2f drafts a cycle; cycles by drafts taken 0..%zu:", R,
+                            double(toks) / cycles, double(drafted) / cycles, R - 1);
+                for (size_t n : taken_hist) std::printf(" %zu", n);
+                std::printf("\n");
+            }
+            std::printf("  per cycle: draft %.1f, verify %.1f, commit + catch-up %.1f ms\n", draft_ms / std::max(cycles, 1),
+                        verify_ms / std::max(cycles, 1), commit_ms / std::max(cycles, 1));
+            if (fixed) {
+                std::printf("MTP teacher-forced: %zu of %zu drafts matched the fixed continuation (%zu tokens)\n",
+                            kept, drafted, N);
+                return 0;
+            }
             std::printf("%s\n", spec == plain ? "SPEC IDENTICAL" : "SPEC DIFFERS");
             return spec == plain ? 0 : 1;
         }
@@ -1041,12 +1106,12 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (a.verify_check) {
-            // Each cycle: plain steps from a checkpoint, then the verify pass from the same checkpoint over the same
-            // two tokens; every row's logits must be bit-identical, and the step after the commit too.
+            // Compare each kept verify row and the step after commit with plain steps from the same checkpoint.
             const size_t V = core.verify_rows();
-            if (V != 2) { std::fprintf(stderr, "--verify-check: needs OFLM_OPEN_VERIFY=1 and a 2-row verify pass\n"); return 2; }
+            if (V < 2) { std::fprintf(stderr, "--verify-check: needs OFLM_OPEN_VERIFY=1 and a verify pass\n"); return 2; }
             const size_t P = a.ids.size(), nv = core.logits().size();
-            for (size_t i = 0; i < P; ++i) core.step(a.ids[i], i + 1 == P);
+            if (a.gemm_block && core.layer_major_ok() && !a.block_major) core.step_gemm_prompt(a.ids, true);
+            else for (size_t i = 0; i < P; ++i) core.step(a.ids[i], i + 1 == P);
             int t0 = argmax_bf16(core.logits(), nv);
             int fails = 0;
             auto cmp = [&](const char* what, const std::vector<float>& ref, const float* got) {
@@ -1059,24 +1124,42 @@ int main(int argc, char** argv) {
             };
             for (int c = 0; c < a.verify_check; ++c) {
                 const int p = core.position();
-                const size_t keep = 1 + (c % 2 == 0);       // alternate: commit both rows, then only row 0
+                // alternate: commit every row, then fewer (at two rows: both, then only row 0; at more, the short
+                // commits walk 1 .. V - 1). The rows after the kept ones carry wrong tokens.
+                const size_t keep = c % 2 == 0 ? V : 1 + static_cast<size_t>(c / 2) % (V - 1);
+                if (static_cast<size_t>(p) + V >= core.max_ctx()) {
+                    std::fprintf(stderr, "--verify-check: need %zu positions from %d, capacity %zu\n", V + 1, p, core.max_ctx());
+                    return 2;
+                }
                 const auto snap = core.checkpoint();
-                std::vector<std::vector<float>> ref(3);
-                int am[2], tok[3] = {t0, 0, 0};
-                for (int j = 0; j < 3; ++j) {
+                std::vector<std::vector<float>> ref(V + 1);
+                std::vector<int> am(V), tok(V + 1, 0);
+                const bool fixed = !a.continuation.empty();
+                if (fixed) {
+                    const size_t offset = static_cast<size_t>(p) - P;
+                    if (offset + tok.size() > a.continuation.size()) {
+                        std::fprintf(stderr, "--verify-check: continuation is too short for cycle %d\n", c + 1);
+                        return 2;
+                    }
+                    std::copy_n(a.continuation.begin() + offset, tok.size(), tok.begin());
+                } else {
+                    tok[0] = t0;
+                }
+                for (size_t j = 0; j <= V; ++j) {
                     core.step(tok[j], true);
                     ref[j] = core.logits();
-                    if (j < 2) tok[j + 1] = argmax_bf16(ref[j], nv);
+                    if (!fixed && j < V) tok[j + 1] = argmax_bf16(ref[j], nv);
                 }
                 core.restore(snap);
                 core.step(tok[0], true);                        // control: a plain step again from the checkpoint
                 cmp("step again vs step", ref[0], core.logits().data());
                 core.restore(snap);
-                const int rows[2] = {tok[0], keep == 2 ? tok[1] : (tok[1] + 1) % static_cast<int>(nv)};
+                std::vector<int> rows(V);
+                for (size_t j = 0; j < V; ++j) rows[j] = j < keep ? tok[j] : (tok[j] + 1) % static_cast<int>(nv);
                 std::vector<std::vector<float>> dd, dv;
                 // OFLM_VERIFY_BISECT=1: the serial decode path adds the shared expert inside the block, so set
                 // OFLM_OPEN_SHARED_OVERLAP=0 too for a like-for-like layer table
-                const bool bisect = c == 0 && std::getenv("OFLM_VERIFY_BISECT");
+                const bool bisect = c == 0 && V == 2 && std::getenv("OFLM_VERIFY_BISECT");
                 if (bisect) {
                     // bisect: each layer's rows, two serial plain steps and then the verify pass
                     core.layer_dump_ = &dd;
@@ -1085,7 +1168,7 @@ int main(int argc, char** argv) {
                     core.restore(snap);
                     core.layer_dump_ = &dv;
                 }
-                core.step_verify(rows, am, true);
+                core.step_verify(rows.data(), am.data(), true);
                 core.layer_dump_ = nullptr;
                 if (bisect) {
                     const size_t H = dd.size() / 2, hid = dd[0].size();
@@ -1106,14 +1189,15 @@ int main(int argc, char** argv) {
                 std::printf("  verify: part0 %.1f, part1 %.1f, route %.1f, shared %.1f, heads %.1f ms\n", vt.part0_ms,
                             vt.part1_ms, vt.route_ms, vt.shared_ms, vt.lmhead_ms);
                 cmp("row 0 vs step", ref[0], core.verify_logits(0));
-                if (keep == 2) cmp("row 1 vs step", ref[1], core.verify_logits(1));
+                for (size_t r = 1; r < keep; ++r)
+                    cmp(("row " + std::to_string(r) + " vs step").c_str(), ref[r], core.verify_logits(r));
                 const auto tc = std::chrono::steady_clock::now();
                 core.verify_commit(keep);
                 std::printf("  commit %.2f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count());
                 core.step(tok[keep], true);
                 cmp("step after commit", ref[keep], core.logits().data());
                 if (core.position() != p + static_cast<int>(keep) + 1) { std::printf("  position %d\n", core.position()); ++fails; }
-                t0 = argmax_bf16(core.logits(), nv);
+                if (!fixed) t0 = argmax_bf16(core.logits(), nv);
             }
             std::printf("%s\n", fails ? "VERIFY CHECK FAIL" : "VERIFY CHECK PASS");
             return fails ? 1 : 0;

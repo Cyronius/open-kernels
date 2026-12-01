@@ -16,6 +16,8 @@ import sys
 from contextlib import contextmanager
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "open_kernels"))
 
@@ -137,3 +139,24 @@ def test_the_flavour_is_in_the_build_key():
     with flavour("1"):
         on1 = build_key(spec)
     assert off != on == on1
+
+
+def test_four_row_verify_is_an_explicit_export(monkeypatch):
+    from recipes.cache import build_key
+    from recipes.load import default_spec
+    from recipes.qwen36moe import builds, verify_rows
+
+    spec = dataclasses.replace(default_spec(), quant=dict.fromkeys(("attn", "linear", "linear_out", "shared"), "q8"))
+    for var in ("OPEN_LAYER_ONE_CTX", "OPEN_LAYER_MERGED_Q8", "OPEN_VERIFY_ONE_CTX", "OFLM_EXPORT_VERIFY",
+                "VUX_ROWS", "VUX_TAB_NORTH"):
+        monkeypatch.delenv(var, raising=False)
+    default_key = build_key(spec)
+    assert verify_rows(spec) == 2
+
+    monkeypatch.setenv("VUX_ROWS", "4")
+    with pytest.raises(ValueError, match="VUX_TAB_NORTH=1"):
+        verify_rows(spec)
+    monkeypatch.setenv("VUX_TAB_NORTH", "1")
+    assert build_key(spec) != default_key
+    assert verify_rows(spec) == 4
+    assert builds(spec)["vlx0"]["env"]["VUX_ROWS"] == "4"
