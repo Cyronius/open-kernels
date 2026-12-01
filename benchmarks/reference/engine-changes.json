@@ -119,8 +119,8 @@
       "id": "oflm-main-sync",
       "origin": "open-kernels: replay local manifest versions, model packers, attention routes and Windows phlegm build compatibility across OFLM main",
       "files": {
-        "src/gguf/gguf_file.cpp": "767ec3073aafd6563dff780aa382dc839fa3df93e62187d35a266c4c998d69d6",
-        "src/gguf/gguf_file.hpp": "fa4f63b24e3f460b7b3774e0cd4183fa144ca3cf12ed9b1f2d49e3367bb09b0e",
+        "src/gguf/gguf_file.cpp": "c74b3325235b8adabcf9fbddad86b9233c68faaf1de85cc1d38a1e41a30539c8",
+        "src/gguf/gguf_file.hpp": "5291edaf025dc01e75b6344e532e3e89628e33b52b7a78c353ae89db55daf1af",
         "src/open_qwen36/attn_window_test.cpp": "82df3625213d99b47e3d4c0b4ea8a440e85c4b122a43ac67541f6d2a2aad189e",
         "src/open_qwen36/kvslice_patch_test.cpp": "4fcaea953646fd065348499283e2721cfa6d6623352e636d0110f2a0f7fa5c04"
       }
@@ -246,6 +246,662 @@
       "files": {
         "src/open_qwen36/core.cpp": "1fc2473c730b6094d75f5b2bd7869c53cd663cce3e2683589d74fe3885317129",
         "src/open_qwen36/core.hpp": "6487c4b997076eea1672683d06dbb9f788d399aa03a60858cb2dc0ddcf382413"
+      }
+    },
+    {
+      "id": "gptoss-granite-engine-merge",
+      "origin": "open-kernels: f36f54fa92e6a0535e05cf4312262a986a43db49 merges the GPT-OSS and Granite engine changes, carried into main by d3a75d7faf4c2526421f5ebb59093f45e179d6d4",
+      "files": {
+        "src/open_qwen36/core.cpp": "1fc2473c730b6094d75f5b2bd7869c53cd663cce3e2683589d74fe3885317129",
+        "src/open_qwen36/core.hpp": "6487c4b997076eea1672683d06dbb9f788d399aa03a60858cb2dc0ddcf382413",
+        "src/open_qwen36/engine.cpp": "d8be3f289f8cc215a781bbbc4e6778797eac3bcf91b205e13fb7857509b613ef",
+        "src/open_qwen36/manifest.cpp": "189c4f0ed26efd7253b2a562e449f61b028e8fafa42dd6f256962b03b64dda8d",
+        "src/open_qwen36/manifest.hpp": "b18868f5e6db3354d0764609ab7b46238bdbf4793785f0481e0aa3fcb6a2391d"
+      }
+    },
+    {
+      "id": "inkling2-iq4-nl-reader",
+      "origin": "open-kernels: host IQ4_NL blocks and flattened expert rows for Inkling 2 Mini GGUF bring-up",
+      "files": {
+        "src/open_qwen36/gguf_file.cpp": "111767764e9145a5039f997bb2880f07e8bdc8ead1e6b1a3953831c14b14834f",
+        "src/open_qwen36/gguf_file.hpp": "2143e1cabf3e3047358f521aaf2e366927dbaee292cf3f7db677b177a60cf20a",
+        "src/open_qwen36/gguf_pack_test.cpp": "891de7d3c90a7bf3e881bf14469a1fa40677a20e493079105cb3afdcce914b33"
+      }
+    },
+    {
+      "id": "inkling2-native-host",
+      "origin": "open-kernels: fixed-loop Inkling 2 Mini GGUF host execution, per-visit sequence state and no-XRT parity driver",
+      "files": {
+        "src/open_qwen36/CMakeLists.txt": "786ebe05bf76ca53a35917e8a35ee21ae9857e5c7248abe25e0737b35f65379d",
+        "src/open_qwen36/gguf_file.cpp": "cc2f2896fc5176644f180f66418c9a66c5d1836c65962e6e05ea9911b72fa085",
+        "src/open_qwen36/gguf_file.hpp": "481619660ff2cdf637c93adac8f4e9f0181d20330449fb6d839b8d1df58af4db",
+        "src/open_qwen36/gguf_pack_test.cpp": "7c9defcd7510d3bfcd6f4ee02cdd58e152f399695474ba3193d0ca9a0abda9e1",
+        "src/open_qwen36/inkling2_host.cpp": "b6b39fcb2fe0cf46ea0a358e433eee0e321a53915b2db8b2a509ee0a5c74bd9a",
+        "src/open_qwen36/inkling2_host.hpp": "1b713a29073180e39b8acf9abe2465f76e062de35e0ff539aa6394539b745f1a",
+        "src/open_qwen36/inkling2_host_check.cpp": "0987d7e86e6494fd4eb9f56467d5c3e317991d4f375882bc257e23ecfaa9a0bf"
+      }
+    },
+    {
+      "id": "inkling2-routed-npu-experts",
+      "origin": "open-kernels: single-token Inkling 2 Mini decode with resident IQ4_NL and Q8_0 expert pools and one XRT context",
+      "files": {
+        "src/open_qwen36/CMakeLists.txt": "2ed07b93eccb0a6ec44257a1836b4c66815fbc09e8d16ff9664269984a79c04e",
+        "src/open_qwen36/inkling2_host.cpp": "768cc59dcada88c9828415fbdf92ac29a91671a39cccffe88ffc6fa01e77a1ef",
+        "src/open_qwen36/inkling2_host.hpp": "8933083a8c8e9f1d484db4150684806ff09cbded09a8e954cd177cbf5f3c9f9a",
+        "src/open_qwen36/inkling2_host_check.cpp": "52062cdec1d91c84d9f3f9086d902d11fc2feb8de839faa8840a12b72ef5a5ac",
+        "src/open_qwen36/inkling2_npu.cpp": "c8973a78e7b5a6f632f4646d8abe2afc8f7aab6ab475459d2d0455957e46cbdf",
+        "src/open_qwen36/inkling2_npu.hpp": "dd5d245c84d9b617af7beb33df81da04556f786b42b7a7beb9db9641fa7721cb",
+        "src/open_qwen36/pools.cpp": "c9540399efb215e2697078dbc9feb9f346cab5c6928b47d70e8f8659c4399db0",
+        "src/open_qwen36/pools.hpp": "e65dce9b23cf00947fbe3b2141cae6982f4496997b41230e17554aeeb564d07d"
+      }
+    },
+    {
+      "id": "inkling2-npu-q8-head",
+      "origin": "open-kernels: version-2 Inkling 2 bundle with a resident Q8 head, GGUF artifact declarations, and an explicit dispatch timeout for phlegm",
+      "files": {
+        "src/open_qwen36/gguf_pack_test.cpp": "cfa51acf603658777cc89abe1e61996ebb75e7dfa471de5d359049bcc3331344",
+        "src/open_qwen36/inkling2_host.cpp": "c69b87d30a9edfd7e34fd2e231c972afa7c0af9953b15b22ce21de9651fd7bd2",
+        "src/open_qwen36/inkling2_host.hpp": "71e4629cf8ac7f8f6ff1fc31539bb203926976448f3fbced1395965cfe2dc30b",
+        "src/open_qwen36/inkling2_npu.cpp": "58cbdb83941fe8b6bb3add92be509bb9d1954292fac55967b5dabe33dda9718b",
+        "src/open_qwen36/inkling2_npu.hpp": "c143b998df35f3076ecd969952aea54323808ee2179c2f500b5105d60aa9fc14",
+        "src/open_qwen36/pools.cpp": "5a112afa0baf458026164aea9021c136f8df29520a58f54f5a1a4c54a83a9321",
+        "src/open_qwen36/pools.hpp": "17bbc7f2ef9dbd8ce2cf0026dc677006495f7ba0e4c2e3565368ad738859b59e"
+      }
+    },
+    {
+      "id": "inkling2-expert-block",
+      "origin": "open-kernels: version-3 Inkling 2 bundle with compact IQ4_NL/Q8_0 expert GEMMs for block prefill and retained grouped GEMV decode",
+      "files": {
+        "src/open_qwen36/inkling2_host.cpp": "c7e1183c8bbf6ef8050ad3b4e10e4251f64451d8dc46090188e57bb7fdff3056",
+        "src/open_qwen36/inkling2_host.hpp": "32f6f4b869df831f5b7f3fe7999b71ca0800d74e440b52f600acf01db78b0f3d",
+        "src/open_qwen36/inkling2_npu.cpp": "a38eae2e6526a0b628e54e9081c7fc1c961f814a91e16e636f5815501eee5876",
+        "src/open_qwen36/pools.cpp": "23b85c7ac3298fcf4ab2c93849edac9defd6287360b62652db21075a2184dfcf",
+        "src/open_qwen36/pools.hpp": "ce50caf4b2eda70241e1d72dec08af517932048e52cca0136962cdebc6d8dd80"
+      }
+    },
+    {
+      "id": "inkling2-shared-expert-pool",
+      "origin": "open-kernels: version-4 Inkling 2 bundle with one compact IQ4_NL/Q8_0 weight pool used by grouped decode and block prefill",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "5b2db0af2364981209bc186f674004411459dcae5d2bc9e67aa4d9c5c4175ca5",
+        "src/open_qwen36/pools.cpp": "7b61070a1c045a54e3e4bf98aff2be77e4d1002059c98af3da6c9126f856cb42",
+        "src/open_qwen36/pools.hpp": "e4261f4d54554a81200384d81f55b8fd920dacdc13d06477ee56872aeba7f8db"
+      }
+    },
+    {
+      "id": "inkling2-relative-attention",
+      "origin": "open-kernels: optional version-5 Inkling 2 bundle with streamed relative-position NPU attention and host KV staging",
+      "files": {
+        "src/open_qwen36/inkling2_host.hpp": "ffc461df214ca54d526e16f8b10800e3f97b48ff4152f72e2eb546ec04b8ddd3",
+        "src/open_qwen36/inkling2_host.cpp": "bc049e1b670f567aa8805c93deee9c84fc2b32ea2fdd9f2d03a418363b5aa117",
+        "src/open_qwen36/inkling2_npu.cpp": "60e2f9bdb7183b0a8e705ab047a3d0ae3ac7b407eb04b2bc0fd71a62f33c7fc4"
+      }
+    },
+    {
+      "id": "inkling2-shared-decode-context",
+      "origin": "open-kernels: optional version-6 Inkling 2 bundle sharing attention and grouped expert decode contexts by quant format",
+      "files": {
+        "src/open_qwen36/inkling2_host.hpp": "4ce4b7b5cf8753ed5ff03badc00b7f0295a9f1546f9620fc5a5aa3999023152b",
+        "src/open_qwen36/inkling2_host.cpp": "33a8ce3481b39d997ec358eb29ada7efe13d74704ca4f2e38320e9e2e06a3ff1",
+        "src/open_qwen36/inkling2_npu.cpp": "91dabb1f6a918c06f5a21496f5892f9e63fe6fa584ab311e1aa5fd6db31b19ef"
+      }
+    },
+    {
+      "id": "inkling2-grouped-block-prefill",
+      "origin": "open-kernels: version-7 Inkling 2 bundle batching eight expert slices per launch during prefill",
+      "files": {
+        "src/open_qwen36/inkling2_host.cpp": "e19b5ea474b2bbff1ef2c07f8019cef2e1c088bbc72aad3ae33918232985780a",
+        "src/open_qwen36/inkling2_host.hpp": "c17a7252606e5ced451d2811c83272865addbb11d9b090cba11516626f73fcdb",
+        "src/open_qwen36/inkling2_npu.cpp": "502a5c9819f17be254ee5b5390d071c517dfd5fe048a134b7187a0c62414cefa",
+        "src/open_qwen36/pools.cpp": "cd5af0ef3955ffccb23390c76cbf294cd63fbd1db3e83082e82d7db1500d4aaa",
+        "src/open_qwen36/pools.hpp": "87d66ead47a6514e8de8d010e1939cd6e85e374b19c868a98ad89b74d1abe613"
+      }
+    },
+    {
+      "id": "inkling2-dense-block-prefill",
+      "origin": "open-kernels: version-8 Inkling 2 bundle with split-scale Q8 dense attention projections for block prefill",
+      "files": {
+        "src/open_qwen36/gguf_pack_test.cpp": "181a2b38484bb6ed315cfb8c3e71ea81f59a6cc73a4860225faab6de4a894af4",
+        "src/open_qwen36/inkling2_host.cpp": "1294a68fe6f6ad6444ea9fdaa74a54fcaf17fe6399eabb721a693c88c0b16c05",
+        "src/open_qwen36/inkling2_host.hpp": "237958d7c4483373a93451a8f334f47de511ab99b2e0a13031f885a5bdbbacb6",
+        "src/open_qwen36/inkling2_npu.cpp": "88a45450ed35bb8db3c7e5d6f1228bc1a70d6ecedaf5725d6670ada870c409a8",
+        "src/open_qwen36/pools.cpp": "3da46dde30a4c5dececaf887486ac65f307530128a9c8332d019d1e7e5339b44",
+        "src/open_qwen36/pools.hpp": "788c7494e4c4afab14f5a1e80e8fbe896de79b45e4e9d19c5860ff3662ea1fa0"
+      }
+    },
+    {
+      "id": "inkling2-reuse-full-attention-key-prefix",
+      "origin": "open-kernels: reuse uploads of complete full-attention K/V tiers outside the block's relative-position extent",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "dab54504cc636652bb1aee6dd49bcbe5711f10f21f8eb20b65d6de9a7bf0a102"
+      }
+    },
+    {
+      "id": "inkling2-native-vision-host",
+      "origin": "open-kernels: BF16 mmproj vision tower and direct mixed image rows through the Inkling 2 Mini text sequence",
+      "files": {
+        "src/open_qwen36/CMakeLists.txt": "b6b3b10888db653129a9763acc67eee8f7693e05ae8a00aa2a2de9865f48aeff",
+        "src/open_qwen36/inkling2_host.cpp": "8c16e5c840d5412f30a7ac40722ded02e69890f78eac6c6e17f4fef3f0ac88a6",
+        "src/open_qwen36/inkling2_host.hpp": "0b27e6b2f7a38b85592a2bd2c42a3ff7631d59b81fc33c29bd5910e9569a3801",
+        "src/open_qwen36/vision/inkling2_vision.cpp": "0b433d9981c8f76e2d6e5280b1fc035b500545ea1cea758046618167e241bbd2",
+        "src/open_qwen36/vision/inkling2_vision.hpp": "cd9fc538d6601807fe74ea27c71797ec58d6a25994490031ebe62d1d9c88a6eb",
+        "src/open_qwen36/vision/inkling2_vision_check.cpp": "19ecf81c41252af568ea5eb862b300b1ad497ebc174c851aeb260bb2cadd4ed1",
+        "src/open_qwen36/vision/vit.cpp": "5c852b7f6297ebef8c25d3d786513bcc05a6eb88ad0c9b8da62c2a4dc8c3960f",
+        "src/open_qwen36/vision/vit_ops.hpp": "32cbc1bdd47c8af1d16ef3d42016da533f946e7a1109e6ad6257bb7c7d92ac41"
+      }
+    },
+    {
+      "id": "inkling2-npu-vision",
+      "origin": "open-kernels: resident BF16 projection and bidirectional attention contexts for the version-9 Inkling 2 Mini vision tower",
+      "files": {
+        "src/open_qwen36/CMakeLists.txt": "e9ae077a930bb8be7181589482825d9a3dc766878aa61d797a913e058405e2e8",
+        "src/open_qwen36/inkling2_npu.cpp": "747952a8f1f4e67775029e996199bfadb97d39372efb62237bea6a7773b6348f",
+        "src/open_qwen36/vision/inkling2_vision.cpp": "07234d8e891b5b95a6f18154665fd53084d67184d67ce1085e4587c742bdcb94",
+        "src/open_qwen36/vision/inkling2_vision.hpp": "36a1f6535a8092943f817f7bddf24fad240756bf1b0b1004353ff37d1c8ae90a",
+        "src/open_qwen36/vision/inkling2_vision_check.cpp": "74218fddf2b418fd813e2154a73b8e83e668437a0a49e3163891b91ea5d766cc",
+        "src/open_qwen36/vision/inkling2_vision_npu.cpp": "ada982fd3eaa26834a48c13a28fe3856c88c8243a7f9a5909e35ca39152fd5a0",
+        "src/open_qwen36/vision/inkling2_vision_npu.hpp": "0f6654b27350be42924580c91e528658813d81968b5edf792995d4b7d66d63df"
+      }
+    },
+    {
+      "id": "inkling2-verify-prefix",
+      "origin": "open-kernels: transactional block verification and partial prefix commit for Inkling 2 speculation",
+      "files": {
+        "src/open_qwen36/CMakeLists.txt": "74f6663f6ad90004a85d7ee19aab97b29d61fe34a7c921da8814a29cd3d90963",
+        "src/open_qwen36/inkling2_host.cpp": "c2829a94dfa0c61f0723bcb61250c0939e2493dacfd3b0ccaef2fc579fa5133c",
+        "src/open_qwen36/inkling2_host.hpp": "cb90c4c0b44a1b68b790afa27deb653f368bb83680d17c47ebec8b497dc0b4a5",
+        "src/open_qwen36/inkling2_verify_check.cpp": "0821053166fd671d5851c6f3d2f6d7a54f5cdb2235aa57ce33446ed4829d882c"
+      }
+    },
+    {
+      "id": "inkling2-dspark-target-features",
+      "origin": "open-kernels: export chronological Inkling 2 DSpark features from prefill, image and tentative verify rows",
+      "files": {
+        "src/open_qwen36/inkling2_host.cpp": "da8b814d8b798edc1da9014c10524cea21c1b4d4280a6a6b5809f41042c67aaa",
+        "src/open_qwen36/inkling2_host.hpp": "eac59a53bb646069e74fb15ddeb605457d28e196c0fa2cb15aaf6c5e43ecebd7",
+        "src/open_qwen36/inkling2_verify_check.cpp": "19506dc58ff41abca3e5b03e2f4edb02332fbaa480b1b65ed18960a8c6fb9907"
+      }
+    },
+    {
+      "id": "inkling2-vision-split-keys-and-values",
+      "origin": "open-kernels: optional v10 split-key and v11 split-key-and-value bidirectional vision streams",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "9e9abf1a0b34eaf634f9500c1196bbb91b7031eafb77300776f91ede40153b0d",
+        "src/open_qwen36/vision/inkling2_vision_npu.cpp": "82143fb92e38bbfa10a4ca3580d05b4f129d9081f4dc942cac7262a2b8c375d2"
+      }
+    },
+    {
+      "id": "inkling2-dspark-cpu",
+      "origin": "open-kernels: native Inkling 2 DSpark draft graph and oracle proposal check",
+      "files": {
+        "src/open_qwen36/CMakeLists.txt": "37210de764f6998d47237767ce05bb6adf2e13b5c16c58a0a9a03e74d9b2a13a",
+        "src/open_qwen36/gguf_file.cpp": "af1dc47b036c658c7aaf1363aec1495b8149e4d8d8e72c34f96176dd0eeda1ef",
+        "src/open_qwen36/inkling2_cpu.hpp": "ebecb39ed5dcff8dbfe9eeb90c5daa2655a5e03418e812b3145dc7065e96b6c2",
+        "src/open_qwen36/inkling2_dspark.cpp": "e52387493d14c91b94043908a47e8a7391f75acc6c19684b46a26185eb92f235",
+        "src/open_qwen36/inkling2_dspark.hpp": "7439a59ac4a68adb5a3ddb9e9158bc769247a2d866cef8294a10b7a79b10a1ff",
+        "src/open_qwen36/inkling2_dspark_check.cpp": "f8801f92d97b518ae7191044a45c36fe9047ba0175ff4e75461e14fcc2102c05",
+        "src/open_qwen36/inkling2_host.cpp": "4e7cd9555e746026835466b0da9770261dee677257a91a977ddbed99e8b7de49",
+        "src/open_qwen36/inkling2_host.hpp": "fed3bc548bca209c2e73081c03f3fd33dbabc605da3347dea01d3c1c46c6f28d"
+      }
+    },
+    {
+      "id": "inkling2-dspark-q8-avx2",
+      "origin": "open-kernels: project the shared DSpark Q8_0 head directly from GGUF with AVX2",
+      "files": {
+        "src/open_qwen36/CMakeLists.txt": "1f970f706c2f41c226b168bec29feb0a1ad178e92abbfa9a5a452fc665002361",
+        "src/open_qwen36/inkling2_dspark.cpp": "d87a91bd36aef83fabdc54bd64b4716f7f5880350cdf6ea2c796393b96ac8978"
+      }
+    },
+    {
+      "id": "inkling2-host-projections",
+      "origin": "open-kernels: fuse exact singleton Q8_0 projection and parallelize narrow F32 block projections",
+      "files": {
+        "src/open_qwen36/CMakeLists.txt": "a916bd50db9fecf63937bea868692fa4c209a57d88daea46cf34a91073babd2b",
+        "src/open_qwen36/inkling2_cpu.hpp": "dc1086de1e57490fea65256aaaf3d66e6f470baa6c74b8efeffed239325b9d0d"
+      }
+    },
+    {
+      "id": "inkling2-verify-matrix",
+      "origin": "open-kernels: check each eight-token verify prefix and staged DSpark cache at the sliding window",
+      "files": {
+        "src/open_qwen36/inkling2_dspark_check.cpp": "af43a98f396d4f9bb76cc85d5a36bf87f15444b1ce05c1ab8fd88774b3cdc4e3",
+        "src/open_qwen36/inkling2_verify_check.cpp": "1720da955b442372c3d51ddaa40a731ea2500045cc57cc3eda1bb3e05204af2b"
+      }
+    },
+    {
+      "id": "inkling2-packed-query-reuse",
+      "origin": "open-kernels: retain each Inkling full-attention query payload across key tiers",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "af5a30790514368dbfe00b177865b577561e8fa7a7f3d53617000994e394f4a5"
+      }
+    },
+    {
+      "id": "inkling2-q8-small-block-projections",
+      "origin": "open-kernels: share packed Q8_0 decoding across small Inkling projection blocks",
+      "files": {
+        "src/open_qwen36/inkling2_cpu.hpp": "85806cfdfbd0467e9e923ed090febdd20a55eb236c3ece795d16a9919564509e"
+      }
+    },
+    {
+      "id": "inkling2-merge-attention-frames",
+      "origin": "open-kernels: merge relative-attention output directly from its framed result",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "d23bb5e5daf73b2bb77bb960b949caa63084e75fb940e3e5b3de1e2772027001"
+      }
+    },
+    {
+      "id": "inkling2-dspark-vector-attention",
+      "origin": "open-kernels: vectorize DSpark context attention and cap Q8 head logits in the projection loop",
+      "files": {
+        "src/open_qwen36/inkling2_dspark.cpp": "41491b53bac6f7698ac5a0f8936197627cf2b87f808ce37b6301709ce7e30c7c"
+      }
+    },
+    {
+      "id": "inkling2-singleton-attention-projections",
+      "origin": "open-kernels: schedule the six singleton Q8 attention input projections in one host parallel loop",
+      "files": {
+        "src/open_qwen36/inkling2_host.cpp": "174d6551db7397b440179f30cde15dcf9faf6c3ce841e7b70def00ed1135297f"
+      }
+    },
+    {
+      "id": "inkling2-dspark-release-long-cache",
+      "origin": "open-kernels: cap retained DSpark cache capacity after sequence reset",
+      "files": {
+        "src/open_qwen36/inkling2_dspark.cpp": "6bb37ae78d4804f2d6d2b78ca86fbd485c5186bb193c9d36155a5de71a10e56a"
+      }
+    },
+    {
+      "id": "inkling2-contiguous-convolution-taps",
+      "origin": "open-kernels: pack Inkling 2 host convolution weights by lag and reuse dynamic taps within each head",
+      "files": {
+        "src/open_qwen36/inkling2_host.cpp": "e05f39f030d8170f85b9a4139651ee9fb9e3950e5207bcd91c2f06c38b79cecb"
+      }
+    },
+    {
+      "id": "inkling2-incremental-long-kv-commit",
+      "origin": "open-kernels: reserve full-attention KV addresses lazily on Win64 and commit used pages without relocating old rows",
+      "files": {
+        "src/open_qwen36/inkling2_host.cpp": "3b9a6392e13ffea825e19112a4c9f0343919e6be30dbc5c7bfc5acc3e345ed06"
+      }
+    },
+    {
+      "id": "inkling2-f32-row-tiling",
+      "origin": "open-kernels: share F32 weight loads across four Inkling projection rows while retaining each dot accumulation order",
+      "files": {
+        "src/open_qwen36/inkling2_cpu.hpp": "1a7f9dc317fbf15e807ac88e28d3f71f02a80f9f1785c58634568bca084a13fd"
+      }
+    },
+    {
+      "id": "inkling2-q8-eight-row-tiling",
+      "origin": "open-kernels: unpack Q8_0 weights once for an eight-row Inkling projection while retaining each dot accumulation order",
+      "files": {
+        "src/open_qwen36/inkling2_cpu.hpp": "a8a6eaece3efeb865a820b6bfb82e123bacab9218a8d0c38db1ffb542de80e9a"
+      }
+    },
+    {
+      "id": "inkling2-vector-activation-pack",
+      "origin": "open-kernels: pack Inkling block activations eight lanes at a time while preserving the packed wire bytes",
+      "files": {
+        "src/open_qwen36/pools.cpp": "fa9a8a341350e42adb88d57b0c05b561e0c96a935fab5a171f1e1811bdeb91f8"
+      }
+    },
+    {
+      "id": "inkling2-nvfp4-host",
+      "origin": "open-kernels: decode NVFP4 rows and apply the physical expert scales in the Inkling host projection",
+      "files": {
+        "src/open_qwen36/gguf_file.cpp": "e76af08ae1099e1729c3f95e0c07b4491908907742f1fc1440dea61b7c1e0813",
+        "src/open_qwen36/gguf_file.hpp": "e605f183fcc00e991b0ac9250107e03961b937a95f25cfcf6d74d8122eb97fc2",
+        "src/open_qwen36/gguf_pack_test.cpp": "ca57eca524f007c75d4b9c74a7be1fd281cb7dec902add856b844e2a5d1cb758",
+        "src/open_qwen36/inkling2_cpu.hpp": "d0681e3f4b2ecb9bb8233d9b3f7436b0cac6942c77ce21e2c3a2d4fecfa260d0",
+        "src/open_qwen36/inkling2_host.cpp": "1100345441749fd319c4097b4289b0f65638a7a1b55f34c8f76d1b16291c0401"
+      }
+    },
+    {
+      "id": "inkling2-stream-cached-kv",
+      "origin": "open-kernels: stream complete cached Inkling K/V ranges into aligned v11 XRT buffers while preserving the packed wire bytes",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "b149bd8d852bda6daa2bf241e0a193dc9907074a84bd7e44781948836578bb33"
+      }
+    },
+    {
+      "id": "inkling2-overlapped-prefill",
+      "origin": "open-kernels: overlap Windows Inkling expert and dense prefill dispatches with host work and parallelize independent host rows",
+      "files": {
+        "src/open_qwen36/inkling2_host.hpp": "1ea543e3065df55ada4489e8055691e65207a4bd354cb16cd3b3af2e797cae46",
+        "src/open_qwen36/inkling2_host.cpp": "a66384103e44d0a4cf05fb1b8239d5dd4335ccb9a36e40c938acc296385b419b",
+        "src/open_qwen36/inkling2_npu.cpp": "5366dd5a280acd50764eba2ce60d3a5ba154e917bdfae9750cc3ecba8db9100d"
+      }
+    },
+    {
+      "id": "inkling2-aligned-verification-attention",
+      "origin": "open-kernels: align Inkling window chunks and dense verify arithmetic with singleton decode on capable shared images",
+      "files": {
+        "src/open_qwen36/inkling2_host.hpp": "ec22a0ebb0ba6202385752668c0a8008dd153e2921258e15c590bd27a2c105e6",
+        "src/open_qwen36/inkling2_host.cpp": "acb86b54addf155620907d421da76950a375fb668249b7f37769b6fd6cbb03e9",
+        "src/open_qwen36/inkling2_npu.cpp": "c81c8db41c98d5d7fcbe327d57246255abd363de41c1ca25775ae7c5e876a011"
+      }
+    },
+    {
+      "id": "inkling2-wide-old-attention",
+      "origin": "open-kernels: select manifest-backed wide older-key attention and preserve packed keys by recurrent visit and sequence",
+      "files": {
+        "src/open_qwen36/inkling2_host.hpp": "9b5c42ed0170a3c23ba23ced0ec8baeecf0b4f67204ef9436758d3649f3d209f",
+        "src/open_qwen36/inkling2_host.cpp": "c4880a7f4dba18852a899b1a6ee3abcc31707100717fe7f24c39c0dd8d1f7331",
+        "src/open_qwen36/inkling2_npu.cpp": "597cc6416fb8474a989dacc915f5e19c12d10422151522dea3a79439ee6cc608",
+        "src/open_qwen36/inkling2_wide_attention.hpp": "e687e8a7b2bc273797fa8ed1c5f8d0fb48cc95ddac934bb324ab7fb38546d093"
+      }
+    },
+    {
+      "id": "inkling2-paired-verification-head",
+      "origin": "open-kernels: optionally reuse each Q8 head weight tile across two consecutive verification rows",
+      "files": {
+        "src/open_qwen36/inkling2_host.hpp": "ff4fdbb1fdd30689100ebefb0405d182964a041b48a059891e71048ea795d8fe",
+        "src/open_qwen36/inkling2_host.cpp": "f82a04b3932902a4feefe973f9924eccde95b753c22220cb208b8298d7c23e43",
+        "src/open_qwen36/inkling2_npu.cpp": "7d3dd3aef979909780cd615b44e765cf1de339968ba13e3f796008eec96a0739"
+      }
+    },
+    {
+      "id": "inkling2-shared-singleton-decode",
+      "origin": "open-kernels: route singleton attention projections through the shared image and match verify arithmetic",
+      "files": {
+        "src/open_qwen36/inkling2_host.hpp": "2885725bca4eb74e2320031472ba8ea1c92346f5cb05f91b76204b55e9728142",
+        "src/open_qwen36/inkling2_host.cpp": "0a578085047d75ae16e6352ce33c515f6939fbddfeb12eab178aea98bb5b88b9",
+        "src/open_qwen36/inkling2_npu.cpp": "ea00f99309452c7529bda9906787be12fd162e09e811fa68ef66d9911a48bff9",
+        "src/open_qwen36/inkling2_singleton_io.hpp": "0cdfe2802b1719a9fd61b985e84e86270f5a314ae80d1610fc8c875285183176"
+      }
+    },
+    {
+      "id": "inkling2-lossless-wide-key-cache",
+      "origin": "open-kernels: recover unchanged BF16 keys from the wide-attention wire and retire duplicate Windows pages",
+      "files": {
+        "src/open_qwen36/inkling2_host.hpp": "0db9ce49262b62190d31cbabeea8bdd32d1e171e2bb3edddb34fc4d49d989984",
+        "src/open_qwen36/inkling2_host.cpp": "1358aa6700d55bc2efec579776de8b21a385519c174c4d36f33c70753edab57e",
+        "src/open_qwen36/inkling2_npu.cpp": "a60129d457aa6e81dfe8dea193f5cac33ac4b52ef8c976dff286868bb2945818",
+        "src/open_qwen36/inkling2_wide_attention.hpp": "93e83e122c9c00835188641fd14500d6fea314d2408bd0d08e75c09f02abe171"
+      }
+    },
+    {
+      "id": "inkling2-near-attention-decode-rows",
+      "origin": "open-kernels: one-dispatch near-range block attention, keys-as-lanes decode and verify rows, threaded host SiTU, reduction, convolution and gate, cache-friendly small F32 projections",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "7ec4802588ed2a1220b3e0bc7963afb5bd7cbe31c4cdbd5771eb8fa15fbbeed3",
+        "src/open_qwen36/inkling2_host.cpp": "b9edefb841ab963d4c772a9dbc26b425804a7af3270f208d93b00e00fe146aba",
+        "src/open_qwen36/inkling2_cpu.hpp": "ae56c0028aff951caad656a78da19b7fa365f0b56a6fd2acca9a5c0241662535"
+      }
+    },
+    {
+      "id": "inkling2-shared-prefill-q8-pool",
+      "origin": "open-kernels: grouped Q8 prefill reads the split-scale experts that singleton decode packs (manifest key shared_prefill_q8). Recorded late from 2026-11-24: near attention follows the retired wide older-key range, eight-lane FMA dots for small F32 projections in a prefill batch",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "33a0d523002faa47b765eaa093f86175858aa07268e00fb9cdfd43ea70b36f9d",
+        "src/open_qwen36/inkling2_cpu.hpp": "22f879a6c07a429a37b6a818b33d3ccea387f74073366f1b935aa5a3e2bd199a",
+        "src/open_qwen36/inkling2_wide_attention.hpp": "2560f760e6e1ea0fbd055c716c3eeb12d1a858ab97474cff1dedada4faf5417d"
+      }
+    },
+    {
+      "id": "inkling2-wide-verify",
+      "origin": "open-kernels: verify passes of 9 to 64 rows use the prefill block arithmetic (wide_verify_limit), for long prompt-lookup drafts",
+      "files": {
+        "src/open_qwen36/inkling2_host.cpp": "a8f4510a79655ab7973040f8c9bed0e060c045f244be03512105c787486e2017",
+        "src/open_qwen36/inkling2_host.hpp": "8fb9abea7ea6f27b031501fc7804968dfc652dd17dd138629bb5a75802fb41b3"
+      }
+    },
+    {
+      "id": "inkling2-used-kv-chunks",
+      "origin": "open-kernels: row-mode attention packs and syncs only the K/V chunks before the key end; the kernel never reads the rest (bit-equal)",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "1e04f75137d432650f95c8dbcf49711e4834bce7903bbf0e21f9a0eaa328b8dd"
+      }
+    },
+    {
+      "id": "inkling2-npu-loop-controller",
+      "origin": "open-kernels: loop controllers of prefill blocks of 64 or more rows on the NPU (manifest key loop_controller, controller.xclbin); decode and verify keep the host controller",
+      "files": {
+        "src/open_qwen36/inkling2_host.hpp": "2d1c305ea851df511d675f6fec09fd9f3c5b5a5acbd54a2be5a2f063ae3385d9",
+        "src/open_qwen36/inkling2_host.cpp": "f88250b5d821cfc4ea5f7ac148d5b8cddb0aeca0ddce87cfdaa699a1db48eec0",
+        "src/open_qwen36/inkling2_npu.cpp": "261d65a63b3de09188a75ffc5b61aedcae3efaf2f51e6621b407be1ff1b29412"
+      }
+    },
+    {
+      "id": "inkling2-fused-singleton-experts",
+      "origin": "open-kernels: one singleton launch per decode visit runs gate/up, SiTU on the cores and down (manifest singleton_decode.gate_up_order paired-v1, streams iq4-moe and q8-moe); gate/up pools use the paired band order",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "993e90bc07427d997b715d1e6d9b790c12cec1351d8dad5bfa91f56d323ff6be",
+        "src/open_qwen36/inkling2_host.cpp": "2e9e0f2c08c696f66979a3ff9ca3ccefc0edc6d66ad5427fe5645393ff310bdf",
+        "src/open_qwen36/inkling2_host.hpp": "6ee3094acfd841bfc211ee9e28235c499d33626d8d75a564dc8012052aab7765",
+        "src/open_qwen36/pools.cpp": "44f0ebf75769034466fde17294b9e87b3d5bd0c014480918786a175a2294802c",
+        "src/open_qwen36/pools.hpp": "a9e6bdf323d7cc4d2a2fff42cbb5def37cdc5b04c982a07232834e721c22be87"
+      }
+    },
+    {
+      "id": "inkling2-merge-controller-situ",
+      "origin": "open-kernels: merge of the used K/V chunks, the NPU loop controller and the fused singleton experts",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "b2a5d82ecae8e78f63274b7fc5e4517b0fe2472211f54fc1a94c819719c4c089",
+        "src/open_qwen36/inkling2_host.cpp": "db611b896449059f36e969bf2b1d36ce0de28712f275d8d9f2dd257076d63457",
+        "src/open_qwen36/inkling2_host.hpp": "27cb981d327c797851c58412dec3a59f6702ba4e34652cbc084b37353a51967f",
+        "src/open_qwen36/pools.cpp": "44f0ebf75769034466fde17294b9e87b3d5bd0c014480918786a175a2294802c",
+        "src/open_qwen36/pools.hpp": "a9e6bdf323d7cc4d2a2fff42cbb5def37cdc5b04c982a07232834e721c22be87"
+      }
+    },
+    {
+      "id": "inkling2-fused-grouped-verify-experts",
+      "origin": "open-kernels: verify rows run one grouped launch per group with core SiTU (manifest prefill_fused_experts, streams prefill-iq4-moe and prefill-q8-moe), bit-equal per row to the fused singleton decode; prefill keeps two launches per group",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "8281492288dd60590a9cf20efd00b5e2118ce66f891b747e86a360c423f2169f",
+        "src/open_qwen36/inkling2_host.cpp": "bcef49766d407cccfdf875f997e92fa386ee9cf54a3c3252848bb1ab3648dc87",
+        "src/open_qwen36/inkling2_host.hpp": "10f9b6d220e39c17462faa1d6195f09a31cf17667722a0bdc9317b15f9281b1b"
+      }
+    },
+    {
+      "id": "inkling2-overlap-on-linux",
+      "origin": "open-kernels: the late-readback overlap route and the fused verify groups run on Linux too (INKLING2_TEST_NO_OVERLAP for A/B); GCC builds of the Inkling sources disable FMA contraction so verify rows stay bit-equal to decode",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "bb49ab8168ab90ff7eab6e115264a1e3802db00626d960dac34942ff77f91427",
+        "src/open_qwen36/CMakeLists.txt": "efa328e30bf499014331ca018880b19e73e5971a3a326e922f83def244b810fa"
+      }
+    },
+    {
+      "id": "inkling2-resident-decode-kv",
+      "origin": "open-kernels: decode and verify keep one resident K/V buffer per visit and key tile; committed keys are packed once and full-attention chunks older than the relative extent keep a zero bias and are not resynced (INKLING2_TEST_NO_RESIDENT_KV, INKLING2_RESIDENT_KV_MIB)",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "ec9fe0efe1bfa4f28188ef98d5d8bde2e6b9af7514c3308b3567830cf21a1f83"
+      }
+    },
+    {
+      "id": "inkling2-verify-singleton-rows",
+      "origin": "open-kernels: verify passes put up to four tokens of a shared input (and every attention output) in the activation rows of one singleton dense launch, and run the routed experts row by row on the singleton fused launch instead of the grouped image (INKLING2_TEST_GROUPED_VERIFY); each row stays bit-equal to decode",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "16c54174dfae473d1be1e0247bccab5f0343ad91235fe3c3a777b1aa86ea8cd1",
+        "src/open_qwen36/inkling2_host.cpp": "96981c4968ac1bb88662d45789af98eee9c4aa188c7f4277a6f538626c1877da",
+        "src/open_qwen36/inkling2_host.hpp": "7c73d9394765f2c80dfe015e1522308694e98c04108b4f9b7bd1b238ff976c48",
+        "src/open_qwen36/inkling2_singleton_io.hpp": "de9c36cdeb5983a686e0a663cb433f9dc9fa2e4ed7b1c9721df2bb7fd126ecdc"
+      }
+    },
+    {
+      "id": "inkling2-prefill-int-sums",
+      "origin": "open-kernels: the separate grouped prefill legs and the dense block projections read int32 sums when the manifest says so (prefill_expert_sums, prefill_dense_sums: int32-pair-shift-v1): activations go out as int16 codes with a power of two per row and per K tile of a row pair, the matrix scale shift and each pair's sum shift ride in the activation K tile header, and the host applies the exponents; the host SiTU is vectorized (AVX2)",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2",
+        "src/open_qwen36/pools.cpp": "18aa2f87c61d67bcb9d288a504e23c22f02b782cd6269f3899148aa01628ed2e",
+        "src/open_qwen36/pools.hpp": "dea2ed935680676500dbb83467b62df0181e9c86c6ba8799b2becd923612816e",
+        "src/open_qwen36/pools_test.cpp": "58d35ec6936b5faf694d3cbe6a8c0ee31810f45916bd066c53bbfac3a2420650"
+      }
+    },
+    {
+      "id": "inkling2-kv-quant",
+      "origin": "open-kernels: quantized K/V cache (manifest kv_cache inkling2-kvq-v1, key_bits and value_bits of 4 or 8): the host rounds committed K and V rows to codes with one BF16 scale per 32 dims and keeps BF16 of code * scale plus the scales (value rows at 4 bits take the least-squares step); decode and verify pack int8 or nibble records for the row kernel, and keys past the relative extent go through resident static tiles of records without a bias (kv_cache static_chunks; INKLING2_TEST_KV_QUANT, INKLING2_TEST_KV_FIT, INKLING2_TEST_PAD_CONTEXT, INKLING2_TEST_NO_STATIC_KV); INKLING2_TEST_BFP_ACT rounds prefill activation rows to 8-bit mantissas with a power-of-two step per 8 values, to size a bfp16 GEMM before one is built",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2",
+        "src/open_qwen36/inkling2_host.hpp": "149065068999c5274afcd8eb9f573091c2b15d00c1241bd790990376e1758776"
+      }
+    },
+    {
+      "id": "inkling2-dense-bfp16",
+      "origin": "open-kernels: with manifest prefill_dense_bfp16 (bfp16ebs8-m64-k64-n128, 256 rows) the dense attention projections of a prefill block of 16 rows or more run as whole-block gemm_bfp16 launches: the GGUF's Q8_0 rows are encoded as bfp16 rows once per layer and role, activations as bfp16 rows, fp32 sums out, each part on a 128-output tile; decode and verify keep the Q8 kernels (INKLING2_TEST_NO_DENSE_BFP16 turns the route off); a prefill call longer than the 256-row attention block attends a block at a time, with the K and V rows of its earlier blocks written into the visit's cache first, and runs the dense projections and the experts over the whole call",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2"
+      }
+    },
+    {
+      "id": "inkling2-expert-bfp16",
+      "origin": "open-kernels: with manifest prefill_expert_sums bfp16-rows-v1 (grouped_block_rows 64) the grouped prefill expert legs run designs/inkling2/grouped_expert_bfp.cc: a slot's rows go out as bfp16 A tiles of 64 rows per 32 inputs, the cores convert each weight frame of the shared pool to a bfp16 tile and multiply, and the fp32 sums come back in 8 x 8 blocks; the full-output finite scan is replaced by a check of the rows as they are unpacked, and the host gathers a slot of 32 rows or more on threads; three optional projector stages (grouped_sources, grouped_situ, reduce_grouped) let such an image pack the gate/up operand from the token rows, apply SiTU from its own sum tiles into the down operand, and add the down sums into the token rows, without the host copies in between (the same bits)",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2",
+        "src/open_qwen36/inkling2_host.hpp": "149065068999c5274afcd8eb9f573091c2b15d00c1241bd790990376e1758776"
+      }
+    },
+    {
+      "id": "inkling2-near-v3",
+      "origin": "open-kernels: near attention format inkling2-near-v3: the layer strip table holds the 16 new columns of each chunk and core, query objects span two frames and carry the 32 strip columns that prime chunk 0 after the meta words, and Q, K and V are packed as bfp16 sub-tiles in hi and lo panels (K with keys as rows, V with dims as rows) for the kernel's bfp16 QK and PV; encoded chunks of committed keys are kept per visit (96 slots) and reused by the later blocks that read them, and reset_attention_cache() empties them",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308"
+      }
+    },
+    {
+      "id": "inkling2-host-stages-head-screen",
+      "origin": "open-kernels: decode and prefill host stages and the screening head: the loop controller, the router of short blocks, RMS, clip and the depth-mix scores use eight-lane four-accumulator dots and a vector tanh (the same function for decode, verify and blocks, so they agree with each other; a block keeps its controllers on the host unless INKLING2_TEST_DEVICE_CONTROLLER is set); the per-row host loops of a block are threaded and the depth mix, the convolutions and the input norms no longer copy a block before working on it; Inkling2ExpertProjector::while_waiting runs host work between a launch's start and its wait, which the host uses to read the next stages' controller and router weights; a row-mode attention pass computes each row's relative bias as one line a head (Inkling2AttentionView::bias_lines) and copies runs of it, and a resident key tile remembers which slots hold zeros; a singleton dense stream may read fewer than eight columns (the output projection reads six, its tiles placed a column at a time); with the head-screen kernel (format inkling2-head-screen-v1) every row streams a 4-bit plane of the Q8_0 head through the 4-bit head kernel and the largest logits, at least 1,024, are recomputed from the GGUF rows in FP32; the vocabulary's soft cap uses the vector tanh for every logit",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2",
+        "src/open_qwen36/inkling2_host.hpp": "149065068999c5274afcd8eb9f573091c2b15d00c1241bd790990376e1758776",
+        "src/open_qwen36/inkling2_cpu.hpp": "22f879a6c07a429a37b6a818b33d3ccea387f74073366f1b935aa5a3e2bd199a",
+        "src/open_qwen36/inkling2_singleton_io.hpp": "de9c36cdeb5983a686e0a663cb433f9dc9fa2e4ed7b1c9721df2bb7fd126ecdc"
+      }
+    },
+    {
+      "id": "inkling2-expert-rows96-host-loops",
+      "origin": "open-kernels: a bfp16 grouped expert image may have 96 rows a slot (manifest grouped_block_rows 64 or 96); the host packs the expert operand with each block's place in closed form and adds the down sums into the token rows eight at a time; the convolutions work in place and the host controller takes eight rows against a weight row at a time (the same bits); INKLING2_POLL_US (off by default) sleeps for a stream's usual launch time less a margin and then polls the command state before the blocking wait",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2"
+      }
+    },
+    {
+      "id": "inkling2-prefill-host-overlap",
+      "origin": "open-kernels: a prefill chunk overlaps host work with its launches (after_dense_rows: the next launch's activations encoded and the last one's rows convolved, clipped and quantized behind the dense launches; project_attention_blocks: a sliding block packed while the block before runs; the next gate/up operand packed during a gate/up launch), with the same bits; Projection::apply's general path takes four rows at a time through the SSE dot and the threads; large row arrays are recycled within a pass and not cleared when fully written; an expert's weight plane packs by band on the threads",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2",
+        "src/open_qwen36/inkling2_host.hpp": "149065068999c5274afcd8eb9f573091c2b15d00c1241bd790990376e1758776",
+        "src/open_qwen36/inkling2_cpu.hpp": "22f879a6c07a429a37b6a818b33d3ccea387f74073366f1b935aa5a3e2bd199a",
+        "src/open_qwen36/pools.cpp": "18aa2f87c61d67bcb9d288a504e23c22f02b782cd6269f3899148aa01628ed2e"
+      }
+    },
+    {
+      "id": "inkling2-expert-row-cache",
+      "origin": "open-kernels: grouped_rows() announces a block's token rows before its expert groups, and the NPU projector encodes each row's gate/up operand once (a slot's row is then a copy); the weighted adds of down(g - 1) run during the gate/up launch and the gate/up pack during the down launch; the same bits",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2",
+        "src/open_qwen36/inkling2_host.hpp": "149065068999c5274afcd8eb9f573091c2b15d00c1241bd790990376e1758776"
+      }
+    },
+    {
+      "id": "inkling2-poll-default",
+      "origin": "open-kernels: INKLING2_POLL_US defaults to 100 on Linux (a launch's completion is met awake: sleep for the stream's usual duration less the margin, then poll); 0 keeps the blocking wait; the same bits",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308"
+      }
+    },
+    {
+      "id": "inkling2-prefill-elf",
+      "origin": "open-kernels: prefill streams as kernel sets of one full-ELF hardware context when the bundle's manifest has prefill_elf (inkling2-prefill-elf-v1): a set change is a configure kernel (two variants in turn) where a stream change was a context entry; expert legs take each slot's weights as a sub-buffer argument; ELF runs are kept and rebound, never destroyed; INKLING2_TEST_NO_PREFILL_ELF and INKLING2_TEST_PREFILL_ELF_SETS select the xclbin contexts; the same bits",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308"
+      }
+    },
+    {
+      "id": "inkling2-expert-order-and-host",
+      "origin": "open-kernels: prefill expert slices go into launches by row count (largest first; a token's expert outputs are added in that order; INKLING2_TEST_EXPERT_ORDER=1 keeps expert order) and each slot marks where its rows end, so the expert kernel leaves empty 16-row blocks out; the prefill ELF's configure kernel is issued before the host packs a launch and not waited for; loop-controller weights read as their exact BF16 copies; xclbin-context runs reused; decode outputs checked for finite values after the unpack",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2"
+      }
+    },
+    {
+      "id": "inkling2-short-near-and-avx512-dots",
+      "origin": "open-kernels: near attention blocks less than the relative extent into the sequence run the short streams of their segment's last chunks (manifest near_attention \"short\"; INKLING2_TEST_NO_SHORT_NEAR=1 keeps the full stream); the wide dots (dot_wide, the controllers' BF16 dots) on 16-lane registers with the same lanes in the same order, and the controller's dots eight at a time sharing a row or a weight row (INKLING2_TEST_NO_AVX512=1 keeps the eight-lane code); the same bits",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2",
+        "src/open_qwen36/inkling2_cpu.hpp": "22f879a6c07a429a37b6a818b33d3ccea387f74073366f1b935aa5a3e2bd199a"
+      }
+    },
+    {
+      "id": "inkling2-decode-head-and-padding",
+      "origin": "open-kernels: the screening head runs in the decode image (manifest singleton_decode head: an IQ4_NL plane of the Q8_0 head, two launches; INKLING2_TEST_HEAD_IMAGE=1 keeps the head-screen image), so a decode token no longer enters another context; the fused input stream's last column computes two bands of three (manifest singleton_decode dense_last_bands, the same bits); a decode row's three looped controllers run on three threads (INKLING2_TEST_SERIAL_CONTROLLERS=1 keeps them in turn, the same bits)",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2",
+        "src/open_qwen36/inkling2_singleton_io.hpp": "de9c36cdeb5983a686e0a663cb433f9dc9fa2e4ed7b1c9721df2bb7fd126ecdc"
+      }
+    },
+    {
+      "id": "inkling2-router-batch-and-control-word",
+      "origin": "open-kernels: the router's dots for a decode row eight at a time on 16-lane registers (the same bits); the decode image's streams carry one control word a core (32 RTP writes a launch, not 160; the same image for every singleton stream)",
+      "files": {
+        "src/open_qwen36/inkling2_cpu.hpp": "22f879a6c07a429a37b6a818b33d3ccea387f74073366f1b935aa5a3e2bd199a"
+      }
+    },
+    {
+      "id": "inkling2-decode-bias-threads-one-input",
+      "origin": "open-kernels: a decode row's relative-bias lines and record biases on three threads (INKLING2_TEST_SERIAL_ATTENTION_HOST=1 keeps one); the decode dense streams read one activation copy for all columns (detected from the stream; the host packs and syncs one copy); the same bits",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_singleton_io.hpp": "de9c36cdeb5983a686e0a663cb433f9dc9fa2e4ed7b1c9721df2bb7fd126ecdc"
+      }
+    },
+    {
+      "id": "inkling2-queue-ahead-lined-attention-iq4-late-experts",
+      "origin": "open-kernels: two kernels of the prefill ELF context in flight at once (an expert leg, a dense block or a near-attention block is started as soon as it is staged and waits its turn on the device; INKLING2_TEST_NO_QUEUE_AHEAD=1 keeps one); prefill launches polled awake; a decode row's attention bias in the query records of lined tiers (manifest singleton_decode lined_attention; INKLING2_TEST_NO_LINED_ATTENTION=1 keeps the chunk records' bias), the same bits; expert tensors stored Q8_0 run as IQ4_NL, requantized when packed (INKLING2_TEST_Q8_EXPERTS=1 keeps Q8_0; mean KL 0.0004 in llama.cpp); test switches for a thread spread and a team wake",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2",
+        "src/open_qwen36/inkling2_host.hpp": "149065068999c5274afcd8eb9f573091c2b15d00c1241bd790990376e1758776"
+      }
+    },
+    {
+      "id": "inkling2-merged-attention-output-thread-binding",
+      "origin": "open-kernels: a decode row's attention and its output projection in one launch where the bundle has merged tiers (manifest singleton_decode merged_attention; project_attention_gated, gate factors as BF16 in the query records, query header word 10; INKLING2_TEST_NO_MERGED_ATTENTION=1 keeps two launches and the exact rows, INKLING2_TEST_MERGED_CHECK=1 compares them); the host's team bound to cores while the machine is quiet (place_host_threads; INKLING2_TEST_NO_THREAD_SPREAD=1 never, INKLING2_TEST_THREAD_SPREAD=1 always); every Q8 query header writes word 10",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2",
+        "src/open_qwen36/inkling2_host.hpp": "149065068999c5274afcd8eb9f573091c2b15d00c1241bd790990376e1758776"
+      }
+    },
+    {
+      "id": "inkling2-iq4-gate-columns",
+      "origin": "open-kernels: the attention gate as IQ4_NL where the bundle has the fused input stream with IQ4_NL columns (manifest singleton_decode fused_iq4_gate; shared_dense Shape iq4_columns, Part iq4, check_mixed_stream; the prefill routes pack the same values as Q8_0 rows; INKLING2_TEST_Q8_GATE=1 keeps Q8_0)",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308",
+        "src/open_qwen36/inkling2_host.cpp": "43b1ae415c9a06a70db32c685278396217eee73d6ee854b6ba05218a26a8abe2",
+        "src/open_qwen36/inkling2_singleton_io.hpp": "de9c36cdeb5983a686e0a663cb433f9dc9fa2e4ed7b1c9721df2bb7fd126ecdc"
+      }
+    },
+    {
+      "id": "inkling2-poll-estimate-team-awake",
+      "origin": "open-kernels: a launch found done at the first look moves the next nap a margin earlier, a late one a margin later, and the poll runs four margins past the usual length; the host team bound below a quarter of the cores of other work (INKLING2_TEST_THREAD_REPORT=1 prints each look) and, while bound, awake for prefill launches (400 us before a dense or near-attention launch is due, the whole wait of an expert leg; INKLING2_TEST_TEAM_LEAD_US=0 leaves it asleep)",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308"
+      }
+    },
+    {
+      "id": "inkling2-decode-threads-awake",
+      "origin": "open-kernels: while the machine is quiet a launch through dispatch() (decode, verify) wakes the three threads of a decode row's host stages 200 us before it is due (poll_for team_threads)",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308"
+      }
+    },
+    {
+      "id": "inkling2-prefill-team-poll-opt-in",
+      "origin": "open-kernels: keep quiet-machine three-thread polling for decode-style dispatches, with full-team polling off by default after the dev-21 prefill controls. INKLING2_TEST_TEAM_LEAD_US=400 restores the previous default and zero disables both team sizes",
+      "files": {
+        "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308"
       }
     }
   ]
