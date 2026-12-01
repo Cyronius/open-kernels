@@ -239,6 +239,14 @@
         "src/open_qwen36/gguf_pack_test.cpp": "aa207aa23e1d0b20a8f1a122542f6b12c5bce394ea6188fff1c4d557601c015c",
         "src/open_qwen36/manifest_test.cpp": "713adfa5a0e19523cd9557f02f8f82a5ac05afba06693183782e8e7b8aa729ae"
       }
+    },
+    {
+      "id": "granite-staged-prefill",
+      "origin": "open-kernels: accept explicit block prefill for fused GLU manifests by passing real token rows to the staged path, include that path in per-layer prefill accounting, select attention windows from real token positions, and resolve manifest artifacts under extended Windows paths",
+      "files": {
+        "src/open_qwen36/core.cpp": "1fc2473c730b6094d75f5b2bd7869c53cd663cce3e2683589d74fe3885317129",
+        "src/open_qwen36/core.hpp": "6487c4b997076eea1672683d06dbb9f788d399aa03a60858cb2dc0ddcf382413"
+      }
     }
   ]
 }

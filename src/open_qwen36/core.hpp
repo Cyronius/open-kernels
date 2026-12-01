@@ -271,7 +271,7 @@ public:
     /// pads a short tail with any in-range id and passes the REAL count as
     /// `t_real`: only those tokens touch the state, and only they advance the
     /// position. Logits, like step(), only for the last real token, only when
-    /// asked.
+    /// asked. The fused GLU route processes the block with the layer-major schedule.
     void step_gemm_block(const std::vector<int>& ids, size_t t_real, bool want_logits);
     /// The WHOLE prompt on the block route, layer-major: every T-wide block through
     /// layer l's projections and host stages before layer l + 1, with the layer's MoE

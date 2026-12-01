@@ -17,7 +17,7 @@ Update this file in the same commit as the evidence. Each model's full audit is 
 | Model | Block prefill | Near optimal | Real context | All on NPU | Drafter | Quantized GGUF | Kernel side |
 |---|---|---|---|---|---|---|---|
 | flux2-klein:4b | n/a | done | n/a | done | n/a | done (Q8_0) | **passes** (Linux GGUF run open) |
-| Granite 4.2 3B | done (`attn_fa` to 131k) | open (decode at its floor to 2k, 1.15x at 8k, 1.4x at 32k; prefill 2.2-2.9x the old default, 0.89-1.07x Vulkan) | done (131k runs; needle = llama.cpp to 64k) | done (host stages named) | done (lookup) | done (IBM Q4_1 GGUF) | open: decode attention past 8k ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GRANITE) |
+| Granite 4.2 3B | done (`attn_fa` to 131,072) | done (decode 1.08x / 1.21x / 1.25x measured floor at 8k / 32k / 129k; long prefill profiled) | done (131,072 real tokens and overflow rejected) | done (host stages named) | done (lookup) | done (IBM Q4_1 GGUF) | **passes on the tested Windows NPU stack** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GRANITE) |
 | Gemma 4 E2B / E4B | done for E4B text (#238); E2B not rerun | open (unprofiled; prefill fell 85 to 62 tok/s) | open (32k once, not repeated) | open (towers refused) | open (Unsloth MTP, prompt lookup) | open (Google QAT Q4_0; Unsloth reason to record) | [planned](specs/open-engine/plans/gemma4e-production-bar.md); vision, video, audio not open |
 | BERT embeddings (bge x3, minilm, nomic, gte) | done (MiniLM and the three BGE models in one fused dispatch at all lengths; GTE fused to 2,048 and Nomic to 512, device QKV and GEMM streams above) | done (resident Phlegm routes at batch one: Nomic 246 ms at 2,048, both models 508–532 ms at 4,096 and 1.22–1.27 s at 8,192) | done (MiniLM 256, BGE 512, Nomic and GTE 8,192 through Phlegm) | done (all encoder layers on NPU; host input preparation, rotary tables, binding, synchronization and pooling measured by tier) | n/a (encoder) | done (publisher or community Q8_0 GGUF for all six; owner chose Nomic Q8_0; Q4 rejected at cosine 0.861–0.985) | [passes on the tested Windows NPU stack](specs/open-engine/bert-embeddings-production-bar.md) |
 | whisper-v3:turbo | ? | ? | ? | open (decoder on host) | ? | ? | not started |
@@ -49,11 +49,23 @@ Audit: `spec.md` OPEN-FAMILY-GRANITE, "Production bar" (2026-11-19). Plan:
   complete at 120k and 130k; needle answers match llama.cpp at 32k and 64k, depths 10 / 50 / 90 %, on the default
   route; prompt lookup is SPEC IDENTICAL at 2k / 8k / 32k (1.5-2.3x on copy-heavy replies); Uno rejected as the
   default (q4nx sidecar, at most +0.03x); host stages named.
+- Exact context (2026-11-30): the selected bundle accepted 131,072 real tokens with all 40 attention layers
+  on the NPU in every request and rejected capacity plus one. Eight real-cache decode steps near the limit
+  had a median of 391.45 ms. The audit records the chunk sizes, profile and final logit hash.
 - Speed (2026-11-19, `g131072_v4`): prefill 666 / 727 / 428 / 162 tok/s at 512 / 2k / 8k / 32k (was 226 / 248 / 194 /
   103; Vulkan 747 / 680 / 457 / 157); decode 41.7 / 47.2 / 63.3 / 128.2 ms a step at depth 0 / 2k / 8k / 32k (was 41.8 /
   ~50 / 73.2 / 167.1). Needles and prompt lookup unchanged.
-- Open (near optimal): decode attention past 8k (score trees and spills; an `mmul` scorer in `dx` and `dxl`); `attn_fa`
-  arithmetic in long prefill; prefill host stages (fp64 residual tail, three-term qkv pack).
+- Near-optimal work: the shipped decode step measures 1.08x / 1.21x / 1.25x the transfer and dispatch floor
+  at 8,192 / 32,768 / 129,024 synthetic positions. Decode scoring and long-prefill `attn_fa` arithmetic
+  account for the remaining device work. At 32k the host work is mainly the fp64 residual and norm tail,
+  GEMM tiling and buffer synchronization. The device prep stream handles Q packing, RoPE and KV writes.
+- Phlegm (2026-11-30): the IBM Q4_1 GGUF runs through `run` and `serve` with explicit block prefill. The tagged
+  `v0.1.0` benchmark validated the eight-way attention bundle at 541 / 740 / 731 / 613 tok/s prefill and
+  22.4 / 21.5 / 20.7 / 18.6 tok/s decode for 512 / 1k / 2k / 4k inputs. The candidate matched the shipped logits
+  at 32k and on a continuation that fills an 8,192-token context using NPU attention. The audit records both
+  benchmark runs and their report hashes.
+- Phlegm CLI and HTTP checks passed on the selected bundle with both the tagged and development builds.
+  HTTP verified thinking mode and a structured tool-result round trip.
 - OFLM side: registry entry (IBM Q4_1 GGUF, q4_1, granite, 131,072); `oflm add` / `serve` / `bench`; benchmark
   page; reasoning block not parsed; tool calling not checked.
 

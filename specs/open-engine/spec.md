@@ -3146,13 +3146,257 @@ Machine: HX PRO 370, NPU performance mode, mlir-aie 1.4.2, Windows. Timings are 
 
 | Bar item | State | Evidence |
 |---|---|---|
-| Block prefill | Done. Both GEMM routes with `attn_fa` on every window up to 131,072 | OPEN-PREFILL-ATTN-FA, long windows |
-| Near optimal | Decode at its weight-stream floor at depth 0, within 5 % of the floor at 2k and 9 % of the measured stream at 8k; 19 % over the stream at 32k. Prefill NPU-bound to 8k (GEMMs at the bfp16 rate), attention-bound past it. 2.2-2.9x the old default, 0.89-1.07x Vulkan. What bounds each remainder: "What is left" | the 2026-11-19 speed tables |
-| Real context | Done. 131,072 capacity; runs complete at 120k and 130k. Needle answers match llama.cpp to 64k at every depth on the default route | needle table |
+| Block prefill | Done. Both GEMM routes support the 131,072-token capacity with `attn_fa`. The default uses host attention at windows of 512 or fewer for the measured crossover. | OPEN-PREFILL-ATTN-FA, long windows |
+| Near optimal | Done. Decode measured 1.08x, 1.21x and 1.25x the transfer and dispatch floor at synthetic positions 8,192, 32,768 and 129,024, with 391.45 ms median real-cache decode near capacity. NPU attention accounted for 83% of the profiled 32k prefill. The isolated attention kernel improved 3.3% with byte-identical output. The remaining costs are quantified below. | Scoped decode comparison, isolated and integrated prefill profiles, full-capacity profile and "What is left" |
+| Real context | Done. The selected bundle processed exactly 131,072 real tokens in one resident engine, completed eight near-limit decode steps, and rejected capacity plus one. Prior needle answers matched llama.cpp to 64k at every tested depth. | Full-capacity run and needle table |
 | All on the NPU | Done with named host stages. Decode: all on the NPU. Prefill: the host stages in the table below | host stages |
 | Drafter | Done. Prompt lookup ships (OPEN-SPEC-LOOKUP); SPEC IDENTICAL at 2k / 8k / 32k. Uno rejected for the default (OPEN-FAMILY-GRANITE-UNO) | drafter table |
+| Run and serve | Done. Tagged and development Phlegm generated through CLI and loopback HTTP with the selected bundle, IBM GGUF and explicit block prefill. | Final Phlegm serving tests |
 | Quantized | Done. IBM's own Q4_1 GGUF (no Unsloth GGUF exists, checked 2026-11-18); the Q6_K head is requantized to q4_1 at load | OPEN-GGUF-BASE-VIEW |
-| Features | Text-only model; thinking toggle done. Reasoning parse and tool calling are OFLM app code | this requirement |
+| Benchmarks | Done. Tagged Phlegm v0.1.0 reports validated on both the shipped and eight-way attention bundles over 512–4,096 input tokens. | 2026-11-30 Phlegm runs |
+| Features | Done in Phlegm. The text model returned reasoning in a separate field with thinking enabled and completed a structured tool call and tool-result round trip. | Final Phlegm serving tests |
+
+**Explicit block prefill (2026-11-30, Windows NPU).** `phlegm run --prefill-route block` reaches the
+single-block engine entry point. A fused GLU block uses the existing staged schedule with only its real
+tokens. The Phlegm bridge returned all 100,352 logits bit-identically to the automatic layer-major route
+for 37 tokens, a full 256-token block, and a 44-token continuation that reached a 300-token test capacity.
+Evidence in `.plans/granite/check-block-prefill.log` (SHA-256
+`7960870a772aad1ce7cf9bdf0290c0d36cec93aac588de84e3d7a86a44bd4a6f`).
+
+**Attention at the context boundary (2026-11-30, Windows NPU).** The staged route chooses the
+compiled window from the last real token in each block. For an 8,192-token capacity, a prefix of
+8,063 followed by a 129-token continuation now uses the 8,192-row attention stream. The previous
+padding rule requested a larger window and fell back to host attention. In diagnostic runs, the
+tail took 22.59 s before the change and 1.82 s after it. Host time was 22.11 s and 0.23 s respectively.
+The prefix logits matched bit for bit, both tails chose token `10206`, and the bridge rejected
+capacity plus one. The tail logits changed with the switch from host to NPU attention. Evidence in
+`.plans/granite/context-tail-8192.jsonl` and `.plans/granite/context-tail-8192-real-window.jsonl`
+(SHA-256 prefixes `67bbec4c25aa` and `757bcda8a916`).
+
+CPU llama.cpp `883286076` evaluated all 8,192 of the same token IDs and also selected `10206`.
+The NPU and CPU shared nine of their top ten tokens. Across the CPU's top ten, the NPU log
+probabilities differed by 0.308 nats RMS and 0.661 nats at most. The CPU sample is in
+`.plans/granite/context-oracle-8192.json` (SHA-256 prefix `5492d00047cf`).
+
+The rebuilt eight-way attention bundle matched both the 8,063-token prefix and the 129-token
+continuation logits byte for byte with the fixed reference bridge. All 40 layers used NPU
+attention on both requests, and the bridge rejected capacity plus one. The profile is in
+`.plans/granite/context-tail-8192-u8-fixed-bridge.jsonl` (SHA-256 prefix `dacbdded430e`).
+The final continuation took 1,170 ms, including 742 ms of NPU attention and 128 ms in
+recorded host stages. The host attention callback took 31.3 ms for Q packing, RoPE and KV
+writes on the unaligned continuation. The fused device prep needs a 4 KiB-aligned sub-buffer
+with enough space for the padded rows. The other host costs included 35.5 ms for the residual
+and norm tail, 35.9 ms for GEMM tiling, 11.4 ms for GEMM transposes and 12.4 ms for buffer
+synchronization.
+
+**Phlegm development run (2026-11-30).** The IBM Q4_1 GGUF returned `KESTREL-42` for the 37-token vault
+prompt through explicit block prefill in `phlegm run` and `phlegm serve`. The HTTP response is in
+`.plans/granite/serve.response.json` (SHA-256
+`14e064984384bdd9121c90af7a65b3411f25a9810167c46b0538c5b2366bffdd`). The 31-token arithmetic smoke
+returned `61` for 19 plus 23. CPU llama.cpp `883286076` with the same IBM GGUF and rendered prompts gave
+the same answers in both cases, including the arithmetic error.
+`phlegm bench --development` used the automatic layer-major route at a 131,072-token capacity, with
+one warmup and three measured trials of 128 generated tokens per length. Phlegm 0.1.0 `70daae8b1b7d-dirty`,
+Ryzen AI 9 HX PRO 370, Windows Balanced, NPU driver `32.0.20102.3930`, kernel bundle `g131072_v4`.
+
+| Input tokens | 512 | 1024 | 2048 | 4096 |
+|---|---:|---:|---:|---:|
+| Prefill tok/s | 505.82 | 538.01 | 516.59 | 312.22 |
+| Decode tok/s | 18.06 | 18.12 | 17.16 | 10.48 |
+
+`phlegm bench validate` accepted `.plans/granite/phlegm-bench-development.json` (SHA-256
+`37705e35a0a33012544cd2730fd7495ba4f1ebb0aa2ead84cb5364aa58332053`).
+
+The clean tagged Phlegm `v0.1.0` CLI passed the release provenance check, then failed while opening
+`af1024/insts.bin`. It canonicalizes its kernel root to an extended Windows path. Joining a
+forward-slash manifest path produced a mixed-separator path that Windows refused. A standalone
+MSVC check reproduced this for both an instruction stream and a context image and loaded both
+after `std::filesystem::path::make_preferred()`. The engine now normalizes both joined paths.
+
+**Tagged Phlegm baseline (2026-11-30).** The fixed reference bridge completed the isolated
+benchmark using the exact clean `v0.1.0` CLI at `886c0f6cbb86` and the shipped `g131072_v4`
+kernel bundle. The report identifies the local reference engine worktree by source tree SHA-256
+`94befc790e98c7334d34f116dfcd3a6f0c9d10a4bdd570fbc19c2a533c2e7315` and the kernel set
+by SHA-256 `8b9c37b1f9ff7b990ee2e64a5dc0005d1c92c2adc746725e52e9610b11ab5aa7`.
+Ryzen AI 9 HX PRO 370, Windows Balanced, NPU Performance mode, driver `32.0.20102.3930`.
+The automatic fast route used layer-major prefill and NPU decode. Each case used one warmup
+and three trials of 128 generated tokens with capacity 131,072.
+
+| Input tokens | 512 | 1024 | 2048 | 4096 |
+|---:|---:|---:|---:|---:|
+| Prefill tok/s | 596.58 | 751.39 | 704.33 | 579.66 |
+| Decode tok/s | 21.82 | 21.10 | 19.97 | 17.91 |
+| First token ms | 858.23 | 1362.81 | 2907.71 | 7066.25 |
+
+`phlegm bench validate` accepted `.plans/granite/phlegm-bench-v0.1.0-baseline.json`
+(SHA-256 `b45dabb972688ee53c2d078dbb0d1cd339e42ab0dbf11978ac17fb5acbd21ddb`).
+
+**Tagged Phlegm with eight-way attention (2026-11-30).** The same CLI, reference engine and
+benchmark configuration ran the parity-verified `g131072-u8` bundle in a separate isolated
+reservation. Kernel SHA-256 `3c3d42034703601850cc540db4337fa6247e2db53d0a049a46cfc82aa6f161c3`.
+
+| Input tokens | 512 | 1024 | 2048 | 4096 |
+|---:|---:|---:|---:|---:|
+| Prefill tok/s | 541.45 | 740.13 | 730.50 | 612.79 |
+| Decode tok/s | 22.37 | 21.48 | 20.65 | 18.61 |
+| First token ms | 945.61 | 1383.53 | 2803.57 | 6684.16 |
+
+`phlegm bench validate` accepted `.plans/granite/phlegm-bench-v0.1.0-u8.json`
+(SHA-256 `7b1666ad0d331694e6bbed3f4be3c6c2ea1523f381a7fad7bac954ee1c2219e4`).
+Recomputing the report's kernel digest over its manifest and runtime files matched the
+current export for all 74 hashed files. Both serving bridge sidecars matched the current
+`core.cpp` and `core.hpp` bytes.
+
+**Final Phlegm serving tests (2026-11-30).** Both clean `v0.1.0` with its protocol-1 bridge and
+the development CLI with its matching protocol-2 bridge ran the selected kernel bundle at
+131,072 capacity. Both used explicit block prefill. The development run selected prompt lookup.
+The CLI and HTTP text requests returned `KESTREL-42` with thinking disabled. A thinking-enabled
+request returned `cedar` with separate reasoning. HTTP returned a structured `lookup_station_code`
+call for Aster Station and produced `KESTREL-42` after receiving that mock result.
+Logs in `.plans/granite/final-serving-release` and `.plans/granite/final-serving-dev`. In that
+order, thinking response SHA-256 prefixes `8cf42dc60f41` and `18ab7b8f356c`, tool-call response
+prefixes `f8948f94e3da` and `db1b9920f6ff`, and tool-result prefixes `3dd46afd13eb` and
+`fd800b9b5b21`. The protocol-2 bridge binary has SHA-256 prefix `6714c892acc4`.
+
+**Decode scorer probe (2026-11-30).** On the same Windows NPU, an alternated `--bench-step 16`
+sweep at 32,768 used the IBM GGUF with the shipped `g131072_v4` and the `g131072_mm2` probe.
+The 2k control median moved from 50.3 to 49.1 ms. The shipped and probe medians were 160.8 and
+129.0 ms in the first round, then 168.0 and 160.5 ms in the second. The probe's minima were
+122.3 and 123.9 ms against 131.7 and 129.5 ms. Logs in `.plans/granite/decode-paired-32k-20261130-141450`.
+Probe log SHA-256 prefixes `e28753b2112e` and `24d267fc290a` in round order.
+
+Applying the GEMV register-allocation flags to all decode attention functions crashed the Peano
+frontend while compiling `attn_fin_ng.cc` for each of the five Granite decode streams. The probe
+produced no candidate for performance testing. The retry applies those flags only to the scoring
+function `attn_stepw` and retains the existing finalizer flags. All five streams built after
+retrying `dxh` serially. The manifest and shared context images passed the artifact checks.
+In the hot score function, the three-head decode core went from 741 to 732 static instruction
+bundles and from 313 to 329 direct stack references. The eight-head verifier core went from
+798 to 808 bundles and from 139 to 211 direct stack references. Static counts are in
+`.plans/granite/decode-stepw-assembly.json`
+(SHA-256 prefix `7e63ef4c6189`).
+
+**Scoped decode scheduling comparison (2026-11-30).** Two forward/reverse rounds on the
+Windows NPU used `--bench-step 16` at synthetic starting positions with the IBM Q4_1 GGUF.
+The 2,048-position control moved from 49.7 to 49.5 ms, a 0.4% drift. Each cell gives the two
+independent round medians in ms. The null probe retains the streams for the transfer and
+dispatch floor and omits attention arithmetic.
+
+| Start position | Shipped | Null probe | Scorer scheduling candidate |
+|---:|---:|---:|---:|
+| 8,192 | 66.2 / 66.5 | 60.5 / 62.0 | 64.4 / 64.8 |
+| 32,768 | 129.7 / 131.3 | 107.4 / 108.7 | 127.9 / 128.5 |
+| 129,024 | 384.8 / 383.7 | 311.2 / 305.9 | 384.3 / 382.3 |
+
+The shipped step is about 1.08x, 1.21x and 1.25x the empirical floor at these positions. The
+candidate saved roughly 2.6%, 1.8% and 0.2% respectively. At 8,192 real prompt tokens, both
+exports passed all 16 verifier rows bit for bit and produced the same 64 greedy tokens with
+and without prompt lookup. Both produced 3.05 tokens a cycle over 21 cycles and achieved
+1.72x plain decode. The production choice is the shipped decode image given the small step
+improvement, increased verifier stack traffic and equal prompt-lookup speedup. Raw timing in
+`.plans/granite/decode-stepw-floor-20261130-160439`; baseline and candidate lookup log SHA-256
+prefixes `d4939aa66af3` and `b79f07a089f9`.
+
+On an 8,192-token real-text prompt, both bundles passed all 16 verifier rows bit-for-bit against their
+own sequential decode, and each produced `SPEC IDENTICAL` over 32 tokens. The two bundles' greedy
+continuations diverged at token 26. Outside the quiet timing unit, the verifier averaged 134 ms on
+the shipped bundle and 169 ms on the probe. The matrix scorer stays opt-in while its verifier cost and
+independent model-quality gates are open. Input `.plans/granite/granite-8192.ids` (SHA-256 prefix
+`3a8405d7f301`) and probe logs `.plans/granite/gate-g131072_mm2-rows-check.log` and
+`.plans/granite/gate-g131072_mm2-spec.log` (SHA-256 prefixes `f3da5d2f1a1a` and `6ba0b034f3d4`).
+
+**Staged prefill profile (2026-11-30).** `OFLM_OPEN_PROFILE` now records all 40 layers of this route.
+The default `g131072_v4` Windows NPU path ran prefixes of the same prompt through the reference bridge.
+The profiler records host-observed stage intervals. Some counters overlap and cannot be summed.
+
+| Input tokens | Wall time (s) | Attention (s) | Residual and norm tail (s) | GEMM tiling (s) |
+|---:|---:|---:|---:|---:|
+| 512 | 1.060 | 0.280 | 0.171 | 0.104 |
+| 2048 | 3.258 | 0.885 | 0.551 | 0.378 |
+| 8192 | 28.712 | 15.051 | 4.327 | 3.642 |
+
+Evidence in `.plans/granite/prefill-staged.jsonl` (SHA-256
+`54a47855dc89e81107d2b3965a7bb463287ea1747077466d4bb657f7679e263f`).
+
+The 32,768-token run measured 232.06 s wall time, with 192.75 s in NPU attention.
+The host counters recorded 19.92 s, including 10.32 s in the residual and norm tail,
+6.95 s in GEMM tiling and 2.18 s in buffer synchronization. The host attention
+callback spent zero time on this run. The device prep stream handled Q packing,
+RoPE and KV writes. The two 2,048-token controls took 4.37 and 3.08 s, so use this
+run for attribution only. Evidence in
+`.plans/granite/prefill-staged-2048-32768-2048.jsonl` (SHA-256 prefix `4069d44d9603`).
+
+The isolated 32,768-row `attn_fa` harness rebuilt the shipped four-way QK unroll and tested two-way
+and eight-way variants. All three results matched the shipped image byte for byte. Against FP64
+the relative Frobenius error was `1.271e-3`, with worst row cosine `0.999996` and zero NaNs.
+Core (0, 2) used 11,504, 11,696 and 12,320 bytes of program text for the two-, four- and eight-way
+variants respectively. The timing controls moved from 65.05 to 86.53 ms. The harness results establish
+numerical parity, and that timing comparison was discarded. Evidence in
+`.plans/granite/attention-probes/fixture-32768/timings.json` (SHA-256 prefix `e6235d79314e`).
+
+The isolated one-process rerun alternated four- and eight-way unrolling on the same 32,768-row
+fixture. All six rounds passed their controls, with at most 0.41% control drift. The median
+per-round latency ratio was 0.9670 (3.3% lower), and the outputs matched byte for byte. The hi/lo Q
+path now uses eight-way unrolling. All 48 streams, including `afp`, were rebuilt. They share the
+updated context image and their instructions match stock byte for byte. The largest core uses
+12,320 of 16,384 bytes of program memory. Candidate `g131072-u8` manifest SHA-256 prefix
+`3e1343805dc9`, toolchain inventory SHA-256 prefix `1f678b83eab5`.
+The compiler comparison found identical data-address layouts on all 32 workers. The direct
+stack frames are 192 bytes for `af_qk` and 3,520 bytes for `af_sm` in both builds, with
+8,192 bytes reserved per worker. The matching instruction streams preserve the DMA and BD
+sequences. Worker comparison `.plans/granite/prefill-u8-worker-layout.json` (SHA-256 prefix
+`cd32b9b14ea1`).
+Evidence in `.plans/granite/attention-probes/fixture-32768/paired-isolated.json` (SHA-256 prefix
+`053fa1e47787`).
+
+The integrated comparison with the verified Windows bridge matched all logits at 2,048 and
+32,768 tokens. The 32,768-token output SHA-256 prefix was `98a46a26e11c` on both bundles.
+The shipped and candidate runs took 204.64 s and 197.27 s. The 2k controls moved from
+2.95 to 3.33 s (12.8%), which invalidated the comparative timing. The parity receipt
+`.plans/granite/prefill-u8-parity.json` records the manifest, inventory and logit digests.
+
+The warmed repeat matched 32k logits again. The shipped and eight-way runs measured
+206.20 s and 203.23 s wall time, including 171.30 s and 169.04 s in attention.
+The 2k controls drifted 3.0% on the shipped run and 15.3% on the candidate run, so
+use the profiles for attribution. The logs and controls are recorded in
+`.plans/granite/prefill-steady-summary.json`. A fixed-depth decode control repeat and a direct
+32k CPU comparison are follow-up measurements. The existing audit uses the isolated kernel
+timing for the improvement claim and the integrated profiles for stage attribution.
+
+During the resident 131,072-capacity validation, the Windows reference process reported a
+17.57 GiB working set and a 17.62 GiB peak working set at 16:32 local. These are Windows
+process counters. The KV pool is 10 GiB from the model's 40 layers and 2,048 bytes per
+layer per token. Memory sample `.plans/granite/capacity-worker-memory.json` (SHA-256 prefix
+`7fa9bb5a7c05`).
+
+**Full-capacity run (2026-11-30).** The selected eight-way prefill and shipped decode images
+processed the recorded 131,072-token fixture (SHA-256 prefix `5a5f4a9489e8`). A resident Windows
+bridge used 31 requests of 4,096 tokens, a 3,967-token extension, and the final 129-token
+continuation. All 33 requests returned finite logits and used NPU attention in all 40 layers.
+At 32,768 the accumulated prefill produced the same logits as the one-request parity run.
+Before the last continuation, eight forced decode steps starting at position 130,943 took
+390.0–394.6 ms each, with a median of 391.45 ms. The bridge then rewound to the start of
+the continuation, accepted it, and rejected token 131,073. The final greedy ID was 220.
+This held the NPU for correctness and stage attribution. Two requests had timing outliers
+(300.10 s and 1,285.11 s), so the total elapsed time is diagnostic.
+
+| Context after request | Request tokens | Wall ms | NPU attention ms | Recorded host ms |
+|---:|---:|---:|---:|---:|
+| 32,768 | 4,096 | 42,413 | 38,337 | 1,969 |
+| 65,536 | 4,096 | 82,461 | 78,318 | 1,939 |
+| 98,304 | 4,096 | 123,189 | 118,336 | 2,608 |
+| 126,976 | 4,096 | 162,253 | 157,266 | 2,691 |
+| 131,072 | 129 | 10,814 | 10,146 | 294 |
+
+The final unaligned request spent 100 ms in host Q packing, RoPE and KV preparation.
+Evidence summary `.plans/granite/full-context-summary.json` (SHA-256 prefix `b437c9c10c93`),
+raw profile `context-tail-131072-u8.jsonl` (prefix `edaaa0db28d0`), and final logits
+`context-tail-131072-u8.f32` (prefix `170c0ade5a33`).
+
+Windows native checks passed for GGUF packing, prompt lookup (18 cases), block-host
+fixtures, manifest validation and pools. The focused Python suite reported 69 passed.
+Six independent GGUF checks require the patched tensor-dump packer, and five native
+host checks require the Linux x86-64 test environment.
 
 **Speed after the 2026-11-19 work (kernel set `g131072_v4`; one `dibs run --measure` unit, CLEAN before and after,
 control pp512 on the old set 2216 / 2225 ms; prefill at 512 and 2048 the median of 3 alternating runs).** The default
