@@ -1,0 +1,16 @@
+﻿{
+  "gguf_check": {
+    "file": "C:\\code\\model-experiments\\models\\stock9\\Qwen3.5-9B-Q8_0.gguf",
+    "tensor": "blk.31.ffn_down.weight",
+    "gguf_dimensions": [
+      12288,
+      4096
+    ],
+    "source_format": "Q8_0",
+    "blocks": 256,
+    "values": 8192,
+    "packed_bytes_compared": 4608,
+    "byte_mismatches": 0
+  },
+  "three_arm_fixture": "passed"
+}
