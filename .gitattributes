@@ -1,0 +1,2 @@
+# check_import.py compares the native Whisper sources to their recorded SHA-256.
+src/open_whisper/** text eol=lf

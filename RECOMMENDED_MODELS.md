@@ -20,7 +20,7 @@ Update this file in the same commit as the evidence. Each model's full audit is 
 | Granite 4.2 3B | done (`attn_fa` to 131k) | open (decode at its floor to 2k, 1.15x at 8k, 1.4x at 32k; prefill 2.2-2.9x the old default, 0.89-1.07x Vulkan) | done (131k runs; needle = llama.cpp to 64k) | done (host stages named) | done (lookup) | done (IBM Q4_1 GGUF) | open: decode attention past 8k ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GRANITE) |
 | Gemma 4 E2B / E4B | done for E4B text (#238); E2B not rerun | open (unprofiled; prefill fell 85 to 62 tok/s) | open (32k once, not repeated) | open (towers refused) | open (Unsloth MTP, prompt lookup) | open (Google QAT Q4_0; Unsloth reason to record) | [planned](specs/open-engine/plans/gemma4e-production-bar.md); vision, video, audio not open |
 | BERT embeddings (bge x3, minilm, nomic, gte) | ? | ? | ? | ? | n/a | ? | not started |
-| whisper-v3:turbo | ? | ? | ? | open (decoder on host) | ? | ? | not started |
+| whisper-v3:turbo | done (30 s block encoder) | open (encode dominates) | 110 s served across windows | open (decoder on host) | open | Q4_K_M and Q8_0 served | [draft audit](specs/open-engine/whisper-v3-turbo.md) |
 | qwen3.6-moe:35b-a3b | done (layer-major block route; image prompts too) | done (decode 73 ms a step, 1.30x its 56 ms stream floor, on one context; prefill 334 tok/s at 8k: experts at 16 tokens a visit, MoE pipelined, DeltaNet fused, `attn_fa256`) | done (needle at 262,000, also through `phlegm serve` in 36 min; `attn_fa256` 6x at 262k) | done (host stages named; vision tower on the host) | done (MTP head + two-row verify, exact; 1.24-1.40x Strix Point; on Strix Halo's faster one-context decode 1.05x on code, cost-aware fallback elsewhere) | done (Unsloth UD-Q4_K_S, q8 projections kept) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-QWEN36MOE-GGUF); benches are development runs |
 | gpt-oss:20b | done (`attn_fa_gx` to 131k) | done, rest named (decode 82-84 ms short; 409 ms a step at 131k, compute-bound over a 170 ms stream floor) | done (needle at 130,500) | done (host stages named) | done (measured rejection: prompt lookup, DFlash) | done (ggml-org MXFP4 GGUF) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GPTOSS); bench is a development run |
 | qwen3.5:4b (or :9b) | ? | open (prefill numbers) | open | ? | open | open | not started |
@@ -114,7 +114,7 @@ Plans: [qwen36moe-production-bar.md](specs/open-engine/plans/qwen36moe-productio
 
 Not audited. Local evidence to start from:
 
-- BERT embeddings, whisper-v3:turbo: no spec here; FLM rows in
+- BERT embeddings: no spec here; FLM rows in
   [flm-kernel-matrix.md](specs/open-engine/flm-kernel-matrix.md).
 - qwen3.5:4b / 9b: OPEN-FAMILY-QWEN35;
   [qwen35-remaining-sizes.md](specs/open-engine/plans/qwen35-remaining-sizes.md).
