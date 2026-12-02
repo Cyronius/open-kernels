@@ -1,0 +1,135 @@
+{
+  "baseline": {
+    "tokens": 72,
+    "kl": 0.35973180333773297,
+    "nll": 2.619208653767904,
+    "documents": [
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L13346.txt",
+        "tokens": 12,
+        "kl_sum": 6.531401634216309,
+        "nll_sum": 38.747066497802734
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L18426.txt",
+        "tokens": 12,
+        "kl_sum": 9.373312950134277,
+        "nll_sum": 14.389219284057617
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L27446.txt",
+        "tokens": 12,
+        "kl_sum": 1.6161153316497803,
+        "nll_sum": 46.49064254760742
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L3262.txt",
+        "tokens": 12,
+        "kl_sum": 3.1572933197021484,
+        "nll_sum": 24.546939849853516
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L34910.txt",
+        "tokens": 12,
+        "kl_sum": 3.569573163986206,
+        "nll_sum": 34.689842224121094
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L8889.txt",
+        "tokens": 12,
+        "kl_sum": 1.6529934406280518,
+        "nll_sum": 29.71931266784668
+      }
+    ]
+  },
+  "bf16_forward": {
+    "tokens": 72,
+    "kl": 0.34612571199735004,
+    "nll": 2.6445628801981607,
+    "documents": [
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L13346.txt",
+        "tokens": 12,
+        "kl_sum": 6.599661350250244,
+        "nll_sum": 39.14826965332031
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L18426.txt",
+        "tokens": 12,
+        "kl_sum": 9.0722074508667,
+        "nll_sum": 15.370868682861328
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L27446.txt",
+        "tokens": 12,
+        "kl_sum": 1.637169361114502,
+        "nll_sum": 47.506072998046875
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L3262.txt",
+        "tokens": 12,
+        "kl_sum": 2.7813756465911865,
+        "nll_sum": 24.902965545654297
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L34910.txt",
+        "tokens": 12,
+        "kl_sum": 3.2850704193115234,
+        "nll_sum": 33.784568786621094
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L8889.txt",
+        "tokens": 12,
+        "kl_sum": 1.5455670356750488,
+        "nll_sum": 29.695781707763672
+      }
+    ],
+    "changed_code_fraction": 0.024572630723317463,
+    "changed_scale_fraction": 0.433505376180013
+  },
+  "q4_forward": {
+    "tokens": 72,
+    "kl": 0.33813339471817017,
+    "nll": 2.6262874603271484,
+    "documents": [
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L13346.txt",
+        "tokens": 12,
+        "kl_sum": 6.575605869293213,
+        "nll_sum": 38.65291976928711
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L18426.txt",
+        "tokens": 12,
+        "kl_sum": 8.323501586914062,
+        "nll_sum": 14.846954345703125
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L27446.txt",
+        "tokens": 12,
+        "kl_sum": 1.7037712335586548,
+        "nll_sum": 47.746063232421875
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L3262.txt",
+        "tokens": 12,
+        "kl_sum": 2.5556130409240723,
+        "nll_sum": 24.957439422607422
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L34910.txt",
+        "tokens": 12,
+        "kl_sum": 3.577916383743286,
+        "nll_sum": 33.43260955810547
+      },
+      {
+        "document": "C:\\code\\model-experiments\\qwen9b-distillation\\test\\shakespeare-L8889.txt",
+        "tokens": 12,
+        "kl_sum": 1.6091963052749634,
+        "nll_sum": 29.456710815429688
+      }
+    ],
+    "changed_code_fraction": 0.025497655073801678,
+    "changed_scale_fraction": 0.4610614776611328
+  }
+}
