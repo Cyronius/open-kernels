@@ -169,7 +169,7 @@ def test_gemma4_default_is_one_context(stem, monkeypatch):
         assert (k["context"], k["insts"], k["patch"]) == ("dx", f"dx_{part}/insts.bin", "attnpos")
         assert k["kv_row"] == rows["global" in part]           # each kind keeps its own cache row
         b = m["builds"][f"dx_{part}"]
-        assert b["design"] == "dense/gx.py" and b["env"] == {"G4_PART": part}
+        assert b["design"] == "dense/gx.py" and b["env"] == {"G4_PART": part, "G4_WRING": "8"}
 
 
 def test_gemma4_rtp_words(monkeypatch):

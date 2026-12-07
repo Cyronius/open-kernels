@@ -42,6 +42,7 @@ from ml_dtypes import bfloat16
 
 import aie.iron as iron
 from aie.iron import Buffer, CompileTime, In, InOut, ObjectFifo, Program, Runtime, TaskGroup, Worker
+from aie.iron.dataflow.objectfifo import ObjectFifoLink
 from aie.iron.controlflow import range_
 from aie.iron.device import Tile
 from aie.iron.kernel import ExternalFunction
@@ -129,6 +130,8 @@ TOT = {"pool": max(p.POOL_BYTES for p in _SZ), "act": max(p.AD_BYTES for p in _S
        "consts": max(p.CD_BYTES for p in _SZ), "kv": max(L.KV_BYTES for L, _ in GEOS),
        "ptab": max(L.PTAB_BYTES for L, _ in GEOS)}
 OS = ["-Os"]
+WRING = int(os.environ.get("G4_WRING", "0"))                   # memtile weight ring depth (the recipe's builds set it)
+assert WRING <= 24, "gx: a memtile ring deeper than 24 does not fit one BD pool"
 
 
 @iron.jit(aiecc_flags=["--alloc-scheme=basic-sequential"])
@@ -162,6 +165,13 @@ def gx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
         attns.append(a)
 
     of_w = [ObjectFifo(elem, name=f"w{c}", depth=2) for c in range(N)]
+    w_src = of_w
+    if WRING:
+        # OPEN-DECODE-STREAM: each column's weights through a memtile ring (memtile channels 0 in, 1 out), so a core's
+        # wait on an activation does not stop its weight stream at the 2-deep L1 fifo
+        w_src = [ObjectFifo(elem, name=f"wm{c}", depth=WRING) for c in range(N)]
+        for c in range(N):
+            ObjectFifoLink(w_src[c].cons(channel=0), [of_w[c].prod(channel=1)], Tile(c, 1), [], [0])
     of_y = [ObjectFifo(y_ty, name=f"y{c}", depth=2) for c in range(N)]
     of_x = ObjectFifo(x_ty, name="x", depth=2)
     of_lni, of_lno = DK.ln_fifos(L0)
@@ -311,7 +321,7 @@ def gx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
     ptab_ty = np.ndarray[(TOT["ptab"],), np.dtype[np.uint8]]
     rt = Runtime(sequence, [pool_ty, xres_ty, consts_ty, kv_ty, act_ty, ptab_ty,
                             of_lni.prod(tile=Tile(0, 0)), of_lno.cons(tile=Tile(0, 0)),
-                            [of_w[c].prod(tile=Tile(c, 0)) for c in range(N)],
+                            [w_src[c].prod(tile=Tile(c, 0)) for c in range(N)],
                             of_x.prod(tile=Tile(1, 0)),
                             [of_y[c].cons(tile=Tile(c, 0)) for c in range(N)],
                             [a.of_ain.prod(tile=Tile(slot[1], 0)) for a, slot in zip(attns, SLOTS)],

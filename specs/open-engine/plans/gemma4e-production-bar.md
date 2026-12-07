@@ -59,7 +59,7 @@ the GPU) and runs were single, not `arbiter run --measure`.
 |---|---|---|---|
 | Block prefill | 256-token block route, block-major schedule; attention on the host up to 4,096 tokens, `fa_wide` on the NPU past it | same | NPU block attention below 4,096 tokens |
 | Greedy parity | 32 of 32 greedy ids equal llama.cpp CPU (same GGUF, `--device none`) on a 27-token code prompt; "The capital of France is Paris." on the chat prompt | 32 of 32 on the same prompt | -- |
-| Near optimal | Decode 101 ms a token (CLI, 9.9 tok/s): layers 74-87 ms for 2.22 GB of Q4_0 blocks (about 28 GB/s), Q8 head 14-15 ms for about 0.71 GB (about 49 GB/s), host embedding and per-layer inputs 3-5 ms. Prefill about 105 tok/s | Decode 65-70 ms (15.4 tok/s): layers 48 ms for 1.05 GB (about 22 GB/s), head 13 ms. Prefill 160-185 tok/s | The layer image streams at about 28 / 22 GB/s while the head kernel reaches 49 GB/s on the same machine: about 1.7x left in the layer image (per-layer dispatch, the per-layer-input stage). Not profiled further today |
+| Near optimal | 2026-12-07 (see [Decode against the floor](#decode-against-the-floor-2026-12-07-branch-gemma4e-decode-floor)): decode 59.6-60.5 ms a token at a short prompt, 1.18x its 50.7 ms floor; 80.8 ms at 2K (1.53x); 243 ms at 32K (3.5x: the KV walk). Block prefill 169-183 tok/s (`phlegm bench`) | 35.2 ms short, 1.41x its 25.0 ms floor | The KV walk at long context (per-core KV slices, not ported to gx.py); about 3 ms a token of context switches (head and norm off the layer image); E2B's per-layer fixed cost |
 | Real context | 32K needle at 50% depth through `phlegm serve --max-ctx 40960`: `ZIRCON-4729` exact from 31,711 prompt tokens, 360 s for the request (`fa_wide` past 4,096) | not run | 131,072 (the model's context), 2026-12-07: three keys at 10/50/90% depth (`context_recall.py`, Gemma 4 turn template, seed 1) recalled exactly, "silver,green,violet", from 130,528 prompt tokens through `phlegm serve --max-ctx 131072 --timeout 5400`, 924 s for the request |
 | All on NPU | Text decode on the NPU except the token and per-layer embedding lookups (3-5 ms a token). Prefill attention up to 4,096 tokens on the host | same | vision, video and audio towers: no NPU tower exists; left out |
 | Drafter | Prompt lookup, opt-in (`--speculative lookup`; Phlegm's default is `off`): output identical to `off`, and slower (19.9 s against 17.4 s wall on a copy prompt), because the set has no L-row verify pass: Phlegm verifies a non-recurrent model's drafts as plain decode steps | same route | An L-row pass for `gx.py` (OPEN-DECODE-ROWS). Scoped 2026-12-06, not built: the dense L-row images (`designs/dxl`, `lmhl`) are K2/Granite's q4_1 pool-order layer and head, and the MoE two-row twins (`layer_x/vlx`, `vax`) are q8-only. `gx.py` needs its own rows image (Q4_0 rows, per-layer inputs, KV-shared layers, sliding/global alternation, the 262,144-row head with softcap) and `Core::step_rows` on its four-part context: days of work, not an evening |
@@ -71,6 +71,69 @@ Caveats:
 - The kernel-set exports and the Phlegm cargo build ran niced outside `arbiter build`, whose queue was
   about 40 minutes deep. Every NPU run went through `arbiter run npu`.
 - Benchmarks are single runs on a shared machine (`--development`, not `arbiter run --measure`).
+
+## Decode against the floor (2026-12-07, branch `gemma4e-decode-floor`)
+
+Floor: the bytes a decode step must stream, at 52 GB/s, the read rate the LM heads reach on this NPU (R-0012,
+F-0201). Short context: the layer weights as the GGUF's Q4_0 blocks (E4B 2.219 GB, E2B 1.048 GB, the per-layer
+gate and projection included) plus the q4_1 head (0.419 / 0.252 GB): **E4B 50.7 ms, E2B 25.0 ms**. At context
+n the attention layers also read their cache: E4B's 4 own global layers hold 4,096 B a token and its 3 shared
+global layers read them again (7 x 4 KiB x n), the 35 sliding layers 2 KiB x 512 rows each.
+
+Profile: `OFLM_OPEN_PROFILE`, CLI, median of 10 decode steps, busy machine, one run each.
+
+| | q4_1 set (before) | Q4_0-native set | floor | ratio |
+|---|---|---|---|---|
+| E4B, 27-token prompt | 65.1 ms (layers 54.7, head 9.2, host 1.3) | 60.5 ms (layers 50.5, head 8.6, host 1.4); 59.6 with the weight ring | 50.7 | 1.18x |
+| E2B, 27-token prompt | 37.4 ms (layers 29.6, head 6.9, host 0.9) | 35.2 ms (layers 28.6, head 5.7, host 0.8); 35.0 with the weight ring (layers 28.0) | 25.0 | 1.40x |
+| E4B, 2,098-token prompt | 85 ms (CLI wall) | 80.8 ms (layers 70.7) | 52.7 | 1.53x |
+| E4B, 32,018-token prompt | not run | 242.6 ms (layers 232.5) | 69.1 | 3.5x |
+
+What changed (commits on this branch):
+- **Q4_0-native layer pools.** The QAT file's Q4_0 blocks pack into 4608-B chunks (bf16 d, m = -8 d on the
+  core) instead of the q4_1 law's 5120: a tenth fewer layer bytes. E4B layers 54.7 -> 50.5 ms, E2B 29.6 -> 28.6.
+  The head stays q4_1 (token_embd is Q6_K, which the Q4_0 law refuses); the layout's `lmhead_pack_chunk_bytes`
+  tells `pack_lmhead` its chunk. Block prefill reads the same pools through `GQP_FMT=q4_0` GEMMs.
+- **Softcap on the host threads.** The 262,144 `tanh` a token took 0.95 ms on one thread, 0.13 ms on 32: head
+  stage E4B 9.2 -> 8.6 ms, E2B 6.9 -> 5.7. Same function per element, so the same bits.
+- **Memtile weight ring (OPEN-DECODE-STREAM) in gx.py**, 8 deep (`G4_WRING`, in the build env): E4B layers 50.6 ->
+  49.6 ms, E2B 28.6 -> 28.0, the same tokens. 16 deep fails aiecc (channel-0 BDs exhausted beside the og joins).
+
+Kernel sets: `~/models/gemma-4-E{4,2}B-it-NPU2/open_kernels_q40` (Q4_0-native + ring, `--max-ctx 131072`), beside
+the q4_1 `open_kernels`. Final gate on them: both prompts' 32 greedy tokens unchanged on both models.
+
+Gates: the 27-token prompt's 32 greedy tokens equal the q4_1 set's and llama.cpp's on both models; at 2,098
+tokens through the block route (`--gemm-block`) the 32 greedy tokens equal the q4_1 set's on both. Block
+prefill at 2,098: E4B 14.2 -> 13.5 s, E2B 8.5 -> 7.8 s (CLI); `phlegm bench` (below) shows block prefill 3% slower
+with the Q4_0 GEMMs instead, within this machine's run-to-run spread, not separated today.
+
+`phlegm bench --development` (1 warmup + 1 run, 64 output tokens, `--prefill-route block`), before -> after:
+
+| input | E4B prefill tok/s | E4B decode tok/s | E2B prefill tok/s | E2B decode tok/s |
+|---|---|---|---|---|
+| 512 | 189 -> 183 | 12.9 -> 13.7 | 336 -> 327 | 22.4 -> 22.8 |
+| 1,024 | 187 -> 181 | 12.5 -> 13.2 | 328 -> 318 | 21.3 -> 21.7 |
+| 2,048 | 183 -> 176 | 11.7 -> 12.3 | 315 -> 307 | 19.5 -> 19.8 |
+| 4,096 | 177 -> 169 | 10.3 -> 10.8 | 297 -> 289 | 16.6 -> 16.9 |
+
+What is left, largest first:
+1. **The KV walk (long context).** At 32K each E4B global layer takes 26 ms: 134 MB of cache at 5.2 GB/s, one
+   shim channel broadcasting the window to the 4 attention cores (R-0012, F-0203). The 7 global layers are 182 of
+   the 243 ms. The sliding layers pay the same rate on their 1 MB window: 1.13 -> 1.41 ms each past 512 tokens,
+   10 ms a token over 35 layers. Fix: the 12B's per-core KV slices (OPEN-ATTN-KVSLICE, `dx.py` KVSL: each
+   attention core its own window on its own channel, the engine's `kvslice` attnpos patch) ported to dxkit's
+   `Attn` and gx.py's four slots. gx.py's shim channels are the constraint (four attention slots, og joins).
+   Not started.
+2. **Context switches, about 3 ms a token.** Layer 0 costs 1.9 ms more than the others on both models: entering
+   the `dx` image after the head's `lm` context. The tail enters `ln` and `lm`. Fix: the final norm and head as
+   a stream of the layer image (R-0008, F-0155; `dx.py`'s ONE_CTX for Granite). The head's chunk law must then
+   match the layers' (a Q4_0 head from the Q6_K embedding, a numerics change) or the main cores carry both GEMV
+   entries.
+3. **E2B's small layers.** E2B's sliding layers run at about 38 GB/s against E4B's 47: about 0.15 ms a layer of
+   fixed cost. A GEMV_NULL build (arithmetic compiled out, every DMA kept) runs E2B layers at 28.2 ms against
+   28.6 real, and E4B at 50.1 against 50.5: both are stream/dataflow-bound, not arithmetic-bound.
+4. **Host stages, 0.8-1.5 ms a token:** the per-layer-input projection (2560 x 10,752 on the host in f32 and
+   doubles) and 42 per-layer `act` syncs. The token embedding and the per-layer embedding row gathers are small.
 
 ## Spec impact
 

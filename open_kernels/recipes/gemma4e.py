@@ -65,6 +65,13 @@ def head_pool_bytes(spec: ModelSpec, max_ctx: int = 4096) -> int:
     return D.layout(replace(sub_spec(spec, kinds(spec)[0]), quant="q4_1"), max_ctx).LMHEAD_POOL_BYTES
 
 
+def weight_ring() -> int:
+    """OPEN-DECODE-STREAM on gx.py: each main core's weights through an 8-deep memtile ring (G4_WRING=0: shim straight
+    to the 2-deep L1 fifo). E4B 2026-12-07: layers 50.6 -> 49.6 ms a token, the same tokens; 16 deep runs the memtile
+    out of channel-0 BDs beside the og joins."""
+    return int(os.environ.get("G4_WRING", "8"))
+
+
 def ple_on_npu() -> bool:
     """The per-layer input inside gx.py's layer program. On by default; OPEN_G4_PLE_NPU=0 at export keeps
     it on the host, between the layer dispatches."""
@@ -461,7 +468,7 @@ def builds(spec: ModelSpec) -> dict[str, dict]:
     tag = ("gxp_" if ple_on_npu() else "gx_") + ("q40_" if wq(spec) == "q4_0" else "")
     b = {f"dx_{PART[k]}": {"design": "dense/gx.py",
                            "build_dir": f"dense/build_gemma4e_h{spec.hidden}_{tag}{PART[k]}",
-                           "env": {"G4_PART": PART[k]}} for k in kinds(spec)}
+                           "env": {"G4_PART": PART[k], "G4_WRING": str(weight_ring())}} for k in kinds(spec)}
     b["ln"] = {"design": "ln/ln.py", "build_dir": f"ln/build_{spec.hidden}_{spec.norm_eps:g}",
                "env": {"LN_N": str(spec.hidden), "LN_EPS": f"{spec.norm_eps:g}"}}
     b["lm_head_q4"] = {"design": "lm_head_q4/lm_head_q4.py", "build_dir": f"lm_head_q4/build_{D.lm_rows(spec)}",

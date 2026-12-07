@@ -1736,28 +1736,32 @@
    "design": "dense/gx.py",
    "build_dir": "dense/build_gemma4e_h2560_gxp_q40_local",
    "env": {
-    "G4_PART": "local"
+    "G4_PART": "local",
+    "G4_WRING": "8"
    }
   },
   "dx_global": {
    "design": "dense/gx.py",
    "build_dir": "dense/build_gemma4e_h2560_gxp_q40_global",
    "env": {
-    "G4_PART": "global"
+    "G4_PART": "global",
+    "G4_WRING": "8"
    }
   },
   "dx_local_shared": {
    "design": "dense/gx.py",
    "build_dir": "dense/build_gemma4e_h2560_gxp_q40_local_shared",
    "env": {
-    "G4_PART": "local_shared"
+    "G4_PART": "local_shared",
+    "G4_WRING": "8"
    }
   },
   "dx_global_shared": {
    "design": "dense/gx.py",
    "build_dir": "dense/build_gemma4e_h2560_gxp_q40_global_shared",
    "env": {
-    "G4_PART": "global_shared"
+    "G4_PART": "global_shared",
+    "G4_WRING": "8"
    }
   },
   "ln": {
@@ -3730,28 +3734,32 @@
     "design": "dense/gx.py",
     "build_dir": "dense/build_gemma4e_h2560_gxp_q40_local",
     "env": {
-     "G4_PART": "local"
+     "G4_PART": "local",
+     "G4_WRING": "8"
     }
    },
    "dx_global": {
     "design": "dense/gx.py",
     "build_dir": "dense/build_gemma4e_h2560_gxp_q40_global",
     "env": {
-     "G4_PART": "global"
+     "G4_PART": "global",
+     "G4_WRING": "8"
     }
    },
    "dx_local_shared": {
     "design": "dense/gx.py",
     "build_dir": "dense/build_gemma4e_h2560_gxp_q40_local_shared",
     "env": {
-     "G4_PART": "local_shared"
+     "G4_PART": "local_shared",
+     "G4_WRING": "8"
     }
    },
    "dx_global_shared": {
     "design": "dense/gx.py",
     "build_dir": "dense/build_gemma4e_h2560_gxp_q40_global_shared",
     "env": {
-     "G4_PART": "global_shared"
+     "G4_PART": "global_shared",
+     "G4_WRING": "8"
     }
    },
    "ln": {
