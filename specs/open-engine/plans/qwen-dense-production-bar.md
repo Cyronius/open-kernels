@@ -2267,6 +2267,42 @@ decode at 32K, the 9B full-model peak memory, both-order timing pairs, image and
 checks on Linux. Evidence: `~/models/qwen35-npu/` (bench JSON, serve and timing
 captures, depth summaries).
 
+## Linux update, 2026-12-07: lookup really drafts, 131K and 262K recall
+
+**Lookup was not running.** Phlegm's bridge advertised `verify_width` 0 for every
+model with recurrent layers, so `--speculative lookup` on Qwen3.5 silently ran plain
+decode: the 2026-12-06 "lookup identical, 0.97–1.43×" rows above compared plain decode
+with itself, and their speed differences were noise. Phlegm branch
+`qwen35-lookup-default` (`06340f0`, in `~/code/phlegm-qwen35`, base `af88614`) loads
+the kernel set's verify pass for `qwen35`-family kernels, checks drafts in that
+fixed-width pass and keeps accepted rows with `verify_commit` (the recurrent state
+cannot seek back). It also adds registry entries `qwen3.5:4b` and `qwen3.5:9b`
+(`Qwen3.5-{4B,9B}-GGUF`, Unsloth Q4_K_S, `speculative: lookup`), so lookup is the
+default.
+
+| Check (greedy, 128 tokens, 2-row verify pass, busy machine) | Qwen3.5-4B | Qwen3.5-9B |
+|---|---|---|
+| `phlegm run` registry default vs `--speculative off` | identical; 119 cycles, 24 drafted, 8 accepted | identical; same counts |
+| Decode, code prompt (wall(128) − wall(1)) | 80 → 80 ms a token | 127 → 123 ms a token |
+| Decode, short copy prompt (stops at 34 tokens) | 23 → 19 | 33 → 29 |
+
+With a two-row pass a cycle can gain at most one token, so lookup is about neutral
+on ordinary text and helps on copying. A wider Qwen3.5 verify image (the Bonsai
+4-row pass is the pattern) is the next lever.
+
+**Long context through `phlegm serve` on Linux.** Phlegm commit `40ffdc8` raises the
+bridge's context cap from 131,072 to 262,144 and its request-line limit to 2.5 MB.
+Three keys at different depths (`context_recall.py`, seed 1), `--timeout 5400`:
+
+| Prompt tokens | Result | Request time |
+|---|---|---|
+| 130,528 | "silver, green, violet", exact | 638 s |
+| 261,600 | "silver, green, violet", exact | 1,790 s |
+
+The default 600 s bridge reply timeout is too short past about 120K tokens; Phlegm
+needs a longer default or progress replies for long prefills. Evidence:
+`/tmp/claude-1000/s/632198032703/scratchpad/q35/needle-q4b-{130560,261632}.json`.
+
 ## Validation order
 
 1. Read each GGUF tensor inventory before exporting. Use the 0.6B as the first dense
