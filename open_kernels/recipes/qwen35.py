@@ -586,19 +586,38 @@ def gguf_bf16_view(spec: ModelSpec) -> bool:
             and (gguf_block_view(spec) or Q8_ROLES <= spec.q8_roles))
 
 
-def gguf_verify_rows() -> int:
-    """Token rows of the GGUF verify pass: 2 (default), 3 or 4 (QWEN35_GGUF_VERIFY_ROWS). The head takes 2 or 4 rows a
-    pass; three rows run it once a row pair."""
-    rows = int(os.environ.get("QWEN35_GGUF_VERIFY_ROWS", "2"))
-    if rows not in (2, 3, 4):
-        raise OpRangeError(f"QWEN35_GGUF_VERIFY_ROWS={rows}: 2, 3 or 4")
+def gguf_verify_row_set() -> list[int]:
+    """Widths of the GGUF verify passes, ascending: QWEN35_GGUF_VERIFY_ROWS is one of 2 (default), 3 or 4, or a
+    comma list ("2,4") for one set holding a pass of each width, so a short draft pays for a narrow pass."""
+    raw = os.environ.get("QWEN35_GGUF_VERIFY_ROWS", "2")
+    try:
+        rows = sorted({int(r) for r in raw.split(",")})
+    except ValueError:
+        rows = []
+    if not rows or any(r not in (2, 3, 4) for r in rows):
+        raise OpRangeError(f"QWEN35_GGUF_VERIFY_ROWS={raw}: 2, 3 or 4, or a comma list of them")
     return rows
 
 
-def gguf_verify_head_rows(spec: ModelSpec) -> int:
+def gguf_verify_rows() -> int:
+    """Token rows of the widest GGUF verify pass, the one the manifest's `verify` names."""
+    return gguf_verify_row_set()[-1]
+
+
+def gguf_verify_head_rows(spec: ModelSpec, rows: int | None = None) -> int:
     """Rows a head dispatch takes: 4 for a 4-row pass whose 4-token table fits a head core (hidden <= 2560; the 9B's
     4096 would need 68.6 KB), else 2, run once a row pair."""
-    return 4 if gguf_verify_rows() == 4 and spec.hidden <= 2560 else 2
+    rows = gguf_verify_rows() if rows is None else rows
+    return 4 if rows == 4 and spec.hidden <= 2560 else 2
+
+
+def _verify_names(spec: ModelSpec, rows: int) -> dict[str, str]:
+    """Kernel names of the `rows`-wide pass: the widest is dv_*, a narrower one dv{rows}_*; a head of the same
+    width as the widest pass's is shared."""
+    top = gguf_verify_rows()
+    pre = "dv" if rows == top else f"dv{rows}"
+    head = "dv_lm" if gguf_verify_head_rows(spec, rows) == gguf_verify_head_rows(spec, top) else f"{pre}_lm"
+    return {"lx": f"{pre}_lx", "ax": f"{pre}_ax", "lm": head}
 
 
 def gguf_verify_builds(spec: ModelSpec) -> dict:
@@ -616,50 +635,71 @@ def gguf_verify_builds(spec: ModelSpec) -> dict:
             or (r.attn.RB != 1 and not (r.attn.BLOCK and r.attn.RB == 4))
             or (compact_q4 and r.common.PER_CALL != 1)):
         raise OpRangeError("QWEN35_GGUF_VERIFY needs the ordinary BF16 norm, convolution, and KV paths")
-    rows = gguf_verify_rows()
-    if rows != 2 and not compact_q4:
+    row_set = gguf_verify_row_set()
+    if row_set != [2] and not compact_q4:
         raise OpRangeError("a verify pass past two rows is built for the compact Q4 4B / 9B shapes")
-    suffix = f"{spec.hidden}_{spec.spec_hash()[7:19]}" + ("" if rows == 2 else f"_r{rows}")
-    rows_env = {} if rows == 2 else {"VERIFY_ROWS": str(rows)}
-    return {
-        "dv_lx": {"design": "layer_x/vlx.py", "build_dir": f"layer_x/build_dense_vlx_{suffix}",
-                  "env": {"VLX_PART": "0", **rows_env}},
-        "dv_ax": {"design": "layer_x/vax.py", "build_dir": f"layer_x/build_dense_vax_{suffix}",
-                  "env": {"VAX_PART": "0", **rows_env}},
-        "dv_lm": {"design": "lm_head_q8/lm_head_q8.py", "build_dir": f"lm_head_q8/build_dense_verify_{suffix}",
-                  "env": {"LMHEAD_N": str(spec.vocab), "LMHEAD_K": str(spec.hidden),
-                          "LMHEAD_CORES": str(LIMITS["n_cols"]), "LMHEAD_ROWS": str(gguf_verify_head_rows(spec))}},
-    }
+    builds = {}
+    for rows in row_set:
+        suffix = f"{spec.hidden}_{spec.spec_hash()[7:19]}" + ("" if rows == 2 else f"_r{rows}")
+        rows_env = {} if rows == 2 else {"VERIFY_ROWS": str(rows)}
+        n = _verify_names(spec, rows)
+        head_rows = gguf_verify_head_rows(spec, rows)
+        builds[n["lx"]] = {"design": "layer_x/vlx.py", "build_dir": f"layer_x/build_dense_vlx_{suffix}",
+                           "env": {"VLX_PART": "0", **rows_env}}
+        builds[n["ax"]] = {"design": "layer_x/vax.py", "build_dir": f"layer_x/build_dense_vax_{suffix}",
+                           "env": {"VAX_PART": "0", **rows_env}}
+        builds.setdefault(n["lm"], {"design": "lm_head_q8/lm_head_q8.py",
+                                    "build_dir": f"lm_head_q8/build_dense_verify_{suffix}",
+                                    "env": {"LMHEAD_N": str(spec.vocab), "LMHEAD_K": str(spec.hidden),
+                                            "LMHEAD_CORES": str(LIMITS["n_cols"]), "LMHEAD_ROWS": str(head_rows)}})
+    return builds
 
 
 def gguf_verify_program(spec: ModelSpec, view: dict) -> None:
-    if not gguf_verify_builds(spec):
+    """The widest pass is each layer type's `verify` and the manifest's `verify_tail`; a narrower one goes in
+    `verify_narrow` (per layer type) and `verify_narrow_tails[rows]`, over the same globals and state slots."""
+    builds = gguf_verify_builds(spec)
+    if not builds:
         return
-    rows = gguf_verify_rows()
+    row_set = gguf_verify_row_set()
+    top = row_set[-1]
     L = layout(spec)
-    for name in ("dv_lx", "dv_ax", "dv_lm"):
+    attention = recipe(spec).attn
+    for name in builds:
         view["contexts"][name] = f"{name}/final.xclbin"
         view["kernels"][name] = {"context": name, "insts": f"{name}/insts.bin", "build": name}
-    view["kernels"]["dv_ax"]["patch"] = "attnpos"
-    attention = recipe(spec).attn
-    if attention.BLOCK:
-        view["kernels"]["dv_ax"]["rb"] = attention.RB
-    view["globals"].update(vxres=rows * spec.hidden * 4, vhn=rows * spec.hidden * 2,
-                           vlogits=rows * spec.vocab * 4)
-    for kind, name, act in ((LINEAR, "dv_lx", L.A_BYTES), (FULL, "dv_ax", L.AA_BYTES)):
-        args = ["pool", "vxres", "consts", "state", "vact"]
-        if kind == FULL:
-            args.append("ptab")
-        view["layer_types"][kind]["verify"] = {"rows": rows, "act": rows * act,
-            "state_slots": rows + 1 if kind == LINEAR else 0,
-            "program": [{"op": "run", "kernel": name, "args": args}]}
-    view["verify_tail"] = [
-        {"op": "run", "kernel": "ln", "args": [f"vxres@{r}", "zero", "normw", "xresf", f"vhn@{r}"]}
-        for r in range(rows)
-    ] + ([{"op": "run", "kernel": "dv_lm", "args": ["lmpool", "vhn", "vlogits"]}] if gguf_verify_head_rows(spec) == rows else
-         # the two-row head once a pair; an odd last row shares a pass with the row before it
-         [{"op": "run", "kernel": "dv_lm", "args": ["lmpool", f"vhn@{min(p, rows - 2)}:2", f"vlogits@{min(p, rows - 2)}:2"]}
-          for p in range(0, rows, 2)])
+    view["globals"].update(vxres=top * spec.hidden * 4, vhn=top * spec.hidden * 2,
+                           vlogits=top * spec.vocab * 4)
+    for rows in row_set:
+        n = _verify_names(spec, rows)
+        view["kernels"][n["ax"]]["patch"] = "attnpos"
+        if attention.BLOCK:
+            view["kernels"][n["ax"]]["rb"] = attention.RB
+        for kind, name, act in ((LINEAR, n["lx"], L.A_BYTES), (FULL, n["ax"], L.AA_BYTES)):
+            args = ["pool", "vxres", "consts", "state", "vact"]
+            if kind == FULL:
+                args.append("ptab")
+            v = {"rows": rows, "act": rows * act, "state_slots": rows + 1 if kind == LINEAR else 0,
+                 "program": [{"op": "run", "kernel": name, "args": args}]}
+            if rows == top:
+                view["layer_types"][kind]["verify"] = v
+            else:
+                view["layer_types"][kind].setdefault("verify_narrow", []).append(v)
+        hr = gguf_verify_head_rows(spec, rows)
+        # a row's slice of a global is its share of the widest pass's buffer: name@r:n is n rows from row r
+        rng = (lambda p, k: f"@{p}:{k}") if rows != top or hr != rows else (lambda p, k: "")
+        tail = [{"op": "run", "kernel": "ln", "args": [f"vxres@{r}", "zero", "normw", "xresf", f"vhn@{r}"]}
+                for r in range(rows)]
+        if hr == rows:
+            tail.append({"op": "run", "kernel": n["lm"], "args": ["lmpool", f"vhn{rng(0, rows)}", f"vlogits{rng(0, rows)}"]})
+        else:
+            # the two-row head once a pair; an odd last row shares a pass with the row before it
+            tail += [{"op": "run", "kernel": n["lm"], "args": ["lmpool", f"vhn@{min(p, rows - 2)}:2", f"vlogits@{min(p, rows - 2)}:2"]}
+                     for p in range(0, rows, 2)]
+        if rows == top:
+            view["verify_tail"] = tail
+        else:
+            view.setdefault("verify_narrow_tails", {})[str(rows)] = tail
 
 
 def gguf_view(spec: ModelSpec, base: dict) -> dict | None:

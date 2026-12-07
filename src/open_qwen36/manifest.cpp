@@ -481,20 +481,32 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
         else fail(tw, "unknown state kind " + t.state_kind);
         t.program = parse_program(need(v, "program", tw), tw);
         for (const auto& s : t.program) check_step(m, s, tw, "program");
-        if (v.contains("verify")) {
-            const json& vj = v.at("verify");
-            const std::string vw = tw + ".verify";
-            t.verify.rows = get<uint64_t>(vj, "rows", vw);
-            t.verify.act_bytes = get<uint64_t>(vj, "act", vw);
-            t.verify.state_slots = vj.value("state_slots", 0ull);
-            if (t.verify.rows < 2) fail(vw, "rows must be 2 or more");
-            if (t.state_kind == "linear" && t.verify.state_slots != t.verify.rows + 1)
+        auto parse_verify = [&](const json& vj, const std::string& vw, LayerType::Verify& out) {
+            out.rows = get<uint64_t>(vj, "rows", vw);
+            out.act_bytes = get<uint64_t>(vj, "act", vw);
+            out.state_slots = vj.value("state_slots", 0ull);
+            if (out.rows < 2) fail(vw, "rows must be 2 or more");
+            if (t.state_kind == "linear" && out.state_slots != out.rows + 1)
                 fail(vw, "a linear layer's verify pass needs rows + 1 state slots");
-            t.verify.program = parse_program(need(vj, "program", vw), vw);
-            for (const auto& s : t.verify.program) {
+            out.program = parse_program(need(vj, "program", vw), vw);
+            for (const auto& s : out.program) {
                 check_step(m, s, vw, "program");
-                if (s.op == "moeroute2" && s.act_offs.size() != t.verify.rows)
+                if (s.op == "moeroute2" && s.act_offs.size() != out.rows)
                     fail(vw, "moeroute2 needs one act offset a row");
+            }
+        };
+        if (v.contains("verify")) parse_verify(v.at("verify"), tw + ".verify", t.verify);
+        if (v.contains("verify_narrow")) {
+            if (!t.verify.rows) fail(tw, "verify_narrow without a verify pass");
+            uint64_t prev = 1;
+            for (const auto& nj : v.at("verify_narrow")) {
+                LayerType::Verify nv;
+                parse_verify(nj, tw + ".verify_narrow", nv);
+                if (nv.rows <= prev || nv.rows >= t.verify.rows)
+                    fail(tw + ".verify_narrow", "rows must ascend and stay below the verify pass's");
+                if (nv.act_bytes > t.verify.act_bytes) fail(tw + ".verify_narrow", "act past the verify pass's");
+                prev = nv.rows;
+                t.verify_narrow.push_back(std::move(nv));
             }
         }
         // the block prefill route, independent of the sequential `program`
@@ -1016,6 +1028,16 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
     if (j.contains("verify_tail")) {
         m.verify_tail = parse_program(j.at("verify_tail"), where + " verify_tail");
         for (const auto& s : m.verify_tail) check_step(m, s, where, "verify_tail");
+    }
+    if (j.contains("verify_narrow_tails")) {
+        for (const auto& [rows, tj] : j.at("verify_narrow_tails").items()) {
+            const std::string tw = where + " verify_narrow_tails." + rows;
+            uint64_t r = 0;
+            try { r = std::stoull(rows); } catch (...) { fail(tw, "key must be a row count"); }
+            auto& tail = m.verify_narrow_tails[r];
+            tail = parse_program(tj, tw);
+            for (const auto& s : tail) check_step(m, s, where, "verify_narrow_tails");
+        }
     }
     for (const auto& [k, v] : need(j, "globals", where).items()) {
         if (v.is_number()) {

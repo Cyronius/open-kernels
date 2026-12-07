@@ -160,6 +160,31 @@ def test_dense_qwen_gguf_wide_verify_rows_slots_and_paired_head(monkeypatch, siz
     assert Q35.probe_env()["QWEN35_GGUF_VERIFY_ROWS"] == str(rows)
 
 
+@pytest.mark.parametrize("size", ["4b", "9b"])
+def test_dense_qwen_gguf_verify_set_of_2_and_4_rows(monkeypatch, size):
+    spec = ModelSpec.from_hf_config(cfg(size))
+    for name, value in (("QWEN35_GGUF_BLOCK", "1"), ("QWEN35_GGUF_VERIFY", "1"), ("QWEN35_GGUF_VERIFY_ROWS", "4,2")):
+        monkeypatch.setenv(name, value)
+    result = manifest(spec)
+    gguf = result["gguf"]
+    assert gguf["globals"]["vxres"] == 4 * spec.hidden * 4
+    for kind, layer in gguf["layer_types"].items():
+        assert layer["verify"]["rows"] == 4
+        (narrow,) = layer["verify_narrow"]
+        assert narrow["rows"] == 2 and narrow["act"] == 2 * layer["buffers"]["act"]
+        assert narrow["state_slots"] == (3 if kind == "linear_attention" else 0)
+        assert narrow["program"][0]["kernel"] == ("dv2_lx" if kind == "linear_attention" else "dv2_ax")
+    tail2 = gguf["verify_narrow_tails"]["2"]
+    head2 = "dv2_lm" if size == "4b" else "dv_lm"
+    assert tail2[-1] == {"op": "run", "kernel": head2, "args": ["lmpool", "vhn@0:2", "vlogits@0:2"]}
+    assert [s["args"][-1] for s in tail2[:-1]] == ["vhn@0", "vhn@1"]
+    assert gguf["kernels"]["dv2_ax"]["patch"] == "attnpos"
+    assert result["builds"]["dv2_lx"]["env"] == {"VLX_PART": "0"}
+    assert result["builds"]["dv_lx"]["env"]["VERIFY_ROWS"] == "4"
+    assert result["builds"][head2]["env"]["LMHEAD_ROWS"] == "2"
+    assert ("dv2_lm" in result["builds"]) == (size == "4b")
+
+
 def test_dense_qwen_gguf_wide_verify_refuses_the_q8_2b(monkeypatch):
     spec = replace(ModelSpec.from_hf_config(cfg("2b")), quant=dict.fromkeys(Q35.Q8_ROLES, "q8"))
     for name, value in (("QWEN35_GGUF_BLOCK", "1"), ("QWEN35_GGUF_VERIFY", "1"), ("QWEN35_GGUF_VERIFY_ROWS", "4")):

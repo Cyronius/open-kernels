@@ -328,7 +328,10 @@ public:
     // OPEN-VERIFY-ROWS-QWEN36MOE: verify_rows() tokens through every layer in one weight pass, each row bit-identical
     // to a decode step; writes the rows' KV and state slots but does not move the position (verify_commit does)
     size_t verify_rows() const { return verify_on_ ? verify_rows_ : 0; }
-    void step_verify(const int* ids, int* argmax, bool want_logits = false);
+    /// every loaded pass's rows, ascending; the last is verify_rows() (a set may carry narrower passes too)
+    std::vector<size_t> verify_widths() const;
+    /// rows: the pass to run (0 = the widest); ids holds that many tokens
+    void step_verify(const int* ids, int* argmax, bool want_logits = false, size_t rows = 0);
     const float* verify_logits(size_t r) const { return verify_logits_.at(r).data(); }
     /// keep rows 0 .. n - 1 of the last step_verify: their state becomes the committed one, the position moves n
     void verify_commit(size_t n);
@@ -786,6 +789,8 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
     std::vector<float> mtp_enorm_, mtp_hnorm_, out_norm_;
     double mtp_eps_ = 1e-6;
     size_t verify_rows_ = 0;
+    std::vector<size_t> verify_narrow_rows_;   ///< the loaded narrower passes' rows, ascending
+    size_t verify_last_rows_ = 0;              ///< rows of the last step_verify, what verify_commit may keep
     // a linear layer's state_ is a view of its ring at state_base_: a commit moves the view, not the state
     static constexpr size_t kStateRing = 16;
     std::vector<xrt::bo> state_ring_;          ///< per layer: the kStateRing-slot parent, empty when not a ring

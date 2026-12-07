@@ -1034,6 +1034,18 @@
         "src/open_qwen36/core.cpp": "8ad5aba1183e129c7c1d1101a68f255d42ea2477a511eaf466dacbe015e5c222",
         "src/open_qwen36/cli.cpp": "65e61a3f4d22c674ea04fcc97c6df219f4114d722e54eac70a5e7bb19a62fa29"
       }
+    },
+    {
+      "id": "qwen35-verify-narrow-passes",
+      "origin": "open-kernels: a kernel set may carry narrower verify passes beside the widest (layer type verify_narrow, manifest verify_narrow_tails) over the same buffers and state slots; step_verify takes the rows to run, verify_widths() lists them, and --verify-check cycles through every width.",
+      "files": {
+        "src/open_qwen36/core.cpp": "33703188bb987749accafe680e601c123ed3e99e6618e7ad0f0888be3a2cbf0e",
+        "src/open_qwen36/core.hpp": "145ef6178c3dad641299596a021f9b3d7b901017864f28c7d623cce1fbc61b70",
+        "src/open_qwen36/cli.cpp": "8d7453fe32659b7826fad28a6bd40693cee734186033751661eff8835d9f5dfd",
+        "src/open_qwen36/manifest.cpp": "7247d034f585ab0d49787be48ed189234fc987f8b3a19cf46328451d73e3d14c",
+        "src/open_qwen36/manifest.hpp": "f52eaa5212d519a986681cb1572da4f1d9028e6f6124e146733717bc888be2c2",
+        "src/open_qwen36/manifest_test.cpp": "50360aeeef1c872bd235a90ebf8c5cc227dc5384b1f944b736b3c4464eae7941"
+      }
     }
   ]
 }

@@ -625,6 +625,24 @@ Core::Core(const CoreConfig& cfg, xrt::device* dev) : cfg_(cfg) {
                                                                 std::to_string(l) + " has no verify pass");
         verify_on_ = verify_rows_ > 0;
         for (const auto& s : w_->verify_tail) verify_kerns.insert(s.kernel);
+        // narrower passes every layer has, with their tails: three more hardware contexts at most; OFLM_OPEN_VERIFY_NARROW=0 skips them
+        const char* vn = std::getenv("OFLM_OPEN_VERIFY_NARROW");
+        if (verify_on_ && !(vn && std::string(vn) == "0"))
+            for (const auto& [rows, tail] : w_->verify_narrow_tails) {
+                bool all = true;
+                for (int l = 0; l < nl_ && all; ++l) {
+                    bool has = false;
+                    for (const auto& v : types_[l]->verify_narrow) has = has || v.rows == rows;
+                    all = has;
+                }
+                if (!all || rows >= verify_rows_) continue;
+                verify_narrow_rows_.push_back(rows);
+                for (const auto& s : tail) verify_kerns.insert(s.kernel);
+                for (const auto& [tn, lt] : w_->layer_types)
+                    for (const auto& v : lt.verify_narrow)
+                        if (v.rows == rows)
+                            for (const auto& s : v.program) verify_kerns.insert(s.kernel);
+            }
         for (const auto& n : verify_kerns) wanted[n] = true;
     }
     if (rows_l()) {
@@ -2771,9 +2789,26 @@ void Core::route_rows(Kern& k, int layer, const std::vector<uint64_t>& offs, xrt
     timing_.route_ms += ms_since(t0);
 }
 
-void Core::step_verify(const int* ids, int* argmax, bool want_logits) {
-    const size_t R = verify_rows(), hid = w_->hidden;
-    if (!R) throw std::runtime_error("open_qwen36: no verify pass loaded (OFLM_OPEN_VERIFY=1 and a kernel set with one)");
+std::vector<size_t> Core::verify_widths() const {
+    if (!verify_on_) return {};
+    std::vector<size_t> w = verify_narrow_rows_;
+    w.push_back(verify_rows_);
+    return w;
+}
+
+void Core::step_verify(const int* ids, int* argmax, bool want_logits, size_t rows) {
+    if (!verify_rows()) throw std::runtime_error("open_qwen36: no verify pass loaded (OFLM_OPEN_VERIFY=1 and a kernel set with one)");
+    const size_t R = rows ? rows : verify_rows(), hid = w_->hidden;
+    const bool narrow = R != verify_rows_;
+    if (narrow && std::find(verify_narrow_rows_.begin(), verify_narrow_rows_.end(), R) == verify_narrow_rows_.end())
+        throw std::runtime_error("open_qwen36: no " + std::to_string(R) + "-row verify pass loaded");
+    auto program_of = [&](int l) -> const std::vector<Step>& {
+        if (!narrow) return types_[l]->verify.program;
+        for (const auto& v : types_[l]->verify_narrow)
+            if (v.rows == R) return v.program;
+        throw std::runtime_error("open_qwen36: layer " + std::to_string(l) + " has no " + std::to_string(R) + "-row verify pass");
+    };
+    const std::vector<Step>& vtail = narrow ? w_->verify_narrow_tails.at(R) : w_->verify_tail;
     if (!weights_loaded_) throw std::runtime_error("open_qwen36: step_verify before load_weights");
     if (static_cast<size_t>(pos_) + R > cfg_.max_ctx)
         throw std::runtime_error("open_qwen36: verify rows " + std::to_string(pos_) + "+" + std::to_string(R) +
@@ -2802,8 +2837,8 @@ void Core::step_verify(const int* ids, int* argmax, bool want_logits) {
     std::vector<float> add(R * hid);
     std::map<std::string, double> per_kernel;   // OFLM_VERIFY_PROFILE
     for (int l = 0; l < nl_; ++l) {
-        const auto& prog = types_[l]->verify.program;
-        const size_t row_bytes = types_[l]->verify.act_bytes / R;
+        const auto& prog = program_of(l);
+        const size_t row_bytes = types_[l]->verify.act_bytes / verify_rows_;
         std::vector<const Step*> shared;
         int nrun = 0;
         for (size_t i = 0; i < prog.size(); ++i) {
@@ -2844,8 +2879,8 @@ void Core::step_verify(const int* ids, int* argmax, bool want_logits) {
     }
     verify_logits_.resize(R);
     const auto th = std::chrono::steady_clock::now();
-    if (!w_->verify_tail.empty()) {
-        for (const Step& s : w_->verify_tail) run(kerns_.at(s.kernel), s.args, 0);
+    if (!vtail.empty()) {
+        for (const Step& s : vtail) run(kerns_.at(s.kernel), s.args, 0);
         xrt::bo& lg = buffer("vlogits", 0);
         const size_t nv = w_->vocab;
         read_back(lg, R * nv * 4, 0);
@@ -2866,6 +2901,7 @@ void Core::step_verify(const int* ids, int* argmax, bool want_logits) {
     }
     timing_.lmhead_ms = ms_since(th);
     verify_ms_ = ms_since(t0);
+    verify_last_rows_ = R;
     timing_.total_ms = verify_ms_;
     if (std::getenv("OFLM_VERIFY_PROFILE"))
         for (const auto& [n, ms] : per_kernel) std::fprintf(stderr, "  verify %-6s %7.2f ms\n", n.c_str(), ms);
@@ -2916,7 +2952,7 @@ int Core::mtp_step(int token, const float* h, int pos, bool want) {
 }
 
 void Core::verify_commit(size_t n) {
-    if (n < 1 || n > verify_rows()) throw std::runtime_error("open_qwen36: verify_commit of " + std::to_string(n) + " rows");
+    if (n < 1 || n > verify_last_rows_) throw std::runtime_error("open_qwen36: verify_commit of " + std::to_string(n) + " rows");
     // slot n holds the state after row n - 1 and becomes slot 0: the view moves, and copies back only at the ring's end
     const size_t slots = verify_rows_ + 1, nb = state_base_ + n;
     const bool wrap = nb + slots > kStateRing;

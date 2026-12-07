@@ -1051,8 +1051,8 @@ int main(int argc, char** argv) {
         if (a.verify_check) {
             // Each cycle: plain steps from a checkpoint, then the verify pass from the same checkpoint over the same
             // tokens; every row's logits must be bit-identical, and the step after the commit too.
-            const size_t V = core.verify_rows();
-            if (V < 2) { std::fprintf(stderr, "--verify-check: needs OFLM_OPEN_VERIFY=1 and a verify pass\n"); return 2; }
+            const auto widths = core.verify_widths();
+            if (core.verify_rows() < 2) { std::fprintf(stderr, "--verify-check: needs OFLM_OPEN_VERIFY=1 and a verify pass\n"); return 2; }
             const size_t P = a.ids.size(), nv = core.logits().size();
             for (size_t i = 0; i < P; ++i) core.step(a.ids[i], i + 1 == P);
             int t0 = argmax_bf16(core.logits(), nv);
@@ -1067,7 +1067,9 @@ int main(int argc, char** argv) {
             };
             for (int c = 0; c < a.verify_check; ++c) {
                 const int p = core.position();
-                const size_t keep = V - c % V;              // commit every row, then one fewer each cycle
+                // each loaded width in turn; per width, commit every row, then one fewer each time
+                const size_t V = widths[c % widths.size()];
+                const size_t keep = V - (c / widths.size()) % V;
                 const auto snap = core.checkpoint();
                 std::vector<std::vector<float>> ref(V + 1);
                 std::vector<int> am(V), tok(V + 1, 0), rows(V);
@@ -1094,7 +1096,7 @@ int main(int argc, char** argv) {
                     core.restore(snap);
                     core.layer_dump_ = &dv;
                 }
-                core.step_verify(rows.data(), am.data(), true);
+                core.step_verify(rows.data(), am.data(), true, V);
                 core.layer_dump_ = nullptr;
                 if (bisect) {
                     const size_t H = dd.size() / 2, hid = dd[0].size();
