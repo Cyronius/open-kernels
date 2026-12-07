@@ -1164,6 +1164,16 @@ void Core::load_kernel(const std::string& name, const KernelDesc& d) {
         k.instr_alt = std::make_unique<xrt::bo>(*dev_, insts.size(), xrt::bo::flags::cacheable, k.k->group_id(1));
         std::memcpy(k.instr_alt->map<void*>(), insts.data(), insts.size());
         k.instr_alt->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    } else if (d.patch == "attnposv") {
+        stream_patch::AttnGeometry g = w_->attn;
+        g.kv_row = d.kv_row;
+        g.ptab_row = d.ptab_row;
+        unsigned nq = static_cast<unsigned>(d.nq);
+        for (const auto& [tn, lt] : w_->layer_types) nq = nq ? nq : static_cast<unsigned>(lt.verify.rows);
+        k.attnv = stream_patch::attnv_table(k.words, name, nq, g);
+        k.geom = g;
+        k.geom.window = d.window;
+        k.geom.rb_win = d.rb_win;
     } else if (d.patch == "attnrows") {
         stream_patch::AttnGeometry g = w_->attn;
         g.kv_row = d.kv_row;
@@ -1500,8 +1510,9 @@ void Core::load_weights(const std::function<void(int, int)>& progress) {
         }
         c.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         consts_.push_back(std::move(c));
-        act_.push_back(alloc(lt.act_bytes));
-        vact_.push_back(verify_on_ ? alloc(lt.verify.act_bytes) : xrt::bo{});
+        const bool vshared = verify_on_ && lt.verify.shared_act;
+        act_.push_back(alloc(vshared ? std::max(lt.act_bytes, lt.verify.act_bytes) : lt.act_bytes));
+        vact_.push_back(verify_on_ && !vshared ? alloc(lt.verify.act_bytes) : xrt::bo{});
         // A blocked attention kernel (manifest `rb` > 1) streams its padded window up to row
         // pos + rb - 2 (stream_patch::attn_apply), which at the last position is past the
         // context capacity by rb - 2 rows. The slack is allocated -- and zeroed, so the rows
@@ -1511,7 +1522,8 @@ void Core::load_weights(const std::function<void(int, int)>& progress) {
         for (const auto& [kn, kd] : w_->kernels)
             if (kd.patch == "attnpos" && kd.rb > 2) kv_slack = std::max<uint64_t>(kv_slack, kd.rb - 2);
         for (const auto& [kn, kd] : w_->kernels)
-            if (kd.patch == "attnpos" && kd.rb_win > 1) kv_slack = std::max<uint64_t>(kv_slack, kd.rb_win);
+            if ((kd.patch == "attnpos" || kd.patch == "attnposv") && kd.rb_win > 1)
+                kv_slack = std::max<uint64_t>(kv_slack, kd.rb_win);
         // a per-core window is padded to whole elements, up to kvslice - 1 rows past the last cached one
         for (const auto& [kn, kd] : w_->kernels)
             if (kd.kvslice > 1) kv_slack = std::max<uint64_t>(kv_slack, kd.kvslice - 1);
@@ -1521,13 +1533,14 @@ void Core::load_weights(const std::function<void(int, int)>& progress) {
             if (it != w_->gptoss.fa.kernels.end()) kv_slack = std::max<uint64_t>(kv_slack, it->first - cfg_.max_ctx);
         }
         const uint64_t slots = verify_on_ && lt.state_kind == "linear" ? lt.verify.state_slots : 1;
+        const uint64_t sb = slots > 1 ? slot_stride(lt) : lt.state_bytes;
         if (slots > 1 && slots < kStateRing) {
-            state_ring_.push_back(alloc(kStateRing * lt.state_bytes));
-            state_.push_back(xrt::bo(state_ring_.back(), slots * lt.state_bytes, 0));
+            state_ring_.push_back(alloc(kStateRing * sb));
+            state_.push_back(xrt::bo(state_ring_.back(), slots * sb, 0));
         } else {
             state_ring_.emplace_back();
             state_.push_back(alloc(lt.state_kind == "kv" ? (cfg_.max_ctx + kv_slack + verify_rows_) * lt.state_row
-                                                         : slots * lt.state_bytes));
+                                                         : slots * sb));
         }
         if (gp_on_) gp_load_layer(l);
         // Release the file pages this layer just read. A 35B's expert tensors are ~450 MB a
@@ -2801,8 +2814,10 @@ void Core::step_verify(const int* ids, int* argmax, bool want_logits) {
         write_record(static_cast<size_t>(pos_) + r, p3);
     }
     for (auto& [name, k] : kerns_) {
-        if (!k.verify || k.patch != "attnpos") continue;
-        stream_patch::attn_apply(k.iw(), k.attn, static_cast<uint64_t>(pos_), k.geom);
+        if (!k.verify) continue;
+        if (k.patch == "attnpos") stream_patch::attn_apply(k.iw(), k.attn, static_cast<uint64_t>(pos_), k.geom);
+        else if (k.patch == "attnposv") stream_patch::attnv_apply(k.iw(), k.attnv, static_cast<uint64_t>(pos_), k.geom);
+        else continue;
         k.instr->sync(XCL_BO_SYNC_BO_TO_DEVICE);
     }
     std::vector<float> add(R * hid);
@@ -2936,12 +2951,13 @@ void Core::verify_commit(size_t n) {
     for (int l = 0; l < nl_; ++l) {
         const LayerType& lt = *types_[l];
         if (lt.state_kind != "linear") continue;
+        const uint64_t sb = slot_stride(lt);
         if (!state_ring_[l]) {
-            state_[l].copy(state_[l], lt.state_bytes, n * lt.state_bytes, 0);
+            state_[l].copy(state_[l], lt.state_bytes, n * sb, 0);
             continue;
         }
-        if (wrap) state_ring_[l].copy(state_ring_[l], lt.state_bytes, nb * lt.state_bytes, 0);
-        state_[l] = xrt::bo(state_ring_[l], slots * lt.state_bytes, (wrap ? 0 : nb) * lt.state_bytes);
+        if (wrap) state_ring_[l].copy(state_ring_[l], lt.state_bytes, nb * sb, 0);
+        state_[l] = xrt::bo(state_ring_[l], slots * sb, (wrap ? 0 : nb) * sb);
     }
     state_base_ = wrap ? 0 : nb;
     pos_ += static_cast<int>(n);

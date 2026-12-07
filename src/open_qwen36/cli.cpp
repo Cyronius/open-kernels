@@ -161,6 +161,7 @@ struct Args {
     int verify_check = 0;           // --verify-check N: N verify passes against plain steps (OPEN-VERIFY-ROWS-QWEN36MOE)
     int mtp_accept = 0;             // --mtp-accept N: N greedy plain steps, each scored against the MTP layer's draft
     int spec_dflash2 = 0;           // --spec-dflash2 N: N greedy tokens plain, then by DFlash 2 drafts + verify passes
+    bool spec_lookup_verify = false; // --spec-lookup-verify N: the same loop with prompt-lookup drafts
     int draft_bench = 0;            // --draft-bench N: time N DFlash 2 block passes on synthetic taps
     std::string draft, draft_kernels, target_gguf;   // --draft <gguf>, --draft-kernels <dir>, --target-gguf <gguf>
     int spec_mtp = 0;               // --spec-mtp N: N greedy tokens plain, then by MTP draft + verify pass; compared and timed
@@ -289,6 +290,7 @@ Args parse(int argc, char** argv) {
         else if (k == "--mtp-accept") a.mtp_accept = std::atoi(val().c_str());
         else if (k == "--spec-mtp") a.spec_mtp = std::atoi(val().c_str());
         else if (k == "--spec-dflash2") a.spec_dflash2 = std::atoi(val().c_str());
+        else if (k == "--spec-lookup-verify") { a.spec_dflash2 = std::atoi(val().c_str()); a.spec_lookup_verify = true; }
         else if (k == "--draft-bench") a.draft_bench = std::atoi(val().c_str());
         else if (k == "--draft") a.draft = val();
         else if (k == "--draft-kernels") a.draft_kernels = val();
@@ -853,13 +855,15 @@ open_qwen36::vision::RgbImage read_ppm(const std::string& path) {
 // --draft-bench / --spec-dflash2: the DFlash 2 drafter (OPEN-DRAFT-DFLASH2) on the target's device.
 int run_dflash2(Core& core, const Args& a) {
     using Ms = std::chrono::duration<double, std::milli>;
-    if (a.draft.empty() || a.draft_kernels.empty() || a.target_gguf.empty()) {
+    const bool lookup = a.spec_lookup_verify;
+    if (!lookup && (a.draft.empty() || a.draft_kernels.empty() || a.target_gguf.empty())) {
         std::fprintf(stderr, "dflash2: needs --draft <gguf> --draft-kernels <dir> --target-gguf <gguf>\n");
         return 2;
     }
-    open_qwen36::dflash2::Proposer prop(core, a.draft, a.draft_kernels, a.target_gguf, a.cfg.verbose);
-    auto& d = prop.drafter();
+    std::unique_ptr<open_qwen36::dflash2::Proposer> pp;
+    if (!lookup) pp = std::make_unique<open_qwen36::dflash2::Proposer>(core, a.draft, a.draft_kernels, a.target_gguf, a.cfg.verbose);
     if (a.draft_bench) {
+        auto& d = pp->drafter();
         std::vector<float> taps(64 * d.config().tap_width());
         std::mt19937 rng(1);
         std::normal_distribution<float> nd(0.f, 1.f);
@@ -903,14 +907,21 @@ int run_dflash2(Core& core, const Args& a) {
     while (spec.size() < N) {
         const int s = spec.back();
         auto t1 = std::chrono::steady_clock::now();
-        std::vector<int> dr = prop.propose(hist, s, V - 1);
+        std::vector<int> dr;
+        if (!lookup) {
+            dr = pp->propose(hist, s, V - 1);
+        } else {
+            hist.push_back(s);
+            open_qwen36::lookup_drafts(hist.data(), hist.size(), V - 1, a.spec_nmax, a.spec_nmin, dr, a.spec_extend);
+            hist.pop_back();
+        }
         auto t2 = std::chrono::steady_clock::now();
         std::vector<int> rows{s};
         rows.insert(rows.end(), dr.begin(), dr.end());
         rows.resize(V, rows.back());
         std::vector<int> am(V);
         size_t n = 1;
-        if (serial) {
+        if (serial || dr.empty()) {     // nothing drafted: a plain step is cheaper than a pass
             for (;;) {
                 core.step(rows[n - 1], true);
                 am[n - 1] = argmax_bf16(core.logits(), nv);
@@ -934,8 +945,8 @@ int run_dflash2(Core& core, const Args& a) {
     const double spec_ms = Ms(std::chrono::steady_clock::now() - ts).count() / (spec.size() - 1);
     spec.resize(N);
     if (serial) std::printf("(no verify pass: drafts checked by serial decode steps)\n");
-    std::printf("plain %.1f ms/token; DFlash 2 + verify %.1f ms/token (%.2fx), %zu cycles, %.2f tokens a cycle\n",
-                plain_ms, spec_ms, plain_ms / spec_ms, cycles, static_cast<double>(accepted) / cycles);
+    std::printf("plain %.1f ms/token; %s + verify %.1f ms/token (%.2fx), %zu cycles, %.2f tokens a cycle\n",
+                plain_ms, lookup ? "lookup" : "DFlash 2", spec_ms, plain_ms / spec_ms, cycles, static_cast<double>(accepted) / cycles);
     std::printf("  per cycle: draft %.1f, verify %.1f ms\n", draft_ms / cycles, verify_ms / cycles);
     std::printf("%s\n", spec == plain ? "SPEC IDENTICAL" : "SPEC DIFFERS");
     return spec == plain ? 0 : 1;
@@ -1151,9 +1162,9 @@ int main(int argc, char** argv) {
         }
         if (a.verify_check) {
             // Each cycle: plain steps from a checkpoint, then the verify pass from the same checkpoint over the same
-            // two tokens; every row's logits must be bit-identical, and the step after the commit too.
+            // tokens; every row's logits must be bit-identical, and the step after the commit too.
             const size_t V = core.verify_rows();
-            if (V != 2) { std::fprintf(stderr, "--verify-check: needs OFLM_OPEN_VERIFY=1 and a 2-row verify pass\n"); return 2; }
+            if (V < 2) { std::fprintf(stderr, "--verify-check: needs OFLM_OPEN_VERIFY=1 and a verify pass\n"); return 2; }
             const size_t P = a.ids.size(), nv = core.logits().size();
             for (size_t i = 0; i < P; ++i) core.step(a.ids[i], i + 1 == P);
             int t0 = argmax_bf16(core.logits(), nv);
@@ -1168,24 +1179,25 @@ int main(int argc, char** argv) {
             };
             for (int c = 0; c < a.verify_check; ++c) {
                 const int p = core.position();
-                const size_t keep = 1 + (c % 2 == 0);       // alternate: commit both rows, then only row 0
+                const size_t keep = V - c % V;              // commit every row, then one fewer each cycle
                 const auto snap = core.checkpoint();
-                std::vector<std::vector<float>> ref(3);
-                int am[2], tok[3] = {t0, 0, 0};
-                for (int j = 0; j < 3; ++j) {
+                std::vector<std::vector<float>> ref(V + 1);
+                std::vector<int> am(V), tok(V + 1, 0), rows(V);
+                tok[0] = t0;
+                for (size_t j = 0; j <= V; ++j) {
                     core.step(tok[j], true);
                     ref[j] = core.logits();
-                    if (j < 2) tok[j + 1] = argmax_bf16(ref[j], nv);
+                    if (j < V) tok[j + 1] = argmax_bf16(ref[j], nv);
                 }
                 core.restore(snap);
                 core.step(tok[0], true);                        // control: a plain step again from the checkpoint
                 cmp("step again vs step", ref[0], core.logits().data());
                 core.restore(snap);
-                const int rows[2] = {tok[0], keep == 2 ? tok[1] : (tok[1] + 1) % static_cast<int>(nv)};
+                for (size_t j = 0; j < V; ++j) rows[j] = j < keep ? tok[j] : (tok[j] + 1) % static_cast<int>(nv);
                 std::vector<std::vector<float>> dd, dv;
                 // OFLM_VERIFY_BISECT=1: the serial decode path adds the shared expert inside the block, so set
                 // OFLM_OPEN_SHARED_OVERLAP=0 too for a like-for-like layer table
-                const bool bisect = c == 0 && std::getenv("OFLM_VERIFY_BISECT");
+                const bool bisect = c == 0 && V == 2 && std::getenv("OFLM_VERIFY_BISECT");
                 if (bisect) {
                     // bisect: each layer's rows, two serial plain steps and then the verify pass
                     core.layer_dump_ = &dd;
@@ -1194,7 +1206,7 @@ int main(int argc, char** argv) {
                     core.restore(snap);
                     core.layer_dump_ = &dv;
                 }
-                core.step_verify(rows, am, true);
+                core.step_verify(rows.data(), am.data(), true);
                 core.layer_dump_ = nullptr;
                 if (bisect) {
                     const size_t H = dd.size() / 2, hid = dd[0].size();
@@ -1209,13 +1221,12 @@ int main(int argc, char** argv) {
                         std::printf("  layer %2zu: row 0 %5zu differ (max %.3g), row 1 %5zu differ (max %.3g)\n", l, n0, m0, n1, m1);
                     }
                 }
-                std::printf("cycle %d at %d: rows %d %d, verify %.1f ms, keep %zu\n", c, p, rows[0], rows[1],
-                            core.verify_ms(), keep);
+                std::printf("cycle %d at %d: %zu rows, verify %.1f ms, keep %zu\n", c, p, V, core.verify_ms(), keep);
                 const auto& vt = core.last_timing();
                 std::printf("  verify: part0 %.1f, part1 %.1f, route %.1f, shared %.1f, heads %.1f ms\n", vt.part0_ms,
                             vt.part1_ms, vt.route_ms, vt.shared_ms, vt.lmhead_ms);
-                cmp("row 0 vs step", ref[0], core.verify_logits(0));
-                if (keep == 2) cmp("row 1 vs step", ref[1], core.verify_logits(1));
+                for (size_t j = 0; j < keep; ++j)
+                    cmp(("row " + std::to_string(j) + " vs step").c_str(), ref[j], core.verify_logits(j));
                 const auto tc = std::chrono::steady_clock::now();
                 core.verify_commit(keep);
                 std::printf("  commit %.2f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count());

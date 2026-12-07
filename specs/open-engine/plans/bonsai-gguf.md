@@ -170,3 +170,28 @@ Phlegm built from `~/code/phlegm-bonsai` (its `open-kernels` is this tree), sequ
   tool call and a correct answer from the tool result. Captures: `~/models/Ternary-Bonsai-2-27B-NPU2/serve-2.5/`.
 - Open: t2 block prefill, the verify image (needed by lookup, MTP and DFlash 2), the DFlash 2 acceptance bug
   (about 1.25 tokens a cycle, see the bonsai-dflash2 branch), benches, long context.
+
+### 2026-12-06 22:15 update: the verify image (OPEN-DECODE-SPECULATIVE-VERIFY)
+
+- Set: `~/models/Ternary-Bonsai-2-27B-NPU2/kernels-verify` (lx/ax/lm plus the width-4 vlx/vax/vlm image; program
+  memory 16320 of 16384 B on the verify cores). The narrow widths (vlx2/3 ...) are in the manifest but not built.
+- `vux.py`: attn.h now carries the per-core q rewrite itself (`ATTN_QLOCAL`), so vux sets it instead of patching text.
+- Engine: the manifest's top-level `verify` block becomes each layer type's verify pass on the existing
+  `step_verify` / `verify_commit` path. Linear state is a ring at `slot_bytes` stride (the stream reads slot 0 and
+  writes 1..4, so `stateslot` needs no patching), `attnposv` patches one attention window per position, and the
+  layer's own `act` is widened to four positions. `OFLM_OPEN_VERIFY=1` turns it on.
+- Gate, chat prompt, 4 cycles keeping 4, 3, 2, 1 rows: every verify row and the step after each commit bit-identical
+  to serial decode (`--verify-check 4`, VERIFY CHECK PASS). One pass of 4 positions: 246 ms (plain step ~149 ms).
+- 128 greedy tokens, busy machine, NPU slot held, output identical to plain greedy in every run:
+
+| prompt | plain | DFlash 2 + verify | prompt lookup + verify |
+|---|---|---|---|
+| code | 149.6 ms/token | 86.1 (1.74x), 3.39 tokens a cycle | 161.6 (0.92x), 1.20 a cycle |
+| chat | 149.5 | 121.3 (1.23x), 2.39 a cycle | 186.1 (0.80x), 1.01 a cycle |
+
+  DFlash 2 cycle: draft 41 ms + verify 250 ms. Lookup (`--spec-lookup-verify`, n-gram 4..1, a plain step when it drafts
+  nothing) loses on these short prompts: its drafts are mostly rejected, and a wrong pass costs 1.6 steps.
+- Open: Phlegm. Its `speculative` setting knows off/auto/lookup/mtp only, and the open-kernels bridge does not call
+  `step_verify`; DFlash 2 there needs a drafter mode, the drafter GGUF and kernels in the model dir, and the bridge's
+  verify/commit calls. The narrow verify widths (for short lookup drafts) and pipelining the verify walk (each
+  layer is waited on now) are the next speed items.

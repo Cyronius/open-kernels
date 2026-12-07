@@ -421,6 +421,7 @@ private:
         size_t slots = 0;                            ///< moebatch: expert slots the stream carries
         std::vector<stream_patch::AttnPatch> attn;
         std::vector<stream_patch::AttnRowPatch> attn_rows;   ///< attnrows: the L-row pass's sites
+        std::vector<stream_patch::AttnPatchV> attnv;         ///< attnposv: one window per verify position
         stream_patch::AttnGeometry geom;     ///< attnpos: the manifest's rows plus this kernel's window
         /// gxexpert (OPEN-PREFILL-GPTOSS): every buffer-0 address word of the stream, compiled for
         /// expert 0, and its compiled offset -- set to offset + e * stride to run expert e
@@ -805,6 +806,7 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
     size_t verify_rows_ = 0;
     // a linear layer's state_ is a view of its ring at state_base_: a commit moves the view, not the state
     static constexpr size_t kStateRing = 16;
+    static uint64_t slot_stride(const LayerType& lt) { return lt.verify.slot_bytes ? lt.verify.slot_bytes : lt.state_bytes; }
     std::vector<xrt::bo> state_ring_;          ///< per layer: the kStateRing-slot parent, empty when not a ring
     size_t state_base_ = 0;
     std::vector<xrt::bo> vact_;                ///< per layer: the verify pass's [row][act] scratch

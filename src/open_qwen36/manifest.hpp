@@ -273,6 +273,8 @@ struct LayerType {
     /// `state_slots`-slot linear state (row r reads slot r, writes r + 1); rows == 0 means none
     struct Verify {
         uint64_t rows = 0, act_bytes = 0, state_slots = 0;
+        uint64_t slot_bytes = 0;             ///< OPEN-DECODE-SPECULATIVE-VERIFY: the state slots' stride; 0 = state_bytes
+        bool shared_act = false;             ///< the pass runs on the layer's own `act`, widened to act_bytes
         std::vector<Step> program;
     } verify;
 };
@@ -295,6 +297,7 @@ struct KernelDesc {
     /// kv heads of the window on a fill of its own); 0 = the one window fill of every other kernel.
     uint64_t kvslice = 0;
     uint64_t rows = 1;                       ///< moeroute2: token rows the stream routes (topk placeholders each)
+    uint64_t nq = 0;                         ///< attnposv: positions the stream attends; 0 = the verify width
 };
 
 // OPEN-DECODE-ROWS: `kernel` reuses each layer's pool / consts / state / ptab; l == 0 means no rows pass.

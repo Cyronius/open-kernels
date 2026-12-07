@@ -1039,6 +1039,35 @@
         "src/open_qwen36/core.cpp": "1ff887aa998622ba55771167ec48fbedf2436a0a80914f59b96690a6ad2c7aea",
         "src/open_qwen36/gguf_pack_test.cpp": "1d226eaeb94c085e82808d7087b75c0af58a9cb63cb61878e28a7669d22dd4ca"
       }
+    },
+    {
+      "id": "bonsai-dflash2-drafter",
+      "origin": "open-kernels: the DFlash 2 block-diffusion drafter (OPEN-DRAFT-DFLASH2) and decode taps on the target's device, ported from OFLM #201/#203; reads PrismML's un-rotated embedding",
+      "files": {
+        "src/open_qwen36/dflash2.cpp": "c318148cb13ae850fc052f88bb0c4457903654a5d91a7f0965ff4adceb76964b",
+        "src/open_qwen36/dflash2.hpp": "cd023bd57e8cd4a3598c8af108b8c5c0aee83a614a518bd35f945a1430a539fa",
+        "src/open_qwen36/dflash2_host.cpp": "6349affd221e5d8729520bc2e90f223d547438a1e3498ad74698a3847c2a9df8",
+        "src/open_qwen36/dflash2_host.hpp": "ec83f4a063e43070ae038363bfaf32ee7ada415fc1cd86dc8452a6baa9626602",
+        "src/open_qwen36/dflash2_pack.cpp": "83289708edb0e428d3e6195135196c599ca8617fbb4516ae2127ac259630357c",
+        "src/open_qwen36/dflash2_pack.hpp": "57126e4a26c1d49af7f9382658b2afa519dc5f5c047bf56cf861562b404ae90e",
+        "src/open_qwen36/dflash2_pack_test.cpp": "1b422f196dbb10202dcd952b3014a3a156344132b0aaaa47bdb26976231b10b7",
+        "src/open_qwen36/dflash2_test.cpp": "52a512f1351cf4db1a18bd9ae1f4825036624a251752270da4a3e16d22b94d4e",
+        "src/open_qwen36/tap_ring.hpp": "2660bd475757d965f3bc694b7a255b512c08b30c5852c79d0100ba3c1f414b17",
+        "src/open_qwen36/taps_test.cpp": "66c15f70d987ea12b3d69ddd8c6b88aad3262bff5240658b33e0494a2772e381",
+        "src/open_qwen36/CMakeLists.txt": "2e644b060b2853c8f9ff2ad9fc206ecc1128507f1487972d53d4c5594c7610f9"
+      }
+    },
+    {
+      "id": "bonsai-verify-image",
+      "origin": "open-kernels: the verify image's top-level manifest block (OPEN-DECODE-SPECULATIVE-VERIFY, vux.py) runs as each layer type's verify pass: slot-strided state ring, attnposv patches, widened act; --verify-check at any width; --spec-lookup-verify",
+      "files": {
+        "src/open_qwen36/manifest.cpp": "952029b8d5c0a59158eef901549b40c169e4c6de39c51f54224635260ad4d9f3",
+        "src/open_qwen36/manifest.hpp": "bc763eb687c093437992531aa04e1102403f1eff7a98fea9d686ed1220e82320",
+        "src/open_qwen36/core.cpp": "7c75b0a2610bbb2a022017ba3638cf232a6c1f17ab4fe70193886198f72ce92c",
+        "src/open_qwen36/core.hpp": "d5ca86fdd0454f3e178bda67aaf1bb2a9c70200bb8bf384ccce85435ddefb98f",
+        "src/open_qwen36/cli.cpp": "3c6453ab8ca0a1fa5516fbb34243fbdd2f4f28ca93ca5a85072fdf46b01f5f47",
+        "src/open_qwen36/manifest_test.cpp": "32e09f4706ced5436e09714ed403e69bd538347ba6a82bb75fc183582c3fcf97"
+      }
     }
   ]
 }

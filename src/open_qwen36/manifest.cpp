@@ -327,8 +327,9 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
         d.rb_win = v.value("rb_win", 1ull);
         if (d.rb_win != 1 && d.rb_win != 2 && d.rb_win != 4)
             fail(where, "kernel " + k + ": rb_win " + std::to_string(d.rb_win) + " is not 1, 2 or 4");
-        if (d.rb_win > 1 && d.patch != "attnpos")
+        if (d.rb_win > 1 && d.patch != "attnpos" && d.patch != "attnposv")
             fail(where, "kernel " + k + ": rb_win " + std::to_string(d.rb_win) + " needs the attnpos patch table");
+        d.nq = v.value("nq", 0ull);
         d.kv_row = v.value("kv_row", static_cast<uint64_t>(m.kv_row));
         d.ptab_row = v.value("ptab_row", static_cast<uint64_t>(m.ptab_row));
         if (!d.kv_row || !d.ptab_row) fail(where, "kernel " + k + ": a zero kv_row / ptab_row");
@@ -350,7 +351,7 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
                             " needs 2, 4 or 8 rows, the attnpos or attnrows patch table and rb 1");
         if (!m.contexts.count(d.context)) fail(where, "kernel " + k + " names unknown context " + d.context);
         if (!d.patch.empty() && d.patch != "moeroute2" && d.patch != "attnpos" && d.patch != "moebatch" &&
-            d.patch != "attnrows" && d.patch != "gxexpert")
+            d.patch != "attnrows" && d.patch != "gxexpert" && d.patch != "stateslot" && d.patch != "attnposv")
             fail(where, "kernel " + k + ": unknown patch " + d.patch);
         if ((d.patch == "moeroute2" || d.patch == "moebatch") && !m.has_moe)
             fail(where, "kernel " + k + " wants " + d.patch + " but layout.moe is absent");
@@ -1050,6 +1051,33 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
         } else {
             fail(where, "global " + k + " is neither a size nor {per_row}");
         }
+    }
+    // OPEN-DECODE-SPECULATIVE-VERIFY: the verify image's block becomes each layer type's verify pass
+    if (j.contains("verify")) {
+        const json& v = j["verify"];
+        const std::string vw = where + " verify";
+        const uint64_t width = get<uint64_t>(v, "width", vw), slot = get<uint64_t>(v, "slot_bytes", vw),
+                       act = get<uint64_t>(v, "act_bytes", vw);
+        if (width < 2) fail(vw, "width must be 2 or more");
+        if (get<std::string>(v, "xres", vw) != "vxres" || get<std::string>(v, "logits", vw) != "vlogits")
+            fail(vw, "xres / logits must be vxres / vlogits");
+        for (auto& [lt, t] : m.layer_types) {
+            const json& pj = need(need(v, "programs", vw), lt.c_str(), vw);
+            if (t.verify.rows) fail(vw, lt + " already has a verify pass");
+            if (t.state_kind == "linear" && t.state_bytes > slot) fail(vw, "slot_bytes is smaller than " + lt + "'s state");
+            t.verify.rows = width;
+            t.verify.act_bytes = width * act;
+            t.verify.shared_act = true;
+            t.verify.state_slots = t.state_kind == "linear" ? width + 1 : 0;
+            t.verify.slot_bytes = t.state_kind == "linear" ? slot : 0;
+            t.verify.program = parse_program(pj, vw + " " + lt);
+            for (const auto& s : t.verify.program) check_step(m, s, vw, lt.c_str());
+        }
+        if (!m.verify_tail.empty()) fail(vw, "both verify and verify_tail");
+        m.verify_tail = parse_program(need(v, "tail", vw), vw + " tail");
+        for (const auto& s : m.verify_tail) check_step(m, s, vw, "tail");
+        for (const char* g : {"vxres", "vlogits"})
+            if (!m.globals.count(g)) fail(vw, std::string(g) + " is not a declared global");
     }
     if (m.gptoss.present())
         for (const std::string& b : {m.gptoss.x, m.gptoss.y})
