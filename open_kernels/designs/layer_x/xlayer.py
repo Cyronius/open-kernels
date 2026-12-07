@@ -587,17 +587,17 @@ if A is not None:
         ATTN_FLAGS_KVS = [f for f in ATTN_FLAGS if f != "-DATTN_BLOCK_ONLY=1"] + \
             ["-DATTN_KVS=1", "-DATTN_KVS_BLOCK_ONLY=1", "-DATTN_INTFP=1", "-DATTN_EXP32=1",
              f"-DATTN_TREE={int(NHL == 4)}"]                # what ATTN_BLOCK_ONLY turned on at four heads a core
-        if os.environ.get("QWEN35_AX_G5") == "1":              # the shared-K scorer for a core's heads of one kv head
+        if os.environ.get("QWEN35_AX_G5") == "1" and os.environ.get("QWEN35_AX_ACORES8") == "0":   # 4 heads a core: overflows
             ATTN_FLAGS_KVS += ["-DATTN_G5=1", "-DATTN_KVH_MUL=1", "-DATTN_T8_UNROLL=4", "-DATTN_EXPA=0"]
         E_W = RB * 2 * HD * 2                                  # one element: RB rows of [K slice | V slice]
     # ... on 2 cores a kv head at Tile(c, 4) (QWEN35_AX_ACORES8=1): half the heads a core, og joined in two memtiles
-    KV8 = KVSL and os.environ.get("QWEN35_AX_ACORES8") == "1"
+    KV8 = KVSL and os.environ.get("QWEN35_AX_ACORES8", "1") == "1"
     if KV8:
         AC8, NHL8 = 2 * KVH, NH // (2 * KVH)
         assert AC8 == 8 and NHL8 * 2 == A.HPO, "xlayer KV8: 16 heads over 4 kv heads"
         ATTN_FLAGS_KV8 = [f for f in ATTN_FLAGS_KVS if not f.startswith(("-DATTN_NHL=", "-DATTN_TREE="))] + \
             [f"-DATTN_NHL={NHL8}"]
-        if os.environ.get("QWEN35_AX_G5") == "1":              # 2 heads a core: the joint-tree G5 scorer (Qwen3-0.6B's)
+        if os.environ.get("QWEN35_AX_G5", "1") == "1":         # 2 heads a core: the joint-tree G5 scorer (Qwen3-0.6B's)
             ATTN_FLAGS_KV8 = [f for f in ATTN_FLAGS_KV8 if not f.startswith("-DATTN_T8_UNROLL=")] + \
                 ["-DATTN_G5_JT=1", "-DATTN_G5_JT_U=2"]
 
@@ -1116,5 +1116,5 @@ def attn8_workers(of_ain, of_aout, og_subs, of_kw, a, afns):
     for c in range(AC8):
         io = [of_ain.cons(), of_kw[c // 2].cons()] + ([of_aout.prod()] if c == 0 else []) + [og_subs[c].prod()]
         workers.append(Worker(make(c), fn_args=io + abufs(c) + afns, tile=Tile(c, 4),
-                              stack_size=0x3000 if os.environ.get("QWEN35_AX_G5") == "1" else STACK))
+                              stack_size=0x3000 if os.environ.get("QWEN35_AX_G5", "1") == "1" else STACK))
     return workers

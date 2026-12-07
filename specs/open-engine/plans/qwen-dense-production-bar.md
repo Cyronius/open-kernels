@@ -2303,6 +2303,61 @@ The default 600 s bridge reply timeout is too short past about 120K tokens; Phle
 needs a longer default or progress replies for long prefills. Evidence:
 `/tmp/claude-1000/s/632198032703/scratchpad/q35/needle-q4b-{130560,261632}.json`.
 
+## Linux update, 2026-12-07: decode attention at depth (4B, 9B)
+
+Branch `qwen35-decode-floor`. Same machine and toolchain as above, NPU power mode `default`, shared machine
+(NOISY). Every number is the CLI's `--bench-decode 4 --bench-step 10` replay at a synthetic position
+(`--at-position`), submit-ahead median step.
+
+**Where the time went.** At position 32,512 the 4B step took 213 ms; the 8 full-attention `ax` calls took 18.6
+ms each against 2.3 ms at position 0, while the 24 linear `lx` calls stayed at 1.8 ms (40.8 GB/s) and the head at
+12.6 ms (50 GB/s). Giving each attention core its own kv head of the window on its own shim channel
+(OPEN-ATTN-KVSLICE on ax) left `ax` at 18.0 ms, so the window stream was not the limit: the attention
+arithmetic on four cores of four heads was.
+
+**What changed** (`designs/layer_x/ax.py`, `xlayer.py`, `recipes/attnknobs.py`, `attn.h`):
+- Per-core windows: four `kw` fifos, one kv head each, on free shim MM2S channels (columns 3-6); RB rows of
+  [K slice | V slice] an element; the tail and the new row as masked blocks (`ATTN_KVS_BLOCK_ONLY`). Manifest
+  `kvslice 4` instead of `rb`; the engine's existing attnpos kvslice patch drives it unchanged.
+- The attention moves from four cores on row 3 to eight on row 4 (`QWEN35_AX_ACORES8`), two a kv head, two
+  heads a core; each core's og goes to one of two memtile joins (cores 0-3, 4-7), drained as two 4 KB transfers.
+  Gate element i carries exactly core i's two heads.
+- Two heads a core take the G5 joint-tree scorer (`ATTN_G5_JT`, as Qwen3-0.6B); fullest core 13,120 of 16,384 B.
+- `attn.h`: the four-head tree scorer (ATTN_TREE) indexed the window by global kv head; under ATTN_KVS it now
+  takes the core's slice (the bug gave NaN logits).
+- Default for the 4B and 9B shapes (`QWEN35_AX_KVSLICE_MEASURED`); `QWEN35_AX_KVSLICE=0` gives the broadcast
+  route back, `QWEN35_AX_ACORES8=0` the four-core sliced one. The 2B (two kv heads) is unchanged.
+- `QWEN35_AX_ACORES8` joined the build key's probe variables: without it a four-core export silently reused
+  the eight-core build.
+
+**Gate.** Block prefill of 300 and 2,100 tokens, then 32 greedy tokens, against the shipped bundle: 32/32
+identical on both prompts and both models. Min cosine of the full-vocabulary logits 0.999891 (4B) and
+0.999962 (9B), max |dlogit| 0.32 and 0.29: not bit-identical (the masked tail and new-row blocks and the
+32-lane exponential change the softmax rounding). 32K through `phlegm serve` (4B, 32,594 prompt tokens, 32,512
+cached, 129 tokens copying records from the start of the prompt): text identical to the shipped bundle's.
+
+| Decode step, ms (submit-ahead median) | pos 0 | 8,192 | 32,512 |
+|---|---|---|---|
+| 4B shipped (broadcast window, 4 cores) | 81.2 | 113.5 | 213.2 |
+| 4B sliced, 4 cores, tree scorer | 81.7 | 97.8 | 145.3 |
+| 4B sliced, 8 cores, G5 (new default) | 84.4 | 96.9 | 134.2 |
+| 9B shipped | 126.6 | 159.9 | 266.8 |
+| 9B sliced, 8 cores | 129.9 | 149.0 | 206.7 |
+| 9B sliced, 8 cores, G5 (new default) | 132.2 | 142.5 | 179.5 |
+
+**Against the floor.** Floor = the step's streamed bytes at the short-context aggregate rate (4B 2,944 MB in
+80.8 ms, 36.4 GB/s; 9B 5,333 MB in 126.4 ms, 42.2 GB/s). At 32,512 the step streams 3,960 MB (4B) and 6,349 MB
+(9B): floors 109 and 150 ms. The 4B went from 1.96x to 1.23x its floor, the 9B from 1.78x to 1.20x. (The
+2026-12-06 "385 ms, 2.1x" figure was an HTTP wall time with a 21 GB/s floor; this replay is the comparable one.)
+At position 0 the eight-core image costs 3.2 ms (4B) and 5.6 ms (9B), 4%, the attention context's larger
+reload; below about 6K the four-core sliced image is the faster one.
+
+**What is left.** `ax` at 32,512 is 8.9 ms (4B) and 10.1 ms (9B) against 2.7 and 3.9 at position 0, so the
+window walk still costs about 6 ms a layer: the eight cores are compute-bound on hi / lo q (ATTN_HI_ONLY is
+measured on Granite only). The `lx` calls (24 a step) and the head are at their stream rates. The power mode
+`performance` needs the machine's owner. Kernel sets: `~/models/qwen35-npu/kernels-{4b,9b}-ax8` (ax/final.xclbin
+SHA-256 `8797e28d...` and `a29b90cd...`); logs in `~/models/qwen35-npu/decode-floor-20261207/`.
+
 ## Validation order
 
 1. Read each GGUF tensor inventory before exporting. Use the 0.6B as the first dense

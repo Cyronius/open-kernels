@@ -392,7 +392,7 @@ def probe_env() -> dict[str, str]:
     e = dict(_attn_probe_env())
     for k in ("OPEN_LAYER_ONE_CTX", "OPEN_LAYER_TAIL", "OPEN_LAYER_VERIFY", "QWEN35_GGUF_BLOCK", "QWEN35_GGUF_FLASH",
               "QWEN35_GGUF_FLASH_MAX_CTX", "QWEN35_GGUF_BF16", "QWEN35_GGUF_VERIFY", "QWEN35_GGUF_AX_BLOCK4",
-              "QWEN35_AX_KVSLICE", "QWEN35_AX_G5"):
+              "QWEN35_AX_KVSLICE", "QWEN35_AX_G5", "QWEN35_AX_ACORES8"):
         if os.environ.get(k) is not None:
             e[k] = os.environ[k]
     return e
