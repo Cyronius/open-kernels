@@ -93,3 +93,15 @@ they are moved.
   the bf16 `xm` was one such break, fixed), or in a tensor not yet host-checked (alpha / beta, ssm_out, the head).
 - Next: `--layers 1 --dump-act all:` against llama.cpp's layer-0 tensors (`cmp.py` offsets: xn 0, qkv 12288,
   z 53248, out 212992, res 233472, xm 253952, h 266240) to find the first stage that diverges.
+
+## DFlash 2 drafter status 2026-12-06 20:35 (branch `bonsai-dflash2`)
+
+- Drafter kernels (`~/models/dflash2-kernels`, 8 `gemv_t2n` shapes) pass on the NPU against the fp64 host reference
+  (N=6144 K=5120: cos 1.0, maxrel 2.6e-6, 0.55 ms; head N=248320 K=5120: cos 1.0, maxrel 3.3e-6).
+- Drafter pass on the NPU: 58.6 ms mean, 54.2 ms min (gemv 38.2, head 14.6, attn 2.7, select 1.5, host 12.5).
+- Decode taps keep the pipeline (#203's lazy copy). Target greedy is coherent after 87a1736 (157 ms/token, 6.4 tok/s).
+- `--spec-dflash2 64`, drafts checked by serial steps (no verify image yet): SPEC IDENTICAL on code and chat, but
+  only 1.24 / 1.26 tokens a cycle. Without the target-sign fold: 1.00. So the fold is needed, and the drafter
+  still has a bug. Next: compare the drafter's logits with OFLM's reference for one cycle. Check the tap
+  layer offset (5/19/33/47/61 against llama.cpp's 6/20/...), the fc input order, and whether the target's `lm` kernel and
+  `gemv_t2n` apply the same rotation to the head input.
