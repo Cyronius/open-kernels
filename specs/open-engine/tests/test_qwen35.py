@@ -148,11 +148,15 @@ def test_dense_qwen_gguf_wide_verify_rows_slots_and_paired_head(monkeypatch, siz
         assert layer["verify"]["state_slots"] == (rows + 1 if kind == "linear_attention" else 0)
         assert layer["verify"]["act"] == rows * layer["buffers"]["act"]
     heads = [s["args"][1:] for s in gguf["verify_tail"] if s["kernel"] == "dv_lm"]
-    assert heads == [["vhn@0:2", "vlogits@0:2"], ["vhn@" + str(rows - 2) + ":2", "vlogits@" + str(rows - 2) + ":2"]]
+    head_rows = 4 if rows == 4 and size == "4b" else 2
+    if head_rows == rows:
+        assert heads == [["vhn", "vlogits"]]
+    else:
+        assert heads == [["vhn@0:2", "vlogits@0:2"], ["vhn@" + str(rows - 2) + ":2", "vlogits@" + str(rows - 2) + ":2"]]
     for name in ("dv_lx", "dv_ax"):
         assert result["builds"][name]["env"]["VERIFY_ROWS"] == str(rows)
         assert result["builds"][name]["build_dir"].endswith(f"_r{rows}")
-    assert result["builds"]["dv_lm"]["env"]["LMHEAD_ROWS"] == "2"
+    assert result["builds"]["dv_lm"]["env"]["LMHEAD_ROWS"] == str(head_rows)
     assert Q35.probe_env()["QWEN35_GGUF_VERIFY_ROWS"] == str(rows)
 
 

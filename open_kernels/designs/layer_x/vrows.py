@@ -17,9 +17,10 @@ from recipes.qwen36moe import tab_bytes
 NR = int(os.environ.get("VERIFY_ROWS", 2))    # token rows a pass
 assert NR in (2, 3, 4), NR
 # Past two rows the main core runs out of local memory: DeltaNet's scratch then lives in the last row's table
-# (free between the qkv pass and the out projection's preparation) and the stack is 5 KB instead of 6.
+# (free between the qkv pass and the out projection's preparation) and the stack is 2 KB instead of 6 (the deepest
+# call chain of the 4B four-row image, main -> dense_act -> vsilu -> vsigmoid, takes 1,280 B; no indirect calls).
 ALIAS_DS = NR > 2
-MAIN_STACK = 0x1400 if NR > 2 else None
+MAIN_STACK = 0x800 if NR > 2 else None
 PAIRS = [(2 * p, min(2 * p + 1, NR - 1)) for p in range((NR + 1) // 2)]   # an odd last row pairs with itself
 YB = X.BAND_ROWS * 4
 DOWN_K = 3072 if X.KIND == "dense" and X.FF in (9216, 12288) else 0

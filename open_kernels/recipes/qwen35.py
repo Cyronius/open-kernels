@@ -587,11 +587,18 @@ def gguf_bf16_view(spec: ModelSpec) -> bool:
 
 
 def gguf_verify_rows() -> int:
-    """Token rows of the GGUF verify pass: 2 (default), 3 or 4 (QWEN35_GGUF_VERIFY_ROWS; the head runs once a row pair)."""
+    """Token rows of the GGUF verify pass: 2 (default), 3 or 4 (QWEN35_GGUF_VERIFY_ROWS). The head takes 2 or 4 rows a
+    pass; three rows run it once a row pair."""
     rows = int(os.environ.get("QWEN35_GGUF_VERIFY_ROWS", "2"))
     if rows not in (2, 3, 4):
         raise OpRangeError(f"QWEN35_GGUF_VERIFY_ROWS={rows}: 2, 3 or 4")
     return rows
+
+
+def gguf_verify_head_rows(spec: ModelSpec) -> int:
+    """Rows a head dispatch takes: 4 for a 4-row pass whose 4-token table fits a head core (hidden <= 2560; the 9B's
+    4096 would need 68.6 KB), else 2, run once a row pair."""
+    return 4 if gguf_verify_rows() == 4 and spec.hidden <= 2560 else 2
 
 
 def gguf_verify_builds(spec: ModelSpec) -> dict:
@@ -621,7 +628,7 @@ def gguf_verify_builds(spec: ModelSpec) -> dict:
                   "env": {"VAX_PART": "0", **rows_env}},
         "dv_lm": {"design": "lm_head_q8/lm_head_q8.py", "build_dir": f"lm_head_q8/build_dense_verify_{suffix}",
                   "env": {"LMHEAD_N": str(spec.vocab), "LMHEAD_K": str(spec.hidden),
-                          "LMHEAD_CORES": str(LIMITS["n_cols"]), "LMHEAD_ROWS": "2"}},
+                          "LMHEAD_CORES": str(LIMITS["n_cols"]), "LMHEAD_ROWS": str(gguf_verify_head_rows(spec))}},
     }
 
 
@@ -649,7 +656,7 @@ def gguf_verify_program(spec: ModelSpec, view: dict) -> None:
     view["verify_tail"] = [
         {"op": "run", "kernel": "ln", "args": [f"vxres@{r}", "zero", "normw", "xresf", f"vhn@{r}"]}
         for r in range(rows)
-    ] + ([{"op": "run", "kernel": "dv_lm", "args": ["lmpool", "vhn", "vlogits"]}] if rows == 2 else
+    ] + ([{"op": "run", "kernel": "dv_lm", "args": ["lmpool", "vhn", "vlogits"]}] if gguf_verify_head_rows(spec) == rows else
          # the two-row head once a pair; an odd last row shares a pass with the row before it
          [{"op": "run", "kernel": "dv_lm", "args": ["lmpool", f"vhn@{min(p, rows - 2)}:2", f"vlogits@{min(p, rows - 2)}:2"]}
           for p in range(0, rows, 2)])
