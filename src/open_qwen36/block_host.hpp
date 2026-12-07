@@ -178,6 +178,7 @@ struct G4AttnGeom {
     size_t pos0 = 0;        ///< the block's first position (and KV row)
     size_t window = 0;      ///< sliding window in rows, 0 = every earlier row
     double eps = 1e-6;
+    bool kv_bfp = false;    ///< round the written K / V rows to the 8-bit cache's values (kvbfp_host.hpp)
 };
 
 /// Which attention a Gemma 4 block takes: mode 0 the host's, 1 fa_wide, 2 automatic -- the host's while the block ends at

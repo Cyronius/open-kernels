@@ -278,6 +278,7 @@ struct LayerType {
     uint64_t consts_bytes = 0, act_bytes = 0;
     std::string state_kind;                  ///< "linear" | "kv" (max_ctx x state_row) | "kv_shared" (Manifest::kv_source's)
     uint64_t state_bytes = 0, state_row = 0;
+    bool state_bfp = false;                  ///< kv rows are kvbfp records in 8-row blocks (state "format": "bfp8")
     int64_t ple_in = -1;                     ///< act offset the host writes this layer's per-layer input to; -1 = host applies it
     bool scalar_in_program = false;          ///< the program applies the layer's output scale (a model without per-layer inputs)
     std::vector<Step> program;
@@ -309,6 +310,9 @@ struct KernelDesc {
     /// attnpos / attnrows: rows of one per-core window element (OPEN-ATTN-KVSLICE: each attention core reads its own
     /// kv heads of the window on a fill of its own); 0 = the one window fill of every other kernel.
     uint64_t kvslice = 0;
+    /// attnpos: the cache rows are kvbfp records in 8-row blocks (manifest kv_format "bfp8", Gemma 4 E2B's global
+    /// layers): the row drain lands in its block, the window runs through the block holding pos.
+    uint64_t kvbfp = 0;
     uint64_t rows = 1;                       ///< moeroute2: token rows the stream routes (topk placeholders each)
 };
 

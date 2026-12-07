@@ -7,6 +7,7 @@
 /// owns its heads and walks the tokens). Reductions that decide a norm or a
 /// softmax accumulate in double.
 #include "open_qwen36/block_host.hpp"
+#include "open_qwen36/kvbfp_host.hpp"
 
 #include <algorithm>
 #include <immintrin.h>
@@ -1078,6 +1079,10 @@ void gemma4_attention(const G4AttnGeom& g, const float* q, const float* k, const
                 for (size_t j = 0; j < kvw; ++j) {
                     kv[p * kv_row_elems + j] = f32_to_bf16(kh[j]);
                     kv[p * kv_row_elems + kvw + j] = f32_to_bf16(vh[j]);
+                }
+                if (g.kv_bfp) {
+                    int8_t m[1024];
+                    for (size_t h = 0; h < 2 * g.kvh; ++h) kvbfp::round_row(kv + p * kv_row_elems + h * g.hd, g.hd, m);
                 }
             }
         }

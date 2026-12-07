@@ -257,6 +257,19 @@
         "src/open_qwen36/manifest.hpp": "c866d4e758838f4d9edb975dbd00baf2b758c3382100f94a0ff116b9b1f76bfa",
         "src/open_qwen36/pools.cpp": "92572fb1a5cbaa7322fa68da2c83cbf12572a54fccd876ad2c3d102b72619201"
       }
+    },
+    {
+      "id": "gemma4e-kvbfp",
+      "origin": "open-kernels: Gemma 4 E-series global caches as 8-bit kvbfp records in 8-row blocks (manifest kv_format / state format bfp8): the attnpos row drain and window in whole blocks, the host block attention reading and writing the format, checkpoints in whole blocks",
+      "files": {
+        "src/open_qwen36/block_host.cpp": "148b4f809746c6a98857932f9a6b3bddef06ce06ddf52c9db0d19b096911fdd7",
+        "src/open_qwen36/block_host.hpp": "777d656508c26da7d92c08a73a5a9e7cbb3746eead04f69ffb0d6bde0fe1a18d",
+        "src/open_qwen36/core.cpp": "d781952f0270f30a3125a195810603898b61c8bc25a0a7aef68711891e682157",
+        "src/open_qwen36/core.hpp": "609d9100a70360801b51fff5dc4c7ccb6de33cb74fc6c3f65798bf00847902d2",
+        "src/open_qwen36/manifest.cpp": "bccb13b0757172801d4f67e900e61b970f86e9b25ca1523ea7b354938ba0e350",
+        "src/open_qwen36/manifest.hpp": "365b286bfb98341c285620a746982c519986f52394b24ce190e3d06f72163a8d",
+        "src/open_qwen36/kvbfp_host.hpp": "aa08857c725fb597cfdc433b51ed71177a94bcf6998d7295e6883f0b999c45bc"
+      }
     }
   ]
 }

@@ -62,6 +62,9 @@ struct AttnGeometry {
     /// ATTN_BLOCK_ONLY). 1 = every other kernel: the row count is the window's own.
     uint64_t rb = 1;
     uint64_t kvslice = 0;            ///< rows a per-core window element holds (OPEN-ATTN-KVSLICE); 0 = one window fill
+    /// The 8-bit global cache (designs/attn/kvbfp.py): kv_row-byte records kept as 8-row blocks, a record's 8-byte
+    /// pieces 64 bytes apart in its block; the window runs through the block holding `pos` (the kernel masks past it).
+    uint64_t kvbfp = 0;
 };
 
 /// The cached rows position `pos` attends to: [start, pos), streamed as nf rows (>= 1: position 0
@@ -259,6 +262,7 @@ inline std::vector<AttnPatch> attn_table(const std::vector<uint32_t>& w, const s
         for (const auto& p : t) n += (p.kind == kind);
         // with kvslice each attention core has its own window fill: one length and one offset patch apiece
         const size_t want = rows;
+        if (g.kvbfp && kind == 1 && n == 0) continue;     // a KV-shared kvbfp layer reads its row inside the window
         if (g.kvslice && (kind == 0 || kind == 3) ? n == 0 : n != want)
             throw std::runtime_error("attnpos: " + kn + ": " + std::to_string(n) + " patches of kind " +
                                      std::to_string(kind) + ", expected " + (g.kvslice && (kind == 0 || kind == 3) ? "1 or more" : std::to_string(want)) +
@@ -352,6 +356,10 @@ inline void attn_walk_rows(uint64_t pos, const AttnGeometry& g, uint64_t* start_
         const uint64_t nb = (valid + g.rb_win - 1) / g.rb_win;
         nf = g.rb_win * (nb ? nb : 1);
     }
+    if (g.kvbfp) {
+        // whole 8-row blocks through the one holding pos: this position's row is the last block's slot pos % 8
+        nf = 8 * ((pos - start) / 8 + 1);
+    }
     if (g.rb > 1) {
         // The blocked walk (attn.h ATTN_BLOCK_ONLY) covers the `valid` cached rows AND the
         // new position's row in ceil((valid + 1) / rb) blocks, the last of which takes the
@@ -378,7 +386,7 @@ inline void attn_apply(uint32_t* iw, const std::vector<AttnPatch>& table, uint64
         attn_walk_rows(ps, g, &start, &nf);
         uint64_t v = p.kind == 0   ? (g.kvslice ? attn_kvslice_rows(nf, g.kvslice) * p.row_words
                                                 : nf * g.kv_row / 4)  // a BD length is in words
-                     : p.kind == 1 ? ps * g.kv_row
+                     : p.kind == 1 ? (g.kvbfp ? ps / 8 * 8 * g.kv_row + ps % 8 * 8 : ps * g.kv_row)
                      : p.kind == 2 ? ps * g.ptab_row
                                    : p.base + start * g.kv_row;
         iw[p.word] = static_cast<uint32_t>(v) | p.flags;
@@ -565,7 +573,7 @@ inline void attnv_apply(uint32_t* iw, const std::vector<AttnPatchV>& table, uint
             nf = g.rb_win * (nb ? nb : 1);
         }
         uint64_t v = p.kind == 0   ? nf * g.kv_row / 4
-                     : p.kind == 1 ? ps * g.kv_row
+                     : p.kind == 1 ? (g.kvbfp ? ps / 8 * 8 * g.kv_row + ps % 8 * 8 : ps * g.kv_row)
                      : p.kind == 2 ? ps * g.ptab_row
                                    : start * g.kv_row;
         iw[p.word] = static_cast<uint32_t>(v) | p.flags;

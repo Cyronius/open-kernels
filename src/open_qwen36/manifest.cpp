@@ -334,6 +334,11 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
         if (d.rb > 1 && d.patch != "attnpos")
             fail(where, "kernel " + k + ": rb " + std::to_string(d.rb) + " needs the attnpos patch table");
         d.kvslice = v.value("kvslice", 0ull);
+        const std::string kvf = v.value("kv_format", "bfloat16");
+        if (kvf != "bfloat16" && kvf != "bfp8") fail(where, "kernel " + k + ": kv_format " + kvf);
+        d.kvbfp = kvf == "bfp8";
+        if (d.kvbfp && (d.kvslice != 8 || d.patch != "attnpos"))
+            fail(where, "kernel " + k + ": kv_format bfp8 walks 8-row window elements (kvslice 8) on the attnpos table");
         d.rows = v.value("rows", 1ull);
         if (d.rows < 1 || (d.rows > 1 && d.patch != "moeroute2"))
             fail(where, "kernel " + k + ": rows " + std::to_string(d.rows) + " needs the moeroute2 patch table");
@@ -486,7 +491,12 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
         const json& st = need(b, "state", tw);
         t.state_kind = get<std::string>(st, "kind", tw);
         if (t.state_kind == "linear") t.state_bytes = get<uint64_t>(st, "bytes", tw);
-        else if (t.state_kind == "kv" || t.state_kind == "kv_shared") t.state_row = get<uint64_t>(st, "row", tw);
+        else if (t.state_kind == "kv" || t.state_kind == "kv_shared") {
+            t.state_row = get<uint64_t>(st, "row", tw);
+            const std::string f = st.value("format", "bfloat16");
+            if (f != "bfloat16" && f != "bfp8") fail(tw, "unknown state format " + f);
+            t.state_bfp = f == "bfp8";
+        }
         else fail(tw, "unknown state kind " + t.state_kind);
         if (v.contains("post_output")) {
             const auto& post = v["post_output"];
@@ -1181,7 +1191,7 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
             if (pt == m.per_row_globals.end() || pt->second.inv_freq.size() != g->rot / 2)
                 fail(where, "layer type " + name + " gemma4 route: ptab " + g->ptab + " is not a position table of " +
                                 std::to_string(g->rot / 2) + " rotary pairs");
-            if (t.state_row < 4 * g->kvh * g->hd)
+            if (t.state_row < (t.state_bfp ? g->kvh * (2 * g->hd + 16) : 4 * g->kvh * g->hd))
                 fail(where, "layer type " + name + " gemma4 route: its kv state row cannot hold [k | v] of " + std::to_string(g->kvh) +
                                 " heads of " + std::to_string(g->hd) + " in bf16");
         }

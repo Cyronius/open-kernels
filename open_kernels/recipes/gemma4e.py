@@ -82,10 +82,23 @@ def global_rb() -> int:
     return rb
 
 
+def kvbfp() -> bool:
+    """The global kinds' 8-bit cache and bfp16 scorer (designs/attn/kvbfp.py, attn_kvbfp.h). G4E_KVBFP=0 gives the
+    bf16 cache back."""
+    return os.environ.get("G4E_KVBFP", "0") == "1"
+
+
+def kind_bfp(spec: ModelSpec, kind: str) -> bool:
+    """kvbfp() on a global kind at one kv head: a core's window element is one 8-token block of one kv head."""
+    return kvbfp() and kind in (DENSE, DENSE_SHARED) and geometry(sub_spec(spec, kind)).KVH == 1
+
+
 def kind_rb(spec: ModelSpec, kind: str) -> int:
     """global_rb() on the global kinds at one kv head (E2B). At two (E4B) 4-row blocks overflow the attention cores'
     data memory, on the broadcast walk and the KVSLICE one alike, so they keep 2."""
     G = geometry(sub_spec(spec, kind))
+    if kind_bfp(spec, kind):
+        return 8
     if kind in (DENSE, DENSE_SHARED) and G.KVH == 1:
         return global_rb()
     return G.RB
@@ -143,6 +156,8 @@ def probe_env() -> dict[str, str]:
         e["G4E_G5"] = "0"
     if not kv_pair():
         e["G4E_KVPAIR"] = "0"
+    if kvbfp():
+        e["G4E_KVBFP"] = "1"
     if os.environ.get("G4E_HI", "1") != "1":
         e["G4E_HI"] = "0"
     return e
@@ -209,13 +224,23 @@ def image_cores(spec: ModelSpec) -> int:
     raise OpRangeError("gemma4e: no main-core count splits every layer kind")
 
 
+def kind_layout(spec: ModelSpec, kind: str, max_ctx: int = 4096) -> D.DenseLayout:
+    """D.layout of the kind; an 8-bit global kind's cache rows are kvbfp records, in whole 8-row blocks."""
+    s = sub_spec(spec, kind)
+    L = D.layout(s, max_ctx)
+    if not kind_bfp(spec, kind):
+        return L
+    row = s.attn_kv_width // s.head_dim * (2 * s.head_dim + 16)
+    return replace(L, KV_ROW=row, KV_BYTES=-(-(max_ctx + 1) // 8) * 8 * row)
+
+
 def image_geometry(spec: ModelSpec, kind: str, max_ctx: int = 4096):
     """(layout, geometry) of one kind on the one-context image: its own layout, with its bands spread over
     image_cores() main cores rather than the cores its widths alone would allow."""
     s = sub_spec(spec, kind)
-    L, G = D.layout(s, max_ctx), geometry(s)
+    L, G = kind_layout(spec, kind, max_ctx), geometry(s)
     n = image_cores(spec)
-    return L, replace(G, N_CORES=n, Q_PC=G.QW // D.BAND_ROWS // n, KV_PC=G.KVW // D.BAND_ROWS // n,
+    return L, replace(G, KVBFP=int(kind_bfp(spec, kind)), N_CORES=n, Q_PC=G.QW // D.BAND_ROWS // n, KV_PC=G.KVW // D.BAND_ROWS // n,
                       O_PC=G.HID // D.BAND_ROWS // n, UP_PC=G.FF // D.BAND_ROWS // n, DOWN_PC=G.HID // D.BAND_ROWS // n,
                       RB=kind_rb(spec, kind), KVSLICE=kvslice(spec, kind), KVSHARE=kv_share(spec, kind))
 
@@ -480,7 +505,7 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
     }
     for k in kinds(spec):
         s = sub_spec(spec, k)
-        L, G = D.layout(s, max_ctx), geometry(s)
+        L, G = kind_layout(spec, k, max_ctx), geometry(s)
         local = k in (DENSE_LOCAL, DENSE_LOCAL_SHARED)
         kn, part, tab = KERNEL[k], PART[k], "ptab_local" if local else "ptab"
         window = spec.sliding_window if local else 0
@@ -492,6 +517,8 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
                               "build": f"dx_{part}", "window": window, "kv_row": L.KV_ROW}
         if kvslice(spec, k):               # per-core window fills of whole blocks (OPEN-ATTN-KVSLICE)
             out["kernels"][kn]["kvslice"] = kvslice(spec, k)
+        if kind_bfp(spec, k):              # rows are kvbfp records in 8-row blocks; the window ends with pos's block
+            out["kernels"][kn]["kv_format"] = "bfp8"
         if k not in OWN:
             inv = ([spec.rope_local_theta ** (-2.0 * i / s.rotary_dim) for i in range(s.rotary_dim // 2)] if local
                    else proportional_inv_freq(spec.rope_theta, s.rotary_dim, s.head_dim))
@@ -501,7 +528,8 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
         out["layer_types"][k] = {
             "buffers": {"consts": P.CD_BYTES if P else L.CD_BYTES, "act": P.AD_BYTES if P else L.AD_BYTES,
                         "state": ({"kind": "kv_shared", "row": L.KV_ROW} if k in OWN
-                                  else {"kind": "kv", "row": L.KV_ROW})},
+                                  else {"kind": "kv", "row": L.KV_ROW})
+                                 | ({"format": "bfp8"} if kind_bfp(spec, k) else {})},
             "program": [{"op": "run", "kernel": kn, "args": args}],
         }
         if P:                              # the host writes this layer's per-layer input here each token
@@ -531,7 +559,7 @@ def builds(spec: ModelSpec) -> dict[str, dict]:
     n = D.cores_for(spec)
     tag = (("gxp_" if ple_on_npu() else "gx_") + ("q40_" if wq(spec) == "q4_0" else "")
            + ("kvs_" if kvslice(spec, DENSE) else "") + (f"grb{global_rb()}_" if global_rb() != 4 else "")
-           + ("nog5_" if not g5() else "") + ("nokvp_" if not kv_pair() else ""))
+           + ("nog5_" if not g5() else "") + ("nokvp_" if not kv_pair() else "") + ("bfp_" if kvbfp() else ""))
     b = {f"dx_{PART[k]}": {"design": "dense/gx.py",
                            "build_dir": f"dense/build_gemma4e_h{spec.hidden}_{tag}{PART[k]}",
                            "env": {"G4_PART": PART[k], "G4_WRING": str(weight_ring())}} for k in kinds(spec)}

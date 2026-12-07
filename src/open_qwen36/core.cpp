@@ -34,6 +34,7 @@
 #include "xrt/experimental/xrt_xclbin.h"
 
 #include "open_qwen36/block_host.hpp"
+#include "open_qwen36/kvbfp_host.hpp"
 
 namespace open_qwen36 {
 
@@ -1190,6 +1191,7 @@ void Core::load_kernel(const std::string& name, const KernelDesc& d) {
         g.kv_row = d.kv_row;
         g.ptab_row = d.ptab_row;
         g.kvslice = d.kvslice;      // per-core window fills (OPEN-ATTN-KVSLICE): the table reads them by it
+        g.kvbfp = d.kvbfp;
         k.attn = stream_patch::attn_table(k.words, name, g);
         k.geom = g;
         k.geom.window = d.window;
@@ -3883,7 +3885,45 @@ void Core::gemma4_layer(int l, std::vector<double>& xres, size_t T, size_t t_rea
     const double* inv_freq = w_->per_row_globals.at(gb.ptab).inv_freq.data();
     const AttnWide& aw = gb.attn_wide;
     const bool wide_now = host::gemma4_use_wide(attn_wide_mode_, w_->ple.present(), pos0 + t_real, attn_wide_after_);
-    if (wide_now && aw.present() && T == gb.t) {
+    if (lt.state_bfp) {
+        // the 8-bit cache (kvbfp_host.hpp): the host attends over its rows as bf16 in a scratch, the block's own rows
+        // rounded to what the cache keeps, then packs them into their 8-row blocks
+        const size_t kvh = gb.kvh, cw = kvh * hd, re = 4 * cw, end = pos0 + t_real;   // a shared layer has kvw 0
+        std::vector<uint16_t>& sc = bs_.kvb;
+        BlockScratch::fit(sc, end * re / 2);
+        const size_t have = shared ? end : pos0;
+        size_t b0, b1;
+        kvbfp::block_span(row, 0, std::max(have, end), &b0, &b1);
+        b1 = std::min(b1, st.size());
+        read_back(st, b1, 0);
+        uint8_t* c = st.map<uint8_t*>();
+#pragma omp parallel for
+        for (long long r = 0; r < static_cast<long long>(have); ++r) {
+            std::vector<float> kf(hd), vf(hd);
+            for (size_t h = 0; h < kvh; ++h) {
+                kvbfp::get(c, row, hd, static_cast<size_t>(r), h, kf.data(), vf.data());
+                uint16_t* d = sc.data() + static_cast<size_t>(r) * (re / 2) + h * hd;
+                for (size_t j = 0; j < hd; ++j) {
+                    d[j] = f32_to_bf16(kf[j]);
+                    d[cw + j] = f32_to_bf16(vf[j]);
+                }
+            }
+        }
+        g.kv_bfp = true;
+        host::gemma4_attention(g, q, shared ? nullptr : k, shared ? nullptr : v, hc_[l].qn.data(),
+                               shared ? nullptr : hc_[l].kn.data(), inv_freq, sc.data(), re / 2, og);
+        if (!shared) {
+#pragma omp parallel for
+            for (long long r = static_cast<long long>(pos0); r < static_cast<long long>(end); ++r) {
+                int8_t m[1024];
+                const uint16_t* d = sc.data() + static_cast<size_t>(r) * (re / 2);
+                for (size_t h = 0; h < kvh; ++h)
+                    kvbfp::put(c, row, hd, static_cast<size_t>(r), h, d + h * hd, d + cw + h * hd, m);
+            }
+            kvbfp::block_span(row, pos0, end, &b0, &b1);
+            st.sync(XCL_BO_SYNC_BO_TO_DEVICE, b1 - b0, b0);
+        }
+    } else if (wide_now && aw.present() && T == gb.t) {
         // OPEN-PREFILL-ATTN-WIDE: the host norms, rotates and writes the cache rows; scores, softmax and values are one
         // fa_wide dispatch over the cache (a shared layer's state is its source layer's buffer)
         xrt::bo& qb = globals_.at(aw.q);
@@ -7228,7 +7268,7 @@ Snapshot Core::checkpoint() const {
         const LayerType& lt = *types_[l];
         xrt::bo& bo = const_cast<xrt::bo&>(state_[l]);
         if (lt.state_kind == "kv") {
-            size_t n = static_cast<size_t>(pos_) * lt.state_row;
+            size_t n = static_cast<size_t>(lt.state_bfp ? (pos_ + 7) / 8 * 8 : pos_) * lt.state_row;   // whole blocks
             std::vector<uint8_t> rows(n);
             if (n) {
                 read_back(bo, n, 0);
@@ -7271,6 +7311,16 @@ void Core::kv_row(int layer, int row, bool value, uint16_t* out) {
     if (layer < 0 || layer >= nl_ || !is_attention_layer(layer)) throw std::runtime_error("open_qwen36: layer " + std::to_string(layer) + " has no KV cache");
     if (row < 0 || static_cast<size_t>(row) >= cfg_.max_ctx) throw std::runtime_error("open_qwen36: KV row out of range");
     const size_t kv_row = types_[layer]->state_row;
+    if (types_[layer]->state_bfp) {                 // the 8-bit cache's row, as the scorer sees it, in bf16
+        const size_t hd = (kv_row / types_[layer]->gemm_block.kvh - 16) / 2, b = static_cast<size_t>(row) / 8 * 8 * kv_row;
+        read_back(state_[layer], 8 * kv_row, b);
+        std::vector<float> k(hd), v(hd);
+        for (size_t h = 0; h < types_[layer]->gemm_block.kvh; ++h) {
+            kvbfp::get(state_[layer].map<uint8_t*>(), kv_row, hd, static_cast<size_t>(row), h, k.data(), v.data());
+            for (size_t j = 0; j < hd; ++j) out[h * hd + j] = f32_to_bf16(value ? v[j] : k[j]);
+        }
+        return;
+    }
     size_t off = static_cast<size_t>(row) * kv_row + (value ? kv_row / 2 : 0);
     read_back(state_[layer], kv_row / 2, off);
     std::memcpy(out, state_[layer].map<uint8_t*>() + off, kv_row / 2);

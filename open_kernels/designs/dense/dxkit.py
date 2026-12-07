@@ -69,7 +69,7 @@ def attn_flags(G, probe_env) -> list[str]:
             f.append("-DATTN_KVB_ALIGN=1")
         if not G.VNORM:
             f.append("-DATTN_INTFP=1")
-        if os.environ.get("G4E_G5", "1") == "1":           # the G5 block scorer (attn.h), its rows unrolled by 4
+        if os.environ.get("G4E_G5", "1") == "1" and not G.KVBFP:   # the G5 block scorer (attn.h), its rows unrolled by 4
             f += ["-DATTN_G5=1", "-DATTN_T8_UNROLL=4", "-DATTN_KVH_MUL=1"]
             # bf16 q and p (attn.h ATTN_HI_ONLY): 93 -> 77 ms on E2B at 32K, the same tokens; G4E_HI=0 gives f32 back
             f += ["-DATTN_HI_ONLY=1", "-DATTN_EXPA=3"] if os.environ.get("G4E_HI", "1") == "1" else ["-DATTN_EXPA=0"]
@@ -238,8 +238,23 @@ class Attn:
             self.KVS, self.KVB = kv_slices(G.NH, G.KVH, G.ACORES, G.KVSHARE)
             self.KW_GROUPS = sorted(set(self.KVB))
             self.u8_w = np.ndarray[(RB * 2 * self.KVS * HD * 2,), np.dtype[np.uint8]]
+        # the 8-bit global cache (attn_kvbfp.h): a window element is one 8-row block of one kv head, q is bfp16
+        # tiles, a token's k and v leave as one record per kv head
+        self.BFP = bool(G.KVBFP)
+        if self.BFP:
+            assert self.KVSL and RB == 8 and self.KVS == 1 and not self.QKVB, "dxkit KVBFP: 8-row blocks of one kv head"
+            self.REC = 2 * HD + 16
+            self.u8_w = np.ndarray[(8 * self.REC,), np.dtype[np.uint8]]
+            self.u8_rec = np.ndarray[(G.KVH * self.REC,), np.dtype[np.uint8]]
+            # the core's copy, padded: the basic-sequential allocator packs buffers 32-aligned, the next one's vector
+            # stores need 64
+            self.u8_recb = np.ndarray[(-(-G.KVH * self.REC // 64) * 64,), np.dtype[np.uint8]]
+            self.fq = np.ndarray[(HD // 8 * 72,), np.dtype[np.uint8]]
+            self.fml = np.ndarray[(32,), np.dtype[np.float32]]
 
     def kernels(self):
+        if self.BFP:
+            return self._kernels_bfp()
         G, u8_a, u8_ab, pb_ty, bhd, brow, og_ty = self.G, self.u8_a, self.u8_ab, self.pb_ty, self.bhd, self.brow, self.og_ty
         fcs, fhd, fq, fml, foacc, i32 = self.fcs, self.fhd, self.fq, self.fml, self.foacc, np.int32
         SHARED, QKVB, RB, ROW, ACORES = self.SHARED, self.QKVB, self.RB, self.ROW, self.ACORES
@@ -268,6 +283,25 @@ class Attn:
                         if RB > 1 else None)
         self.f_fin = ef("attn_fin_ng", ATTN / "attn_fin_ng.cc", [foacc, fml, og_ty, i32])
 
+    def _kernels_bfp(self):
+        u8_a, pb_ty, bhd, og_ty = self.u8_a, self.pb_ty, self.bhd, self.og_ty
+        fcs, fhd, fq, fml, foacc, rec, i32 = self.fcs, self.fhd, self.fq, self.fml, self.foacc, self.u8_recb, np.int32
+        kw = {"symbol_prefix": self.prefix} if self.prefix else {}
+
+        def ef(sym, args):
+            return ExternalFunction(sym, source_file=str(ATTN / f"{sym}.cc"), arg_types=args, include_dirs=self.inc,
+                                    compile_flags=self.flags, **kw)
+        pz = [u8_a] if self.NPTAB > 1 else []
+        self.f_meta = ef("attn_bfpm", [u8_a, u8_a] + pz + [bhd, bhd, fcs, pb_ty])
+        self.f_q = ef("attn_bfpq", [u8_a, bhd, fcs, fq, i32, i32])
+        self.f_k = None if self.SHARED else ef("attn_bfpk", [u8_a, bhd, fcs, fhd, rec, i32])
+        self.f_v = None if self.SHARED else ef("attn_bfpv", [u8_a, rec, i32])
+        self.f_init = ef("attn_bfpi", [foacc, fml])
+        self.f_stepb = ef("attn_bfpw", [self.u8_w, fq, foacc, fml, pb_ty, i32])
+        self.f_step = ef("attn_bfpt", [self.u8_w] + ([] if self.SHARED else [rec]) + [fq, foacc, fml, pb_ty, i32])
+        self.f_stepn = None
+        self.f_fin = ef("attn_bfpf", [foacc, fml, og_ty, i32])
+
     def fifos(self, join=False, join_tile=None):
         """`join`: the cores' og elements are gathered in a memory tile and drained as one (gx.py, whose
         four kinds would otherwise need 16 og drains)."""
@@ -283,7 +317,8 @@ class Attn:
         # element at HPO -- and with it ACORES at NH/HPO. An og element is now the core's own
         # heads, and core 0 has a fifo like every other core.
         # a KVSLICE core's two 8 KB window elements leave no room for a second row buffer (E4B, one stream a kind)
-        self.of_aout = None if self.SHARED else ObjectFifo(self.brow, name=f"aout{s}", depth=1 if self.KVSL else 2)
+        self.of_aout = None if self.SHARED else ObjectFifo(self.u8_rec if self.BFP else self.brow, name=f"aout{s}",
+                                                           depth=1 if self.KVSL else 2)
         if join:
             assert self.N_OG == 1, "dxkit: a joined og drain takes one element per core"
             jt = np.ndarray[(self.ACORES * self.OGH * G.HD,), np.dtype[bfloat16]]
@@ -395,11 +430,79 @@ class Attn:
                 ogout.release(1)
         return _attn
 
+    def _bfp_body_fn(self):
+        G, SHARED, NPTAB, CSE, N_OG, NREC = self.G, self.SHARED, self.NPTAB, self.CSE, self.N_OG, self.G.KVH * self.REC
+
+        def _attn(ain, aout, kw, ogout, qn, kn, cs, qs, tmp, rec, oacc, ml, pb,
+                  f_meta, f_q, f_k, f_v, f_init, f_step, f_fin, f_stepb, h0):
+            e = ain.acquire(1 + NPTAB)
+            if NPTAB > 1:
+                f_meta(e[0], e[1], e[1 + CSE], qn, kn, cs, pb)
+            else:
+                f_meta(e[0], e[1], qn, kn, cs, pb)
+            ain.release(1 + NPTAB)
+            for h in range_(G.Q_AIN_ELEMS):
+                e = ain.acquire(1)
+                f_q(e, qn, cs, qs, h, h0)
+                ain.release(1)
+            if not SHARED:
+                for h in range_(G.K_AIN_ELEMS):
+                    e = ain.acquire(1)
+                    f_k(e, kn, cs, tmp, rec, h)
+                    ain.release(1)
+                for h in range_(G.K_AIN_ELEMS):
+                    e = ain.acquire(1)
+                    f_v(e, rec, h)
+                    ain.release(1)
+            if aout is not None:                                    # core 0 owns the cache record
+                o = aout.acquire(1)
+                for j in range_(NREC):
+                    o[j] = rec[j]
+                aout.release(1)
+            f_init(oacc, ml)
+            for _ in range_(pb[4]):                                 # the whole blocks before pos's
+                e = kw.acquire(1)
+                f_stepb(e, qs, oacc, ml, pb, h0)
+                kw.release(1)
+            e = kw.acquire(1)                                       # pos's block, this position included
+            if SHARED:
+                f_step(e, qs, oacc, ml, pb, h0)
+            else:
+                f_step(e, rec, qs, oacc, ml, pb, h0)
+            kw.release(1)
+            for hp in range_(N_OG):
+                o = ogout.acquire(1)
+                f_fin(oacc, ml, o, hp)
+                ogout.release(1)
+
+        if SHARED:
+            def make_attn_body(c):
+                def body(ain, kw, ogout, qn, kn, cs, qs, oacc, ml, pb, f_meta, f_q, f_init, f_step, f_fin, f_stepb):
+                    _attn(ain, None, kw, ogout, qn, kn, cs, qs, None, None, oacc, ml, pb,
+                          f_meta, f_q, None, None, f_init, f_step, f_fin, f_stepb, c * self.NHL)
+                return body
+            return make_attn_body(0), make_attn_body
+
+        def attn_body(ain, kw, aout, ogout, qn, kn, cs, qs, tmp, rec, oacc, ml, pb, f_meta, f_q, f_k, f_v, f_init, f_step,
+                      f_fin, f_stepb):
+            _attn(ain, aout, kw, ogout, qn, kn, cs, qs, tmp, rec, oacc, ml, pb,
+                  f_meta, f_q, f_k, f_v, f_init, f_step, f_fin, f_stepb, 0)
+
+        def make_attn_body(c):
+            def body(ain, kw, ogout, qn, kn, cs, qs, tmp, rec, oacc, ml, pb, f_meta, f_q, f_k, f_v, f_init, f_step,
+                     f_fin, f_stepb):
+                _attn(ain, None, kw, ogout, qn, kn, cs, qs, tmp, rec, oacc, ml, pb,
+                      f_meta, f_q, f_k, f_v, f_init, f_step, f_fin, f_stepb, c * self.NHL)
+            return body
+        return attn_body, make_attn_body
+
     def _bodies(self):
         """(core 0's body, make_body(c) for the rest). One shape of worker body per combination of
         knobs, not one with defaulted arguments: a family that does not block, or has no bias, must
         present IRON the exact function it presented before. The bias fifo is the worker's SECOND
         argument, before the drains."""
+        if self.BFP:
+            return self._bfp_body_fn()
         _attn, NHL, SHARED, QKVB, RB = self._body_fns(), self.NHL, self.SHARED, self.QKVB, self.RB
         if SHARED and self.KVSL:
             def make_attn_body(c):
@@ -496,6 +599,21 @@ class Attn:
                     Buffer(brow, name=f"vout{n}"), Buffer(foacc, name=f"oacc{n}"), Buffer(fml, name=f"ml{n}"),
                     Buffer(pb_ty, name=f"pb{n}")]
 
+        if self.BFP:
+            def bbufs(c):
+                n = s if c == 0 else f"{c}{s}"
+                own = [] if self.SHARED else [Buffer(fhd, name=f"tmp{n}"), Buffer(self.u8_recb, name=f"rec{n}")]
+                return [Buffer(bhd, name=f"qn{n}"), Buffer(bhd, name=f"kn{n}"), Buffer(fcs, name=f"cs{n}"),
+                        Buffer(fq, name=f"qs{n}")] + own + [Buffer(foacc, name=f"oacc{n}"), Buffer(fml, name=f"ml{n}"),
+                                                           Buffer(pb_ty, name=f"pb{n}")]
+            kv_fns = [] if self.SHARED else [self.f_k, self.f_v]
+            fns = [self.f_meta, self.f_q] + kv_fns + [self.f_init, self.f_step, self.f_fin, self.f_stepb]
+            for c in range(ACORES):
+                body = attn_body if (c == 0 and not self.SHARED) else make_attn_body(c)
+                drain = [self.of_aout.prod()] if (c == 0 and not self.SHARED) else []
+                ws.append(Worker(body, fn_args=[self.of_ain.cons()] + kwc(c) + drain + [self.of_og[c].prod()] + bbufs(c) + fns,
+                                 tile=tiles[c], stack_size=0x1800))
+            return ws
         if self.SHARED:
             def sbufs(c):
                 n = s if c == 0 else f"{c}{s}"
@@ -563,7 +681,11 @@ def layer_sequence(G, L, stop, bands, a_pool, c_xres, a_consts, a_kv, a_act, a_p
     # return left every attention worker blocked mid-body).
     # 3. attention: meta + record now, q / k / v after the GEMVs, the window, the new row out
     pa_out, pa_in = Pipeline(3), Pipeline(3)
-    if not SHARED:
+    BFP, HD = bool(G.KVBFP), G.HD
+    if BFP and not SHARED:                                    # the record into its 8-row block, 8 bytes a token (kvbfp.py)
+        pa_out.drain(aout_c, a_kv, TensorAccessPattern((1, K_B), L.KV_ROW, [G.KVH, 2, HD // 8 + 1, 8],
+                                                       [8 * L.KV_ROW // G.KVH, 8 * (HD + 8), 64, 1]))
+    elif not SHARED:
         pa_out.drain(aout_c, a_kv, bt(K_B, L.KV_ROW, L.KV_ROW))      # [k' | v'] -> row pos (attnpos)
     if og_joined:
         pa_out.drain(og_cs, a_act, bt(A_B, L.AD_OG, ACORES * NHL * G.HD * 2))
@@ -575,8 +697,12 @@ def layer_sequence(G, L, stop, bands, a_pool, c_xres, a_consts, a_kv, a_act, a_p
     if kw_ps:                                                 # issued early: it reads only rows earlier tokens wrote
         kvs, kvbs = kw_slices                                 # compiled for one block, sized per token (attnpos)
         for kp, kvb in zip(kw_ps, kvbs):
-            pa_in.fill(kp, a_kv, TensorAccessPattern((1, K_B), kvb * G.HD * 2,
-                                                     [1, G.RB, 2, kvs * G.HD * 2], [0, L.KV_ROW, L.KV_ROW // 2, 1]))
+            if BFP:                                           # one kv head's blocks, whole (KVH 1: contiguous)
+                assert G.KVH == 1
+                pa_in.fill(kp, a_kv, TensorAccessPattern((1, K_B), 0, [1, 8, 2, L.KV_ROW // 2], [0, L.KV_ROW, L.KV_ROW // 2, 1]))
+            else:
+                pa_in.fill(kp, a_kv, TensorAccessPattern((1, K_B), kvb * G.HD * 2,
+                                                         [1, G.RB, 2, kvs * G.HD * 2], [0, L.KV_ROW, L.KV_ROW // 2, 1]))
     py.finish(*y_conss)                                       # q, k, v are in DDR
     pa_in.fill(ain_p, a_act, bt(A_B, L.AD_Q, QW * 4))
     if not SHARED:
@@ -588,7 +714,7 @@ def layer_sequence(G, L, stop, bands, a_pool, c_xres, a_consts, a_kv, a_act, a_p
         pa_in.fill(abias_p, a_consts, bt(C_B, L.CD_VB, KVW * 2))
     if not kw_ps:
         pa_in.fill(ain_p, a_kv, bt(K_B, 0, L.KV_ROW))               # the window: rows [0, nf) (attnpos)
-    if SHARED:
+    if SHARED and not BFP:                                    # BFP: the window's last block holds this position's row
         # this position's row, which the source layer wrote this token; at KV_ROW it takes the row drain's patch
         pa_in.fill(ain_p, a_kv, bt(K_B, L.KV_ROW, L.KV_ROW))
     # 4. o projection against og

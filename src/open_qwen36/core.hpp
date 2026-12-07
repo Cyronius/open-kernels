@@ -599,6 +599,7 @@ private:
         std::vector<float> xn;          ///< [T, hid] pre-norm rows
         std::vector<float> part[4];     ///< the GEMM output's transposed parts: qkv/z, or q/k/v/gate
         std::vector<float> og;          ///< [T, vw] or [T, qw] mid-stage output
+        std::vector<uint16_t> kvb;      ///< the 8-bit cache's rows as bf16 for the host's attention
         std::vector<float> qrope;       ///< full: attention_prep's normed, roped queries
         std::vector<float> sh;          ///< the shared expert's silu(gate) * up
         std::vector<uint16_t> qb;       ///< attention_npu: one KV group's queries as bf16

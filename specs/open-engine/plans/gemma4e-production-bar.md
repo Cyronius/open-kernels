@@ -296,6 +296,35 @@ the prefill side either writing the same format (`block_host.cpp`, `fa_wide`) or
 prefilled global rows into a bfp16 copy (about 450 MB at 32K on E2B, +56 % cache memory); E4B on a core split with
 room for the blocks. Estimate: several days, with an NPU gate after each step.
 
+### bfp16 global cache and scorer: built (2026-12-07, branch `gemma4e-kvbfp-impl`)
+
+The design above changed after a precision study on K / V rows from E2B's own weights (layers 4 and 14):
+**one exponent per K row and one per V row** (int8 mantissas) lose nothing measurable against one per 8 values
+(attention cosine 0.99980-0.99995 against bf16 either way). That removes finding 2's problem: V's row exponent
+is folded into P (P' = p x 2^(Ev-133), quantized per block of 8 keys), and V's mantissas go into the bfp16
+multiply as integers. No repack, no bf16 tail, no two-region stream (step 3 of the old list is not needed).
+
+- **Format** (`designs/attn/kvbfp.py`, the reference): a record per token and kv head,
+  `[K int8 x HD | Ek Ev 0 x6 | V int8 x HD | 0 x8]`, 1,040 B at HD 512 (51 % of bf16). Records live in 8-token
+  blocks laid out so each 8x8 operand is one 64-byte chunk: a block is the scorer's operand as stored.
+- **Kernels** (`designs/attn/attn_kvbfp.h`, `attn_bfp{m,q,k,v,i,w,t,f}.cc`): the writer quantizes the k and v
+  rows on the core; q is kept as bfp16 tiles in the log2 domain (4.6 KB, against 16 KB for the bf16 `qs`);
+  the block scorer does bfp16 q.K, an integer row max (exact power-of-two rescale), exp2, and bfp16 P'.V. The
+  window always runs through the block holding `pos`; the tail kernel puts this token's record into its slot.
+- **Image** (`G4E_KVBFP=1` at export, `dxkit.py` `Attn.BFP`): global kinds at one kv head (E2B) take 8-row
+  window elements of one block (8.3 KB); the record drains into its block (8-byte pieces 64 B apart). L1 of the
+  global attention cores: 27.9 KB (was 62.2 KB). Program memory 14.3 of 16 KB. `G4E_KVBFP=0` (default) builds
+  today's path.
+- **Engine:** manifest `kv_format: bfp8` on the kernel and `format: bfp8` on the layer state; the attnpos table
+  patches the drain into the block and the window in whole blocks; the host block attention reads the cache
+  into a bf16 scratch, rounds the block's own rows to the cache's values and packs them back (`kvbfp_host.hpp`).
+  Checkpoints copy whole blocks.
+- **Unit gate on the NPU** (`kvbfp_check.py` on `kvbfp_probe.py`, one core): record bit-exact, q tiles within
+  2^-6, attention cosine 0.999999 against the scorer's arithmetic and 0.99974-0.99986 against exact attention.
+- Probe lesson: the basic-sequential allocator packs buffers 32-byte aligned and 64-byte vector stores drop the
+  low address bits; a 1,040-byte buffer moved the next one off alignment and its stores landed in the record.
+  The core's record buffer is padded to 64 B.
+
 ## Spec impact
 
 New requirements (names provisional):

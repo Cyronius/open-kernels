@@ -74,3 +74,60 @@ def test_the_scorer_arithmetic_stays_close_to_exact_attention():
     ex = KB.attend_exact(q, k, v)
     cos = (out * ex).sum(1) / np.linalg.norm(out, axis=1) / np.linalg.norm(ex, axis=1)
     assert cos.min() > 0.9995
+
+
+_HOST_MAIN = r"""
+#include "open_qwen36/kvbfp_host.hpp"
+#include <cstdio>
+#include <vector>
+int main(int argc, char** argv) {
+    const size_t hd = 512, kvh = 2, rows = 11, row = kvh * open_qwen36::kvbfp::record_bytes(hd);
+    std::vector<uint16_t> kv(rows * kvh * 2 * hd);
+    std::fread(kv.data(), 2, kv.size(), stdin);
+    std::vector<uint8_t> cache((rows + 7) / 8 * 8 * row, 0);
+    std::vector<int8_t> m(hd);
+    for (size_t p = 0; p < rows; ++p)
+        for (size_t h = 0; h < kvh; ++h) {
+            const uint16_t* k = kv.data() + (p * kvh + h) * 2 * hd;
+            open_qwen36::kvbfp::put(cache.data(), row, hd, p, h, k, k + hd, m.data());
+        }
+    std::fwrite(cache.data(), 1, cache.size(), stdout);
+    std::vector<float> k(hd), v(hd);
+    for (size_t p = 0; p < rows; ++p)
+        for (size_t h = 0; h < kvh; ++h) {
+            open_qwen36::kvbfp::get(cache.data(), row, hd, p, h, k.data(), v.data());
+            std::fwrite(k.data(), 4, hd, stdout);
+            std::fwrite(v.data(), 4, hd, stdout);
+        }
+}
+"""
+
+
+def test_the_engine_writes_and_reads_the_cache_as_the_reference_does(tmp_path):
+    import shutil
+    import subprocess
+    from pathlib import Path
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        import pytest
+        pytest.skip("no C++ compiler")
+    src = Path(__file__).resolve().parents[3] / "src"
+    (tmp_path / "m.cpp").write_text(_HOST_MAIN)
+    subprocess.run([cxx, "-O1", "-std=c++17", "-I", str(src), str(tmp_path / "m.cpp"), "-o", str(tmp_path / "m")],
+                   check=True)
+    kvh, t = 2, 11
+    k = rows(10, t * kvh).reshape(t, kvh, HD) * 3.0
+    v = rows(11, t * kvh, spread=0.4).reshape(t, kvh, HD)
+    kb, vb = KB._bf16_bits(k).astype(np.uint16), KB._bf16_bits(v).astype(np.uint16)
+    inp = np.concatenate([kb, vb], axis=2)
+    out = subprocess.run([str(tmp_path / "m")], input=inp.tobytes(), capture_output=True, check=True).stdout
+    rec_b = KB.record_bytes(HD)
+    nb = (t + 7) // 8 * 8 * kvh * rec_b
+    cache = np.frombuffer(out[:nb], np.uint8).reshape(-1, kvh, 8 * rec_b)
+    got = np.frombuffer(out[nb:], np.float32).reshape(t, kvh, 2, HD)
+    for h in range(kvh):
+        recs = KB.record(kb[:, h], vb[:, h])
+        want = KB.cache(recs).reshape(-1, 8 * rec_b)
+        assert np.array_equal(cache[:, h], want)
+        K, V = KB.kv(recs)
+        assert np.array_equal(got[:, h, 0], K.astype(np.float32)) and np.array_equal(got[:, h, 1], V.astype(np.float32))

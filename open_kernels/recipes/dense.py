@@ -110,6 +110,7 @@ class DenseGeometry:
     KVJOIN: int = 0                                                 # dx.py: k | v split as one 2*KVW projection (kv_join_cores)
     PTAB_CS_OFF: int = 512                                          # where cos / sin sit in the position record
     KV_SHARED: bool = False                                         # E-series: no k / v, attend over another layer's cache
+    KVBFP: int = 0                                                  # E-series: the 8-bit global cache (designs/attn/kvbfp.py)
 
 
 @dataclass(frozen=True)
