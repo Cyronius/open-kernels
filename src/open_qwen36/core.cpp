@@ -1560,6 +1560,8 @@ for (const PackOp& o : gw.pack) bytes = std::max<size_t>(bytes, o.dst + pools::o
         for (const auto& [kn, kd] : w_->kernels) {
             // a per-core window is padded to whole elements, up to kvslice - 1 rows past the last cached one
             if (kd.kvslice > 1) kv_slack = std::max<uint64_t>(kv_slack, kd.kvslice - 1);
+            // kvbfp: the window's last block, and the next one, where a record drain's padding lands (dxkit.py)
+            if (kd.kvbfp) kv_slack = std::max<uint64_t>(kv_slack, 16);
             // an fa_wide pass reads whole 32-key chunks, up to 31 rows past the block
             if (kd.patch == "fawpos") kv_slack = std::max<uint64_t>(kv_slack, 32);
         }

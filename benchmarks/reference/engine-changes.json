@@ -264,7 +264,7 @@
       "files": {
         "src/open_qwen36/block_host.cpp": "148b4f809746c6a98857932f9a6b3bddef06ce06ddf52c9db0d19b096911fdd7",
         "src/open_qwen36/block_host.hpp": "777d656508c26da7d92c08a73a5a9e7cbb3746eead04f69ffb0d6bde0fe1a18d",
-        "src/open_qwen36/core.cpp": "d781952f0270f30a3125a195810603898b61c8bc25a0a7aef68711891e682157",
+        "src/open_qwen36/core.cpp": "31c8e2fea0cc80baa8d31abeb847abc4935ad7a2b312f0e91730e8f6bde10cdf",
         "src/open_qwen36/core.hpp": "609d9100a70360801b51fff5dc4c7ccb6de33cb74fc6c3f65798bf00847902d2",
         "src/open_qwen36/manifest.cpp": "bccb13b0757172801d4f67e900e61b970f86e9b25ca1523ea7b354938ba0e350",
         "src/open_qwen36/manifest.hpp": "365b286bfb98341c285620a746982c519986f52394b24ce190e3d06f72163a8d",

@@ -248,7 +248,11 @@ class Attn:
                 "dxkit KVBFP: 8-row blocks of one kv head or of all of them"
             self.REC = 2 * HD + 16
             self.u8_w = np.ndarray[(8 * self.KVS * self.REC,), np.dtype[np.uint8]]
-            self.u8_rec = np.ndarray[(G.KVH * self.REC,), np.dtype[np.uint8]]
+            # the drained record, padded to 64 bytes so the allocator's next buffer stays aligned: each of its
+            # 2 * KVH regions runs PP pieces of 8, the pieces past a region's own landing where later writes go
+            # (layer_sequence's drain)
+            self.PP = -(-G.KVH * self.REC // 64) * 64 // (G.KVH * 16)
+            self.u8_rec = np.ndarray[(G.KVH * 16 * self.PP,), np.dtype[np.uint8]]
             # the core's copy, padded: the basic-sequential allocator packs buffers 32-aligned, the next one's vector
             # stores need 64
             self.u8_recb = np.ndarray[(-(-G.KVH * self.REC // 64) * 64,), np.dtype[np.uint8]]
@@ -435,7 +439,7 @@ class Attn:
         return _attn
 
     def _bfp_body_fn(self):
-        G, SHARED, NPTAB, CSE, N_OG, NREC = self.G, self.SHARED, self.NPTAB, self.CSE, self.N_OG, self.G.KVH * self.REC
+        G, SHARED, NPTAB, CSE, N_OG, REC, PP = self.G, self.SHARED, self.NPTAB, self.CSE, self.N_OG, self.REC, self.PP
 
         def _attn(ain, aout, kw, ogout, qn, kn, cs, qs, tmp, rec, oacc, ml, pb,
                   f_meta, f_q, f_k, f_v, f_init, f_step, f_fin, f_stepb, h0):
@@ -460,8 +464,10 @@ class Attn:
                     ain.release(1)
             if aout is not None:                                    # core 0 owns the cache record
                 o = aout.acquire(1)
-                for j in range_(NREC):
-                    o[j] = rec[j]
+                for h in range(G.KVH):
+                    for r in range(2):
+                        for j in range_(G.HD + 8):
+                            o[(2 * h + r) * 8 * PP + j] = rec[h * REC + r * (G.HD + 8) + j]
                 aout.release(1)
             f_init(oacc, ml)
             for _ in range_(pb[4]):                                 # the whole blocks before pos's
@@ -686,8 +692,12 @@ def layer_sequence(G, L, stop, bands, a_pool, c_xres, a_consts, a_kv, a_act, a_p
     # 3. attention: meta + record now, q / k / v after the GEMVs, the window, the new row out
     pa_out, pa_in = Pipeline(3), Pipeline(3)
     BFP, HD = bool(G.KVBFP), G.HD
-    if BFP and not SHARED:                                    # the record into its 8-row block, 8 bytes a token (kvbfp.py)
-        pa_out.drain(aout_c, a_kv, TensorAccessPattern((1, K_B), L.KV_ROW, [G.KVH, 2, HD // 8 + 1, 8],
+    if BFP and not SHARED:
+        # the record into its 8-row block, 8 bytes a token (kvbfp.py); a region's padding pieces land on the next
+        # region's first chunks, which its own pieces then overwrite, and the last region's on the next block's first
+        # K chunks of a later token, rewritten when that token drains (the engine keeps a block of slack)
+        pp = -(-L.KV_ROW // 64) * 64 // (G.KVH * 16)
+        pa_out.drain(aout_c, a_kv, TensorAccessPattern((1, K_B), L.KV_ROW, [G.KVH, 2, pp, 8],
                                                        [8 * L.KV_ROW // G.KVH, 8 * (HD + 8), 64, 1]))
     elif not SHARED:
         pa_out.drain(aout_c, a_kv, bt(K_B, L.KV_ROW, L.KV_ROW))      # [k' | v'] -> row pos (attnpos)
