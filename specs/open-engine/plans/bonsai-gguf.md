@@ -203,3 +203,19 @@ trained on Bonsai 2, 128 greedy tokens, `OFLM_OPEN_VERIFY=1`, busy machine:
 - code: plain 150.3 ms/token, DFlash 2 + verify 78.2 (1.92x), 3.74 tokens a cycle, SPEC IDENTICAL.
 - chat: plain 150.3, DFlash 2 + verify 124.9 (1.20x), 2.32 tokens a cycle, SPEC IDENTICAL.
 The drafter transfers to 2.5 without retraining. Its MTP head is not tried yet.
+
+### 23:00 update: DFlash 2 in Phlegm
+
+Phlegm branch `bonsai-dflash2-phlegm` (8a499ad, open-kernels at 4529010) adds `--speculative dflash2`; `auto` picks
+it when the bridge reports a drafter. Model-dir convention: `dflash2/drafter.gguf` and `dflash2/kernels/` (symlinks to
+the ternary drafter GGUF and `~/models/dflash2-kernels`), with `--kernels .../kernels-verify`. The bridge keeps the
+tokens the engine has run as the drafter's context, pads short drafts to the 4-row pass, commits with
+`verify_commit`, and runs a one-row request as a plain step. No engine change.
+- Gates, greedy, 128 tokens, busy machine: `phlegm run` output identical off vs dflash2 on a code and a chat prompt,
+  Bonsai 2 and 2.5; one streamed `phlegm serve` request (200 tokens) on Bonsai 2 with dflash2.
+- Decode, from wall(128 tokens) - wall(1 token): code 147 -> 86 ms/token (1.71x) on Bonsai 2, 149 -> 87 (1.71x) on
+  2.5, 3.1-3.3 tokens a cycle; chat 153 -> 132 (1.16x) on 2, 151 -> 130 on 2.5, ~2.0 tokens a cycle (the chat answers
+  end at 97 and 84 tokens).
+- The drafter's load prints a flood of `[XRT] WARNING: Reverting to host copy of buffers` lines (harmless, noisy).
+- Open: Phlegm's model registry entry and default (`speculative: auto` once the drafter ships in the model dir),
+  serve-side speculation stats, the block prefill route (taps are recorded on the sequential route only, untested).
