@@ -1033,7 +1033,7 @@
       "files": {
         "src/gguf/gguf_file.cpp": "c9c4ef281b3e001ef5cd7d87823bc697aeb01cf780a23c9ebd98169dd68b861b",
         "src/gguf/gguf_file.hpp": "c29d55aa794ee621237bc86cde970c4993f170d3dddca90c3185052fb8d40bd2",
-        "src/open_qwen36/pools.cpp": "12e125f4740d59f1ec398ee47814ab50f00b8e876178ace7303b3d4e64980ad7",
+        "src/open_qwen36/pools.cpp": "0cd3f91f759c9dd919d3e9c95cb23ba1ebc51a4e8492b63befe9dca657f4c874",
         "src/open_qwen36/manifest.cpp": "0b4c8167b7fe715aad6e2306a7a605fc762767639e9dfce62b3caee6c9d8c05c",
         "src/open_qwen36/manifest.hpp": "dc209231fbc651cb9e1f161a64efdddb765b5093dc310e932857a667b34a50e1",
         "src/open_qwen36/core.cpp": "1ff887aa998622ba55771167ec48fbedf2436a0a80914f59b96690a6ad2c7aea",
