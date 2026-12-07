@@ -2303,6 +2303,39 @@ The default 600 s bridge reply timeout is too short past about 120K tokens; Phle
 needs a longer default or progress replies for long prefills. Evidence:
 `/tmp/claude-1000/s/632198032703/scratchpad/q35/needle-q4b-{130560,261632}.json`.
 
+## Linux update, 2026-12-07: a 4-row verify pass for lookup
+
+Branch `qwen35-verify4` (`510af3f`, `3093744`) builds the 4B and 9B GGUF verify pass with 3 or 4
+rows (`QWEN35_GGUF_VERIFY_ROWS`, default 2): `vrows.py` takes any row count, DeltaNet scratch shares
+the last row's table and the main stack is 2 KB past two rows (the deepest call chain of every main
+core is 1,280 B, no indirect calls), and the 4B's head takes all 4 rows in one dispatch
+(`gemv_q8_tile4`); the 9B's 4,096-wide 4-token table does not fit a head core, so its head runs once a
+row pair (`vhn@r:2` sub-buffers). Kernel sets, next to the old ones: `~/models/qwen35-npu/kernels-4b-verify4`
+(dv_lx 15,440 B program memory, L1 64,768 B) and `kernels-9b-verify4` (dv_lx 14,928 B; L1 65,024 B).
+Phlegm `qwen35-lookup-default` `887c9a3` (worktree `~/code/phlegm-qwen35-v4`) advertises
+`long_verify {min_rows 3, max_rows 4}`, so lookup drafts only whole 4-gram matches into the pass.
+
+`--verify-check 4`: every kept row (4, 3, 2, 1) and the step after commit bit-identical to serial
+decode on both sets. One 4-row pass: 4B 148 ms (134 layers + 14 head; plain step 81 ms, 1.83×),
+9B 241 ms (plain 127 ms, 1.9×).
+
+Phlegm, greedy, 128 tokens, wall(128) − wall(1) per token; the 2-row column is the current
+`kernels-4b`/`kernels-9b` with lookup. Output identical to off for every mode and prompt.
+
+| Prompt | 4B off | 4B lookup 4-row | 4B lookup 2-row | 9B off | 9B lookup 4-row | 9B lookup 2-row |
+|---|---|---|---|---|---|---|
+| code (Fibonacci) | 82 | 84 (7 drafted, 1 kept) | 81 | 127 | 129 | 123 |
+| code copy (typed rewrite, ~106 tokens) | 83 | 70 | 63 | 127 | 106 | 93 |
+| chat (sky blue) | 81 | 82 | 82 | 127 | 127 | 126 |
+| copy text twice (65 tokens) | 81 | **44** | 52 | 128 | **70** | 74 |
+
+Result: the 4-row pass wins on long copies (1.8× on 4B and 9B) and is neutral on chat, but a pass
+that costs 1.85–1.9 plain steps needs about 2 accepted tokens a cycle to pay off; on code with short
+matches the 2-row pass stays better (63 vs 70 ms on the code-copy prompt). The 2-row sets stay the
+default. What would make 4 rows the default: a pass priced by its draft (2- and 4-row programs in
+one kernel set, chosen per cycle), or a 4-token Q4 tile so a row costs less than a plain step's
+weight stream. Neither is done.
+
 ## Validation order
 
 1. Read each GGUF tensor inventory before exporting. Use the 0.6B as the first dense
