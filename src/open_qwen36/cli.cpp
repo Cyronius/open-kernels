@@ -881,8 +881,9 @@ int run_dflash2(Core& core, const Args& a) {
                     t.host_ms, inject_ms);
         return 0;
     }
-    const size_t V = core.verify_rows();
-    if (V < 2) { std::fprintf(stderr, "--spec-dflash2: needs OFLM_OPEN_VERIFY=1 and a verify pass\n"); return 2; }
+    // without a verify pass the drafts are checked one decode step at a time: acceptance, not speed
+    const bool serial = core.verify_rows() < 2;
+    const size_t V = serial ? 8 : core.verify_rows();
     const size_t P = a.ids.size(), nv = core.real_vocab(), N = static_cast<size_t>(a.spec_dflash2);
     for (size_t i = 0; i < P; ++i) core.step(a.ids[i], i + 1 == P);
     const int seed0 = argmax_bf16(core.logits(), nv);
@@ -908,11 +909,20 @@ int run_dflash2(Core& core, const Args& a) {
         rows.insert(rows.end(), dr.begin(), dr.end());
         rows.resize(V, rows.back());
         std::vector<int> am(V);
-        core.step_verify(rows.data(), am.data(), false);
-        auto t3 = std::chrono::steady_clock::now();
         size_t n = 1;
-        while (n < 1 + dr.size() && am[n - 1] == rows[n]) ++n;
-        core.verify_commit(n);
+        if (serial) {
+            for (;;) {
+                core.step(rows[n - 1], true);
+                am[n - 1] = argmax_bf16(core.logits(), nv);
+                if (n < 1 + dr.size() && am[n - 1] == rows[n] && spec.size() + n < N) ++n;
+                else break;
+            }
+        } else {
+            core.step_verify(rows.data(), am.data(), false);
+            while (n < 1 + dr.size() && am[n - 1] == rows[n]) ++n;
+            core.verify_commit(n);
+        }
+        auto t3 = std::chrono::steady_clock::now();
         hist.push_back(s);
         for (size_t i = 1; i < n; ++i) { spec.push_back(rows[i]); hist.push_back(rows[i]); }
         spec.push_back(am[n - 1]);
@@ -923,6 +933,7 @@ int run_dflash2(Core& core, const Args& a) {
     }
     const double spec_ms = Ms(std::chrono::steady_clock::now() - ts).count() / (spec.size() - 1);
     spec.resize(N);
+    if (serial) std::printf("(no verify pass: drafts checked by serial decode steps)\n");
     std::printf("plain %.1f ms/token; DFlash 2 + verify %.1f ms/token (%.2fx), %zu cycles, %.2f tokens a cycle\n",
                 plain_ms, spec_ms, plain_ms / spec_ms, cycles, static_cast<double>(accepted) / cycles);
     std::printf("  per cycle: draft %.1f, verify %.1f ms\n", draft_ms / cycles, verify_ms / cycles);
