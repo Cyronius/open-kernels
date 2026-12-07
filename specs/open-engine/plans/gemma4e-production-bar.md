@@ -325,6 +325,55 @@ multiply as integers. No repack, no bf16 tail, no two-region stream (step 3 of t
   low address bits; a 1,040-byte buffer moved the next one off alignment and its stores landed in the record.
   The core's record buffer is padded to 64 B.
 
+#### Results (2026-12-07, `open_kernels_q40bfp`, against `open_kernels_q40kv2`)
+
+Kernel sets: `~/models/gemma-4-E{2,4}B-it-NPU2/open_kernels_q40bfp` (`G4E_KVBFP=1`, `--max-ctx 131072`), next to
+`open_kernels_q40kv2`. CLI `--gemm-block`, the same prompts as the earlier tables.
+
+Decode in ms a token:
+
+| model | set | short | 2,098 | 8,018 | 32,018 |
+|---|---|---|---|---|---|
+| E4B | `q40kv2` | 60 | 73 | 85 | 135 |
+| E4B | `q40bfp` | **60** | **71** | **77** | **102** |
+| E4B | floor | 50.7 | 52.7 | 55.8 | 69.1 |
+| E4B | ratio | 1.18x | 1.35x | 1.38x | **1.48x** |
+| E2B | `q40kv2` | 35 | 43 | 49 | 77 |
+| E2B | `q40bfp` | **35** | **42** | **45** | **60** |
+| E2B | floor | 25.0 | 25.9 | 27.5 | 34.1 |
+| E2B | ratio | 1.40x | 1.62x | 1.64x | **1.76x** |
+
+At 32K the global kinds take E4B 42.0 ms (was 74.5) and E2B 25.5 ms (was 39.6); the sliding kinds and the head
+are unchanged.
+
+Gates:
+- **Unit (NPU, one core):** `kvbfp_check.py` PASS at pos 32, 35, 37, 39: record bit-exact, q tiles within 2^-6,
+  attention cosine 0.999998-0.999999 against the scorer's arithmetic, 0.9993-0.99986 against exact attention.
+- **Tokens:** E2B identical on the short prompt (64), at 2,098 and 8,018 (24 each); at 32,018 the first 4 agree and
+  step 4 is a near tie (top two 0.36 apart, the bf16 set's token second). E4B: short 25 of 32 (tie at step 25,
+  0.41 apart), 2,098 7 of 24, 8,018 1 of 24 (step 1: 0.51 apart, the bf16 set's token second), 32,018 4 of 24 (step 4: 0.07 apart, the bf16 set's token second).
+- **Logits** (first three steps against `q40kv`): 2K cosine 0.99935-0.99992 (E2B) and 0.99964-0.99989 (E4B), largest
+  difference 1.2 / 1.9; 32K 0.9937-0.9990 (E2B) and 0.9978-0.9997 (E4B), largest 2.2 / 3.6. The bf16 sets agreed
+  to 0.999994. This is the 8-bit cache's error: per-row int8 K costs about 4e-4 of attention cosine a layer (the
+  proxy study), and the global layers compound it.
+- **32K needle** (`phlegm serve --max-ctx 40960 --timeout 5400`, `context_recall.py`, Gemma 4 template, seed 1):
+  E2B exact ("silver, green, violet", 32,736 prompt tokens, 310.6 s, `needle-32k-E2B.json` sha256 8da20165bf6f3518);
+  E4B exact ("silver,green,violet", 407.5 s, sha256 86f37918a412f3ea).
+
+Open:
+- **Prefill past 4,096 tokens runs the host attention.** `fa_wide` reads bf16 rows, so the 8-bit layers fall back
+  to `host::gemma4_attention` (the cache read into a bf16 scratch a block). 32K prefill: E2B 293 s against 125 s,
+  E4B 397 s. A bfp16 `fa_wide` (K / V read as blocks, 32 keys a chunk = 4 blocks) is the next step; until then
+  131K prefill is impractical (about 16x the 32K attention), so the 131K needle was not run on this set.
+- **E2B at 32K is 1.76x the floor, not 1.7x.** The scorer is now about 1,000 cycles a block on each of a kind's
+  four cores, each core walking every block for its two heads (two of the 8x8 multiply's eight rows). Splitting
+  the blocks across the cores (each core all eight heads, a quarter of the blocks, a merge of the four partial
+  softmax states at the end) would cut the walk about 4x; it needs a memtile distribute of 4-block elements, the
+  merge between cores and a new og layout. Not started.
+- The record drain's padding pieces land on the next block's first K chunks of a later token, so the cache keeps
+  16 rows of slack; a snapshot restore that moves `pos` back leaves no stale record inside the window (only rows
+  past `pos`, which the scorer masks).
+
 ## Spec impact
 
 New requirements (names provisional):
