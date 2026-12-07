@@ -362,3 +362,21 @@ At 32K the "conv" phase (17.4 s) is mostly not the conv: phase 1 also computes a
    and four 128-wide GEMMs per head. That is new kernels and a multi-day port; the per-token form cannot use
    the NPU's matrix units.
 Not started here: the time box went to the decode window, which the bar names first.
+
+### 2026-12-07: chat-prompt divergence on the long-context kernels is a near-tie, not a bug
+
+With speculation off, `phlegm run` on Bonsai 2 with "Explain in three sentences why the sky is blue." gives
+"...particles in the atmosphere. ..." on `kernels-long` and `kernels-long2`, but "...particles in the Earth's
+atmosphere. ..." on `kernels-verify` (sequential prefill) and `kernels-block` (block prefill). So the change came
+with the fa256 attention set (c46c383), not with the t2 block route or the two-stream window split.
+
+Reference: PrismML llama.cpp on CPU (`--device none`, `-fa on`, same chat template with thinking off), greedy,
+top-5 logprobs. It produces the `kernels-verify` text. At the diverging position (after "particles in the") its
+top two are " Earth" -0.693 and " atmosphere" -0.704: a 0.011-nat gap, effectively a tie. A route whose
+attention arithmetic differs slightly (fa256 vs the older attention kernel) can flip it. Every other position in
+the first 30 tokens has a gap of at least 0.35 nats, and all routes agree there.
+
+Verdict: numerical drift at a near-tie; no fix needed. The parity gates that matter still hold: DFlash 2 equals
+speculation off on every kernel set, and block equals sequential prefill at 300/2,100/8,000 tokens.
+Evidence: `/tmp/claude-1000/s/632198032703/scratchpad/div/chat.json`, `pd2/k1_2_p2_*.txt`, `pd2/k2_2_p2_off.txt`,
+`pd2/out_2_p2_off.txt`.
