@@ -124,3 +124,25 @@ folded-weight list, and `sample_from_anchor` (llama.cpp applies it to DSpark onl
 as the port does). Next: dump one drafter pass's per-layer hidden states and row logits from llama.cpp
 (`GGML_SCHED` eval callback on the draft context) and from the NPU port for the same taps, and find the first layer
 that differs.
+
+### 21:55 update: drafter bug found and fixed
+
+Root cause: `Drafter::draft` looked up its input embeddings under `target_.manifest().embed_tensor`, the kernel
+manifest's HF name `model.embed_tokens.weight`. `GgufFile::embed_row` un-rotates PrismML's PQ2_0 table only when the
+name is `token_embd.weight`, so the drafter got the raw rotated rows (cos 1.0 with the stored row, ~0 with the
+un-rotated one). The core uses `weights()` (the GGUF manifest) and was unaffected. Fix: read `weights().embed_tensor`.
+
+Found by dumping one drafter pass (taps, input rows, per-layer rows, row argmax) and replaying it in an fp64 numpy
+reference built from llama.cpp's DFlash 2 graph: every layer matched (rel error 1.6e-4 to 2.3e-3) and the head argmax
+matched exactly, so the weights, packing, conv, q/k norm, rope, attention and head were all right; only the input
+rows were wrong.
+
+`--spec-dflash2 64`, serial-step checking (no verify image yet), SPEC IDENTICAL on both:
+
+| prompt | before | after |
+|---|---|---|
+| code | 1.24 tokens a cycle | 4.20 |
+| chat | 1.26 | 2.52 |
+
+llama.cpp CPU oracle on its own code prompt: 2.88 (n-max 3, so not directly comparable to the port's 7-token drafts).
+Speed is still below plain decode only because drafts are checked by serial steps; the next item is the verify image.

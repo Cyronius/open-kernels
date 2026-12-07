@@ -329,7 +329,8 @@ std::vector<int> Drafter::draft(int anchor, size_t k, Lattice* lat_out) {
     const long p0 = next_pos_;
     std::vector<float> x(R * H), h(R * H), dyn(R * nconv), qkv(R * (qw + 2 * kvw)), q(R * qw), kb(R * kvw),
         vb(R * kvw), att(R * qw), o(R * H), x2(R * H), gu(R * 2 * ff), a(R * ff), tmp(R * qw);
-    const std::string& emb = target_.manifest().embed_tensor;
+    // weights(), not manifest(): the kernel manifest's HF tensor name skips the PrismML embedding un-rotation
+    const std::string& emb = target_.weights().embed_tensor;
     for (size_t t = 0; t < R; ++t)
         target_.file().bf16_row(emb, static_cast<size_t>(t == 0 ? anchor : cfg_.mask_id), H, &x[t * H]);
     for (size_t l = 0; l < cfg_.layers; ++l) {
