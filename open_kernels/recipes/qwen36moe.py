@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 
 from . import gguf as GGUF
 from .catalogue import LIMITS, OpRangeError, check_buffer_args, require
-from .attnknobs import knobs as attn_knobs, probe_env as _attn_probe_env
+from .attnknobs import knobs as attn_knobs, probe_env as _attn_probe_env, qwen35_ax_kvslice
 from .spec import FULL, LINEAR, QUANT_FORMATS, ModelSpec
 
 
@@ -555,6 +555,7 @@ class Attn:
     BLOCK: int = 0                       # 1: attn.h ATTN_BLOCK_ONLY -- no single-row kernel is built,
                                          # and the driver pads the streamed row count to a whole
                                          # number of blocks (stream_patch::attn_apply, manifest `rb`)
+    KVSLICE: int = 0                     # > 0: ax's per-core window fills (OPEN-ATTN-KVSLICE), rows an element
 
 
 @dataclass(frozen=True)
@@ -1218,6 +1219,7 @@ def attn(spec: ModelSpec) -> Attn | None:
         XN_F32=attention_entry_fp32(spec),
         XN_ELEMS=roundup(spec.hidden * (4 if attention_entry_fp32(spec) else 2), ELEM) // ELEM,
         VEXP=A.VEXP, MLS=A.MLS, ACORES=A.ACORES, NHL=A.NHL, RB=A.RB, BLOCK=A.BLOCK,
+        KVSLICE=qwen35_ax_kvslice(spec, A, paired),
     )
 
 
