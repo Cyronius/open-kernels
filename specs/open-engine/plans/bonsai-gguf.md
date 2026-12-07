@@ -426,6 +426,61 @@ and off unless the manifest has `ab_planes`, so their behaviour is unchanged. Th
 band law, not t2, so their alpha / beta would need a q4_1 plane form (a 16-level code a plane, about 2 planes
 for bf16 accuracy). Not built.
 
+Phlegm checks on `kernels-long3` (`~/code/phlegm-bonsai`, its `open-kernels` link pointed at this worktree,
+release build):
+- DFlash 2 + verify against speculation off, `phlegm run`, 128 greedy tokens, code and chat prompts, Bonsai 2
+  and 2.5: identical on all four. The code prompt's output is also identical to `kernels-long2`.
+- The chat prompt's text differs from `kernels-long2` on both models, at a near-tie each time. Bonsai 2 now
+  writes "the Earth's atmosphere", which is the PrismML llama.cpp reference text (its 0.011-nat tie, above).
+  On Bonsai 2.5 the split is after "...gas molecules", where llama.cpp on the CPU (`--device none`, top-5
+  logprobs) has "." -1.092 against " and" -1.098, a 0.006-nat gap. Evidence: `scratchpad/dn/k3_*`,
+  `scratchpad/dn/div25/chat.json`.
+- 32K recall on Bonsai 2.5 via `phlegm serve --timeout 5400 --prefill-route auto`, `context_recall.py` seed 1:
+  32,736 prompt tokens, all three keys exact, 196 s (202 s on `kernels-long2`).
+  Result: `~/models/Ternary-Bonsai-2.5-27B-NPU2/needle-2.5-32768-long3.json`.
+- Decode is unchanged by this step (prefill only). The gate runs' CLI decode: 156 / 183 / 291 ms a token
+  after 2,100 / 8,000 / 32,000 tokens, the same as `kernels-long2`; the floor table above still holds.
+
+### B3 design: the delta rule on the NPU in chunked form (not built)
+
+The reference is `open_kernels/model/chunked_delta.py` (numpy, against the per-token recurrence that
+`deltanet_block` runs). Per chunk of n tokens, with G the in-chunk cumulative log decay and
+D[i, j] = exp(G_i - G_j) for i >= j:
+
+    T = (I + tril(beta k k^T * D, -1))^-1 diag(beta)      64 x 64, forward substitution
+    W = T (k e^G);  U = T v - W S                          U is the corrected values
+    o = (q e^G) S + tril(q k^T * D) U
+    S = e^(G_n) S + (k e^(G_n - G))^T U
+
+Only the three products with S chain from one chunk to the next. Everything else (k k^T, q k^T, the solve,
+W, T v) depends only on the chunk, so it can be computed ahead. Measured accuracy at 4,096 tokens, chunk 64:
+fp32 matches the recurrence to 3e-7. With bf16 operands and fp32 sums (what the NPU's matrix unit does), the
+error is 4.4e-3 on o and 7.0e-3 on S, and it does not grow from 1,024 to 4,096 tokens. Keeping the S
+products in fp32 changes little (S 7.4e-3 -> 3.1e-3). So the error comes from the chunk-local products and is
+about the size of the bf16 activations the GEMMs already use. It still has to pass the token gates.
+
+Work at 32K, all 48 linear layers: about 1.7e11 multiply-adds (7 small GEMMs per chunk and head). The host's
+per-token form takes 12.3 s.
+
+Proposed layout. S per head is 128 x 128 fp32, 64 KB, which is one core's whole L1. So:
+- Split S by value columns. Each slice core holds S_j, 128 x 32 fp32 (16 KB). It runs U_j, o_j and the S_j
+  update for its columns.
+- A prep core per head computes the chunk-local terms and sends them to its four slice cores: W, q e^G and
+  k e^(G_n - G) (each n x 128 bf16), tril(q k^T D) and T. At chunk 64 these three inputs are 48 KB, too much
+  beside S_j, so use chunk 32: 24 KB of inputs, 16 KB of S_j, 4 KB of U_j and 4 KB of the masked products.
+  That leaves no room for double buffering at 4 slices a head. Eight slices a head (S_j 8 KB) leave room.
+- 48 heads x (4 or 8) slices is more than 32 cores, so S cannot stay resident. Each dispatch takes one
+  T = 256 block of every head: S_j in, eight chunks of 32, S_j out. S traffic is 2 x 3 MB a block, about
+  0.8 GB at 32K, which is ~15 ms at the DDR rate.
+- The engine's staged linear layer would change order. Today DeltaNet runs per block inside the qkv | z GEMM
+  phase. It would become: GEMM for every block of the window, host conv (or item 2's kernel), one
+  delta-rule dispatch per block on its own context, then the out GEMM. That is two more context switches a
+  window.
+Open questions before building: the bf16 token gates on the real model (only random data so far); the
+64 x 64 or 32 x 32 triangular solve on a core (scalar substitution, about 5k multiply-adds a chunk at 32);
+and the shim budget for the prep-to-slice traffic. The estimate is several days for kernel, design, engine and
+gates.
+
 ### 2026-12-07: chat-prompt divergence on the long-context kernels is a near-tie, not a bug
 
 With speculation off, `phlegm run` on Bonsai 2 with "Explain in three sentences why the sky is blue." gives
