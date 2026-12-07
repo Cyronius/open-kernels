@@ -2303,6 +2303,24 @@ The default 600 s bridge reply timeout is too short past about 120K tokens; Phle
 needs a longer default or progress replies for long prefills. Evidence:
 `/tmp/claude-1000/s/632198032703/scratchpad/q35/needle-q4b-{130560,261632}.json`.
 
+**Progress replies and the 9B (2026-12-07, later).** Phlegm branch `bridge-long-prompt`
+(`f6db549`, base `40ffdc8`) makes `--timeout` bound the bridge's silence: during a long
+prefill the bridge sends a progress line at most every 20 s, and a layer-major prompt over
+16,384 tokens is prefilled in 16,384-token pieces so it can report between them. With that
+build and no `--timeout` (default 600 s), same probe, busy machine:
+
+| Model | Prompt tokens | Result | Request time | Bridge peak RSS |
+|---|---|---|---|---|
+| Qwen3.5-4B | 130,528 | exact | 718 s (single-pass run above: 638 s) | 19.5 GiB |
+| Qwen3.5-9B | 130,528 | exact | 969 s | 28.2 GiB |
+| Qwen3.5-9B | 261,600 | exact | 2,430 s | 36.4 GiB |
+
+The 9B now has Linux recall at its full 262,144 context. Its peak (36.4 GiB at 262K, sampled
+every 5 s from `/proc/<bridge>/status` VmHWM) fits this 128 GB machine; how much of it is the
+prefill's activations rather than weights and KV is not broken down. The 4B's 718 s against
+638 s mixes the piece split with a busier machine; a quiet A/B is not run. Evidence:
+`/tmp/claude-1000/s/632198032703/scratchpad/q35/needle-{q4b-prog,q9b}-*.json`, `peak-*.kb`.
+
 ## Validation order
 
 1. Read each GGUF tensor inventory before exporting. Use the 0.6B as the first dense
