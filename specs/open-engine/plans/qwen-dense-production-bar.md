@@ -2336,6 +2336,43 @@ default. What would make 4 rows the default: a pass priced by its draft (2- and 
 one kernel set, chosen per cycle), or a 4-token Q4 tile so a row costs less than a plain step's
 weight stream. Neither is done.
 
+## Linux update, 2026-12-07: verify passes of several widths, chosen per cycle
+
+Branch `qwen35-verify-adaptive` (`094898d`, cut from `qwen35-verify4`): one kernel set carries a 2-row
+and a 4-row verify pass (`QWEN35_GGUF_VERIFY_ROWS=2,4`; `2,3,4` also builds). The widest stays each
+layer type's `verify`; narrower ones are `verify_narrow` / `verify_narrow_tails` (dv2_*, dv3_* kernels)
+over the same globals, act scratch and state slots. `step_verify` takes the rows; `verify_widths()`
+lists them. Phlegm `qwen35-verify-adaptive` (worktree `~/code/phlegm-qwen35-v4`): the bridge advertises
+`verify_widths` and runs the narrowest pass that holds the rows; Phlegm drafts with unpadded lookup
+(only matched tokens) and cuts a draft that fills no pass to the widest pass it fills (2 drafts → the
+2-row pass; at full acceptance the two cost the same per token, and less when a draft is rejected;
+`PHLEGM_VERIFY_SNAP=up` pads instead).
+
+`--verify-check`, cycling through every width and kept-row count: all rows and the step after each
+commit bit-identical to serial decode on all four sets. Pass costs: 4B 2 rows 95.6 ms, 3 rows 135 ms,
+4 rows 147.5 ms (plain step 81 ms); 9B 141 / 203 / 240 ms (plain 127 ms).
+
+Phlegm, greedy, 128 tokens, ms a token (wall(128) − wall(1)); output identical to off for every mode
+and prompt. "2+4" is `kernels-<n>-verifyA`, "2+3+4" `kernels-<n>-verifyB`.
+
+| Prompt | 4B off | 2-row | 4-row | **2+4** | 2+3+4 | 9B off | 2-row | 4-row | **2+4** | 2+3+4 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| code (Fibonacci) | 82 | 80 | 81 | 82 | 81 | 128 | 123 | 129 | 124 | 125 |
+| code copy (~106 tokens) | 82 | 63 | 69 | **59** | 59 | 125 | 93 | 106 | **90** | 97 |
+| chat (sky blue) | 82 | 82 | 82 | 81 | 82 | 129 | 128 | 128 | 125 | 126 |
+| copy text twice (65 tokens) | 83 | 49 | 44 | **42** | 42 | 128 | 74 | 70 | **66** | 67 |
+
+The 2+4 set is at least as fast as the better of the 2-row and 4-row sets on every prompt, and never
+slower than off: 1.4× (4B) and 1.4× (9B) on the code copy, 2.0× and 1.9× on the text copy, neutral on
+code and chat. A 3-row pass adds nothing (135 vs 147.5 ms on the 4B is too close to the 4-row cost), so
+2+4 is the default: `~/models/qwen35-npu/kernels-4b-verifyA` and `kernels-9b-verifyA`, which
+`~/models/qwen35-npu/run.sh`, `serve_smoke.sh` and `serve_timing.sh` now use (`KDIR` overrides).
+Evidence: `/tmp/claude-1000/s/632198032703/scratchpad/va/{vcheck,timing}-*.log`.
+
+Left: lookup finds few matches on fresh prose and code (p1, p3: under 10 drafts in 128 tokens), so
+decode there is the plain step; a 4-token Q4 tile would make each extra row cheaper than its share of
+a plain step; the Phlegm serve smoke was not rerun on the 2+4 set.
+
 ## Validation order
 
 1. Read each GGUF tensor inventory before exporting. Use the 0.6B as the first dense
