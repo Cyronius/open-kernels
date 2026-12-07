@@ -1832,6 +1832,7 @@ xrt::bo& Core::buffer(const std::string& name, int layer) {
         return it->second;
     }
     if (name == "state") return state_[layer];
+    if (name == "kvshadow" && kv_shadow_cur_) return *kv_shadow_cur_;
     if (name == "lora") return layer >= 0 && static_cast<size_t>(layer) < lora_.size() ? lora_[layer] : lora_none_;
     // the block route's per-layer weight buffers (load_weights)
     if (auto g = gemm_w_.find(name); g != gemm_w_.end()) {
@@ -3887,7 +3888,81 @@ void Core::gemma4_layer(int l, std::vector<double>& xres, size_t T, size_t t_rea
     const double* inv_freq = w_->per_row_globals.at(gb.ptab).inv_freq.data();
     const AttnWide& aw = gb.attn_wide;
     const bool wide_now = host::gemma4_use_wide(attn_wide_mode_, w_->ple.present(), pos0 + t_real, attn_wide_after_);
-    if (lt.state_bfp) {
+    if (lt.state_bfp && wide_now && aw.present() && T == gb.t) {
+        // the 8-bit cache under fa_wide: it reads a bf16 copy of the cache, kept for the prefill and rounded to what
+        // the cache holds, so its scores match decode's
+        const size_t kvh = gb.kvh, cw = kvh * hd, re = 4 * cw, end = pos0 + t_real;
+        KvShadow& sh = kv_shadow_[st.address()];
+        const size_t need = pos0 + T + 32;
+        if (sh.rows > pos0) sh.rows = pos0;
+        if (need > sh.cap) {
+            const size_t cap = (std::max(need, sh.cap * 2) + 4095) & ~size_t{4095};
+            xrt::bo nb = alloc(cap * re);
+            if (sh.rows) std::memcpy(nb.map<uint8_t*>(), sh.bo.map<const uint8_t*>(), sh.rows * re);
+            sh.bo = nb;
+            sh.cap = cap;
+        }
+        uint16_t* s16 = sh.bo.map<uint16_t*>();
+        const size_t have = shared ? end : pos0;
+        size_t b0, b1;
+        if (sh.rows < have) {
+            kvbfp::block_span(row, sh.rows, have, &b0, &b1);
+            read_back(st, b1 - b0, b0);
+            const uint8_t* c = st.map<const uint8_t*>();
+#pragma omp parallel for
+            for (long long r = static_cast<long long>(sh.rows); r < static_cast<long long>(have); ++r) {
+                std::vector<float> kf(hd), vf(hd);
+                for (size_t h = 0; h < kvh; ++h) {
+                    kvbfp::get(c, row, hd, static_cast<size_t>(r), h, kf.data(), vf.data());
+                    uint16_t* d = s16 + static_cast<size_t>(r) * (re / 2) + h * hd;
+                    for (size_t j = 0; j < hd; ++j) {
+                        d[j] = f32_to_bf16(kf[j]);
+                        d[cw + j] = f32_to_bf16(vf[j]);
+                    }
+                }
+            }
+        }
+        xrt::bo& qb = globals_.at(aw.q);
+        host::gemma4_attention_prep(g, q, shared ? nullptr : k, shared ? nullptr : v, hc_[l].qn.data(),
+                                    shared ? nullptr : hc_[l].kn.data(), inv_freq, s16, re / 2, qb.map<uint16_t*>());
+        if (!shared) {
+            uint8_t* c = st.map<uint8_t*>();
+#pragma omp parallel for
+            for (long long r = static_cast<long long>(pos0); r < static_cast<long long>(end); ++r) {
+                int8_t m[1024];
+                uint16_t* d = s16 + static_cast<size_t>(r) * (re / 2);
+                for (size_t h = 0; h < kvh; ++h) {
+                    kvbfp::round_row(d + h * hd, hd, m);
+                    kvbfp::round_row(d + cw + h * hd, hd, m);
+                    kvbfp::put(c, row, hd, static_cast<size_t>(r), h, d + h * hd, d + cw + h * hd, m);
+                }
+            }
+            kvbfp::block_span(row, pos0, end, &b0, &b1);
+            st.sync(XCL_BO_SYNC_BO_TO_DEVICE, b1 - b0, b0);
+        }
+        // rows past the prompt are masked, but must not be NaN for P.V
+        const size_t lo = std::min(sh.rows, have);
+        std::memset(s16 + end * (re / 2), 0, (need - end) * re);
+        sh.rows = end;
+        sh.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, (need - lo) * re, lo * re);
+        qb.sync(XCL_BO_SYNC_BO_TO_DEVICE, T * qw * 2, 0);
+        Kern& kw = kerns_.at(aw.kernel);
+        if (kw.fw_pos0 != pos0 || kw.fw_win != aw.window) {
+            stream_patch::fw_apply(kw.iw(), kw.fw, pos0, aw.window, kw.fw_hd, kw.fw_kv_ld);
+            kw.instr->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+            kw.fw_pos0 = pos0;
+            kw.fw_win = aw.window;
+        }
+        kv_shadow_cur_ = &sh.bo;
+        timing_.part0_ms += run(kw, {aw.q, "kvshadow", "kvshadow", aw.o}, l);
+        kv_shadow_cur_ = nullptr;
+        xrt::bo& ob = globals_.at(aw.o);
+        read_back(ob, T * qw * 2, 0);
+        const uint16_t* o16 = ob.map<const uint16_t*>();
+        std::fill(og, og + T * qw, 0.f);
+#pragma omp parallel for
+        for (long long i = 0; i < static_cast<long long>(t_real * qw); ++i) og[i] = bf16_to_f32(o16[i]);
+    } else if (lt.state_bfp) {
         // the 8-bit cache (kvbfp_host.hpp): the host attends over its rows as bf16 in a scratch, the block's own rows
         // rounded to what the cache keeps, then packs them into their 8-row blocks
         const size_t kvh = gb.kvh, cw = kvh * hd, re = 4 * cw, end = pos0 + t_real;   // a shared layer has kvw 0
@@ -4044,6 +4119,8 @@ void Core::step_block_gemma4(const std::vector<int>& ids, size_t t_real, bool wa
             for (size_t c = 0; c < hid; ++c) xres[t * hid + c] = static_cast<double>(row[c]);
         }
     }
+    // any other step since the last block may have changed the cache under the bf16 copies
+    if (static_cast<size_t>(pos_) != kv_shadow_end_) kv_shadow_.clear();
     std::vector<float> ple;
     if (w_->ple.present()) ple_block(ids, xres, T, ple);
     for (int l = 0; l < nl_; ++l) {
@@ -4052,6 +4129,8 @@ void Core::step_block_gemma4(const std::vector<int>& ids, size_t t_real, bool wa
         gemma4_layer(l, xres, T, t_real, ple);
     }
     pos_ += static_cast<int>(t_real);
+    kv_shadow_end_ = static_cast<size_t>(pos_);
+    if (want_logits) kv_shadow_.clear();     // the prompt is in; decode reads the 8-bit cache only
     block_logits_.clear();
     std::vector<float> row(hid);
     if (block_logits_all_)

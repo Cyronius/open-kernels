@@ -716,6 +716,10 @@ private:
     bool prep_run_ = false;      ///< this prompt runs it (prep_setup)
     size_t prep_pos0_ = 0;       ///< its first position
     std::map<std::tuple<int, size_t, size_t>, xrt::bo> kv_sub_;   ///< (layer, block, pos0) -> the cache rows the block writes
+    struct KvShadow { xrt::bo bo; size_t rows = 0, cap = 0; };
+    std::map<uint64_t, KvShadow> kv_shadow_;   ///< 8-bit cache's bf16 copy fa_wide reads in a prefill, by cache address
+    xrt::bo* kv_shadow_cur_ = nullptr;          ///< the copy the current fa_wide dispatch reads ("kvshadow")
+    size_t kv_shadow_end_ = 0;                  ///< pos_ after the last block that kept the copies
     /// Stage 2.7 Gate A: the RUNTIME decode route selector. The 2.6 env stays
     /// as the constructor-time default (compat/debug: env on -> initial route
     /// Host); set_decode_route() overrides it any time -- including between
