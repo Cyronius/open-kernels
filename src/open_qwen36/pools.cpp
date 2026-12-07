@@ -492,6 +492,17 @@ void pack_norm(const WeightFile& f, const std::string& name, size_t bytes, uint8
         else bf16_div(n / 2);
         return;
     }
+    if (g->col_signs(name)) {
+        // PrismML: the raw bytes miss the hidden-sign fold (OPEN-CONVERT-PRISM-TERNARY), so read the folded values
+        const std::vector<float> v = g->bf16(name);
+        if (v.size() * 2 > bytes) fail(name + " is " + std::to_string(v.size()) + " values, the slot holds " + std::to_string(bytes / 2));
+        std::memset(dst, 0, bytes);
+        for (size_t i = 0; i < v.size(); ++i) {
+            const uint16_t b = f32_to_bf16(static_cast<float>(v[i] / div));
+            std::memcpy(dst + 2 * i, &b, 2);
+        }
+        return;
+    }
     switch (g->tensor(name).type) {
         case GgufFile::Type::BF16: {
             if (n != bytes) fail(name + " is " + std::to_string(n) + " B, the slot holds " + std::to_string(bytes));
