@@ -89,8 +89,12 @@ def kvbfp() -> bool:
 
 
 def kind_bfp(spec: ModelSpec, kind: str) -> bool:
-    """kvbfp() on a global kind at one kv head: a core's window element is one 8-token block of one kv head."""
-    return kvbfp() and kind in (DENSE, DENSE_SHARED) and geometry(sub_spec(spec, kind)).KVH == 1
+    """kvbfp() on a global kind whose window stream carries one kv head or all: an element is one 8-token block of
+    them."""
+    if not kvbfp() or kind not in (DENSE, DENSE_SHARED):
+        return False
+    G = geometry(sub_spec(spec, kind))
+    return G.KVH == 1 or kv_share(spec, kind) == G.KVH
 
 
 def kind_rb(spec: ModelSpec, kind: str) -> int:

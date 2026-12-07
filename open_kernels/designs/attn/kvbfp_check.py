@@ -44,7 +44,7 @@ def bf(x):
 
 def tiles_to_q(qa):
     m = qa[:HD // 8 * 64].view(np.int8).reshape(HD // 8, 8, 8)
-    e = qa[HD // 8 * 64:].reshape(HD // 8, 8)
+    e = np.broadcast_to(qa[HD // 8 * 64:HD // 8 * 64 + 8], (HD // 8, 8))   # one exponent a head
     v = m.astype(np.float64) * np.exp2(e.astype(np.float64) - KB.E0)[:, :, None]
     return v.transpose(1, 0, 2).reshape(8, HD)
 

@@ -4,8 +4,8 @@
 #pragma once
 #include "attn.h"
 
-#if !ATTN_KVS || ATTN_KVS != 1 || ATTN_RB != 8
-#error "attn_kvbfp.h: one kv head a window element (ATTN_KVS 1), 8-row blocks (ATTN_RB 8)"
+#if !ATTN_KVS || !(ATTN_KVS == 1 || (ATTN_KVB_ALIGN && ATTN_KVS == ATTN_KVH)) || ATTN_RB != 8
+#error "attn_kvbfp.h: a window element is one 8-row block of one kv head, or of every kv head (ATTN_KVB_ALIGN), ATTN_RB 8"
 #endif
 static_assert(kNHL <= 8 && kNH % kKVH == 0 && (kNH / kKVH) % kNHL == 0, "attn_kvbfp.h: a core's heads share one kv head");
 
@@ -98,36 +98,32 @@ static inline void kvb_v_impl(const float *__restrict ve, uint8_t *__restrict re
   }
 }
 
-// ---- q: this core's heads of q element e as bfp16 rows of the tiles, scaled into the log2 domain
+// ---- q (t: HD floats of scratch, the core's oacc before init): this core's heads of q element e as int8 rows of the tiles over one exponent a head (byte r of the 8 after
+// the mantissas; the same for every chunk, so the scorer loads it once), scaled into the log2 domain
 static inline void kvb_q_impl(const float *__restrict qe, const bfloat16 *__restrict qn, const float *__restrict cs,
-                              uint8_t *__restrict qa, int e, int h0) {
+                              uint8_t *__restrict qa, float *__restrict t, int e, int h0) {
   aie::set_rounding(aie::rounding_mode::conv_even);
+  aie::set_saturation(aie::saturation_mode::saturate);
   int8_t *qm = (int8_t *)qa;
   uint8_t *qx = qa + kBC * 64;
-  if (e == 0)
+  if (e == 0) {
     for (unsigned j = 0; j < kBC * 64; j += 64) aie::store_v(qm + j, aie::zeros<int8, 64>());
-  alignas(64) float t[kHD];
-  alignas(64) int8_t mt[64];
+    ((uint32_t *)qx)[0] = 0;
+    ((uint32_t *)qx)[1] = 0;
+  }
+  alignas(64) bfloat16 row[kHD];
+  alignas(64) int8_t mt[kHD];
   const bfloat16 sh = (bfloat16)(kScale * kLog2e), sl = (bfloat16)(kScale * kLog2e - (float)sh);
   for (unsigned i = 0; i < kHPE; ++i) {
     const int r = (int)(e * kHPE + i) - h0;          // this head's row in the tiles
     if (r < 0 || r >= (int)kNHL) continue;
     norm_rope(qe + i * kHD, qn, cs, t);
-    for (unsigned j = 0; j < kHD; j += 64) {
-      const aie::vector<float, 32> lo = mac_vs<32>(aie::zeros<accfloat, 32>(), aie::load_v<32>(t + j), sh, sl).to_vector<float>();
-      const aie::vector<float, 32> hi = mac_vs<32>(aie::zeros<accfloat, 32>(), aie::load_v<32>(t + j + 32), sh, sl).to_vector<float>();
-      acc64f a;
-      a.from_vector(aie::concat(lo, hi));
-      const v64bfp16ebs8 b = kvb_bfp(a);
-      aie::store_v(mt, aie::vector<int8, 64>(b.mantissa));
-      const v2int32 x = (v2int32)b.exponent;
-      const uint32_t ex[2] = {(uint32_t)x[0], (uint32_t)x[1]};
-      for (unsigned c = 0; c < 8; ++c) {
-        const unsigned tc = j / 8 + c;
-        ((uint32_t *)(qm + tc * 64 + r * 8))[0] = ((const uint32_t *)(mt + c * 8))[0];
-        ((uint32_t *)(qm + tc * 64 + r * 8))[1] = ((const uint32_t *)(mt + c * 8))[1];
-        qx[tc * 8 + r] = (uint8_t)(ex[c / 4] >> (8 * (c % 4)));
-      }
+    for (unsigned j = 0; j < kHD; j += 32)
+      aie::store_v(row + j, mac_vs<32>(aie::zeros<accfloat, 32>(), aie::load_v<32>(t + j), sh, sl).template to_vector<bfloat16>());
+    qx[r] = kvb_quant_row(row, mt);
+    for (unsigned c = 0; c < kBC; ++c) {
+      ((uint32_t *)(qm + c * 64 + r * 8))[0] = ((const uint32_t *)(mt + c * 8))[0];
+      ((uint32_t *)(qm + c * 64 + r * 8))[1] = ((const uint32_t *)(mt + c * 8))[1];
     }
   }
 }
@@ -197,16 +193,28 @@ static inline void kvb_attend(KT kt, VT vt, const uint32_t *__restrict ekv, unsi
   const v8int8 kx = kvb_exp(k0, k1);
   // scores [head][key], log2 domain
   acc64f s0 = aie::zeros<accfloat, 64>(), s1 = s0, s2 = s0, s3 = s0;
-  for (unsigned c = 0; c < kBC; c += 4) {
-    s0 = acc64f(::mac_8x8_8x8T(kvb_tile(qm + c * 64, kvb_exp(qx[2 * c], qx[2 * c + 1])), kvb_tile(kt(c), kx), (v64accfloat)s0));
-    s1 = acc64f(::mac_8x8_8x8T(kvb_tile(qm + c * 64 + 64, kvb_exp(qx[2 * c + 2], qx[2 * c + 3])), kvb_tile(kt(c + 1), kx), (v64accfloat)s1));
-    s2 = acc64f(::mac_8x8_8x8T(kvb_tile(qm + c * 64 + 128, kvb_exp(qx[2 * c + 4], qx[2 * c + 5])), kvb_tile(kt(c + 2), kx), (v64accfloat)s2));
-    s3 = acc64f(::mac_8x8_8x8T(kvb_tile(qm + c * 64 + 192, kvb_exp(qx[2 * c + 6], qx[2 * c + 7])), kvb_tile(kt(c + 3), kx), (v64accfloat)s3));
+  const v8int8 qe8 = kvb_exp(qx[0], qx[1]);
+#ifndef KVB_QK_CHAINS
+#define KVB_QK_CHAINS 2
+#endif
+#if KVB_QK_CHAINS == 2
+  for (unsigned c = 0; c < kBC; c += 2) {
+    s0 = acc64f(::mac_8x8_8x8T(kvb_tile(qm + c * 64, qe8), kvb_tile(kt(c), kx), (v64accfloat)s0));
+    s1 = acc64f(::mac_8x8_8x8T(kvb_tile(qm + c * 64 + 64, qe8), kvb_tile(kt(c + 1), kx), (v64accfloat)s1));
   }
+#else
+  for (unsigned c = 0; c < kBC; c += 4) {
+    s0 = acc64f(::mac_8x8_8x8T(kvb_tile(qm + c * 64, qe8), kvb_tile(kt(c), kx), (v64accfloat)s0));
+    s1 = acc64f(::mac_8x8_8x8T(kvb_tile(qm + c * 64 + 64, qe8), kvb_tile(kt(c + 1), kx), (v64accfloat)s1));
+    s2 = acc64f(::mac_8x8_8x8T(kvb_tile(qm + c * 64 + 128, qe8), kvb_tile(kt(c + 2), kx), (v64accfloat)s2));
+    s3 = acc64f(::mac_8x8_8x8T(kvb_tile(qm + c * 64 + 192, qe8), kvb_tile(kt(c + 3), kx), (v64accfloat)s3));
+  }
+#endif
   acc64f sa = aie::add(aie::add(s0, s1), aie::add(s2, s3));
-  aie::vector<int16, 64> key;
-  for (unsigned j = 0; j < 64; ++j) key[j] = (int16)(j & 7);
-  const auto real = aie::lt(key, (int16)n);
+  alignas(64) static const int16_t kKey[64] = {0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
+                                               0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
+                                               0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7};
+  const auto real = aie::lt(aie::load_v<64>(kKey), (int16)n);
   const aie::vector<float, 64> sv = aie::select(aie::broadcast<float, 64>(-16384.f), sa.to_vector<float>(), real);
   // row maxima as integers (bf16 maxima: they order negatives), and the exact rescale when they grow
   acc64f sx;
@@ -256,7 +264,8 @@ static inline void kvb_attend(KT kt, VT vt, const uint32_t *__restrict ekv, unsi
                        .to_vector<bfloat16>();
   const v64bfp16ebs8 pp = kvb_bfp(aie::mul(p, scb));
   const v8int8 vx = kvb_exp(0x85858585u, 0x85858585u);
-  for (unsigned c = 0; c < kBC; ++c) {
+  // four chunks an iteration: independent chains keep the multiplier busy (one chunk at a time stalled on latency)
+  const auto pv = [&](unsigned c) {
     v64bfp16ebs8 b;
     b.mantissa = aie::transpose(aie::vector<int8, 64>(aie::load_v<64>(vt(c))), 8, 8);
     b.exponent = vx;
@@ -264,8 +273,14 @@ static inline void kvb_attend(KT kt, VT vt, const uint32_t *__restrict ekv, unsi
     o0.insert(0, aie::load_v<kOL>(oacc + c * kOL));
     acc64f o;
     o.from_vector(o0);
-    o = acc64f(::mac_8x8_8x8T(pp, b, (v64accfloat)o));
-    aie::store_v(oacc + c * kOL, o.to_vector<float>().template extract<kOL>(0));
+    return acc64f(::mac_8x8_8x8T(pp, b, (v64accfloat)o));
+  };
+  for (unsigned c = 0; c < kBC; c += 4) {
+    const acc64f o0 = pv(c), o1 = pv(c + 1), o2 = pv(c + 2), o3 = pv(c + 3);
+    aie::store_v(oacc + c * kOL, o0.to_vector<float>().template extract<kOL>(0));
+    aie::store_v(oacc + (c + 1) * kOL, o1.to_vector<float>().template extract<kOL>(0));
+    aie::store_v(oacc + (c + 2) * kOL, o2.to_vector<float>().template extract<kOL>(0));
+    aie::store_v(oacc + (c + 3) * kOL, o3.to_vector<float>().template extract<kOL>(0));
   }
 }
 
@@ -286,6 +301,9 @@ static inline void kvb_fin_impl(const float *__restrict oacc, const float *__res
     }
   }
 }
+
+// this core's kv head's block inside a window element that carries ATTN_KVS of them
+static inline unsigned kvb_eoff(int h0) { return (attn_kvh((unsigned)h0) - attn_kvb(h0)) * 8 * kRec; }
 
 // one block from a window element; noinline so the whole-block and tail kernels share one copy
 __attribute__((noinline)) inline void kvb_block(const uint8_t *__restrict e, unsigned n, const uint8_t *__restrict qa,

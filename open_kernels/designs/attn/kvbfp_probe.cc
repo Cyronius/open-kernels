@@ -10,8 +10,8 @@ void kvbt_pre(const uint8_t *__restrict x0, const uint8_t *__restrict x1, const 
   const bfloat16 *qn = (const bfloat16 *)cst, *kn = qn + kHD;
   const float *cs = (const float *)(cst + 4 * kHD);
   for (unsigned i = 0; i < 8; ++i) pb[i] = ((const int32_t *)(cst + kCB))[i];
-  kvb_q_impl((const float *)x0, qn, cs, qa, 0, 0);
-  kvb_q_impl((const float *)x1, qn, cs, qa, 1, 0);
+  kvb_q_impl((const float *)x0, qn, cs, qa, oacc, 0, 0);
+  kvb_q_impl((const float *)x1, qn, cs, qa, oacc, 1, 0);
   kvb_k_impl((const float *)xk, kn, cs, tmp, rec, 0);
   kvb_v_impl((const float *)xv, rec, 0);
   kvb_init_impl(oacc, ml);

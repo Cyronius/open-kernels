@@ -69,6 +69,8 @@ def attn_flags(G, probe_env) -> list[str]:
             f.append("-DATTN_KVB_ALIGN=1")
         if not G.VNORM:
             f.append("-DATTN_INTFP=1")
+        if G.KVBFP and G.KV_SHARED:                            # attn_bfpt.cc: no record of its own
+            f.append("-DATTN_KVBFP_SHARED=1")
         if os.environ.get("G4E_G5", "1") == "1" and not G.KVBFP:   # the G5 block scorer (attn.h), its rows unrolled by 4
             f += ["-DATTN_G5=1", "-DATTN_T8_UNROLL=4", "-DATTN_KVH_MUL=1"]
             # bf16 q and p (attn.h ATTN_HI_ONLY): 93 -> 77 ms on E2B at 32K, the same tokens; G4E_HI=0 gives f32 back
@@ -242,9 +244,10 @@ class Attn:
         # tiles, a token's k and v leave as one record per kv head
         self.BFP = bool(G.KVBFP)
         if self.BFP:
-            assert self.KVSL and RB == 8 and self.KVS == 1 and not self.QKVB, "dxkit KVBFP: 8-row blocks of one kv head"
+            assert self.KVSL and RB == 8 and self.KVS in (1, G.KVH) and not self.QKVB, \
+                "dxkit KVBFP: 8-row blocks of one kv head or of all of them"
             self.REC = 2 * HD + 16
-            self.u8_w = np.ndarray[(8 * self.REC,), np.dtype[np.uint8]]
+            self.u8_w = np.ndarray[(8 * self.KVS * self.REC,), np.dtype[np.uint8]]
             self.u8_rec = np.ndarray[(G.KVH * self.REC,), np.dtype[np.uint8]]
             # the core's copy, padded: the basic-sequential allocator packs buffers 32-aligned, the next one's vector
             # stores need 64
@@ -293,8 +296,9 @@ class Attn:
                                     compile_flags=self.flags, **kw)
         pz = [u8_a] if self.NPTAB > 1 else []
         self.f_meta = ef("attn_bfpm", [u8_a, u8_a] + pz + [bhd, bhd, fcs, pb_ty])
-        self.f_q = ef("attn_bfpq", [u8_a, bhd, fcs, fq, i32, i32])
-        self.f_k = None if self.SHARED else ef("attn_bfpk", [u8_a, bhd, fcs, fhd, rec, i32])
+        # q and k take the core's oacc as scratch: it is free until init, and L1 has no room for more (E4B)
+        self.f_q = ef("attn_bfpq", [u8_a, bhd, fcs, fq, foacc, i32, i32])
+        self.f_k = None if self.SHARED else ef("attn_bfpk", [u8_a, bhd, fcs, foacc, rec, i32])
         self.f_v = None if self.SHARED else ef("attn_bfpv", [u8_a, rec, i32])
         self.f_init = ef("attn_bfpi", [foacc, fml])
         self.f_stepb = ef("attn_bfpw", [self.u8_w, fq, foacc, fml, pb_ty, i32])
@@ -443,12 +447,12 @@ class Attn:
             ain.release(1 + NPTAB)
             for h in range_(G.Q_AIN_ELEMS):
                 e = ain.acquire(1)
-                f_q(e, qn, cs, qs, h, h0)
+                f_q(e, qn, cs, qs, oacc, h, h0)
                 ain.release(1)
             if not SHARED:
                 for h in range_(G.K_AIN_ELEMS):
                     e = ain.acquire(1)
-                    f_k(e, kn, cs, tmp, rec, h)
+                    f_k(e, kn, cs, oacc, rec, h)
                     ain.release(1)
                 for h in range_(G.K_AIN_ELEMS):
                     e = ain.acquire(1)
@@ -483,15 +487,15 @@ class Attn:
                 return body
             return make_attn_body(0), make_attn_body
 
-        def attn_body(ain, kw, aout, ogout, qn, kn, cs, qs, tmp, rec, oacc, ml, pb, f_meta, f_q, f_k, f_v, f_init, f_step,
+        def attn_body(ain, kw, aout, ogout, qn, kn, cs, qs, rec, oacc, ml, pb, f_meta, f_q, f_k, f_v, f_init, f_step,
                       f_fin, f_stepb):
-            _attn(ain, aout, kw, ogout, qn, kn, cs, qs, tmp, rec, oacc, ml, pb,
+            _attn(ain, aout, kw, ogout, qn, kn, cs, qs, None, rec, oacc, ml, pb,
                   f_meta, f_q, f_k, f_v, f_init, f_step, f_fin, f_stepb, 0)
 
         def make_attn_body(c):
-            def body(ain, kw, ogout, qn, kn, cs, qs, tmp, rec, oacc, ml, pb, f_meta, f_q, f_k, f_v, f_init, f_step,
+            def body(ain, kw, ogout, qn, kn, cs, qs, rec, oacc, ml, pb, f_meta, f_q, f_k, f_v, f_init, f_step,
                      f_fin, f_stepb):
-                _attn(ain, None, kw, ogout, qn, kn, cs, qs, tmp, rec, oacc, ml, pb,
+                _attn(ain, None, kw, ogout, qn, kn, cs, qs, None, rec, oacc, ml, pb,
                       f_meta, f_q, f_k, f_v, f_init, f_step, f_fin, f_stepb, c * self.NHL)
             return body
         return attn_body, make_attn_body
@@ -602,7 +606,7 @@ class Attn:
         if self.BFP:
             def bbufs(c):
                 n = s if c == 0 else f"{c}{s}"
-                own = [] if self.SHARED else [Buffer(fhd, name=f"tmp{n}"), Buffer(self.u8_recb, name=f"rec{n}")]
+                own = [] if self.SHARED else [Buffer(self.u8_recb, name=f"rec{n}")]
                 return [Buffer(bhd, name=f"qn{n}"), Buffer(bhd, name=f"kn{n}"), Buffer(fcs, name=f"cs{n}"),
                         Buffer(fq, name=f"qs{n}")] + own + [Buffer(foacc, name=f"oacc{n}"), Buffer(fml, name=f"ml{n}"),
                                                            Buffer(pb_ty, name=f"pb{n}")]
@@ -612,7 +616,7 @@ class Attn:
                 body = attn_body if (c == 0 and not self.SHARED) else make_attn_body(c)
                 drain = [self.of_aout.prod()] if (c == 0 and not self.SHARED) else []
                 ws.append(Worker(body, fn_args=[self.of_ain.cons()] + kwc(c) + drain + [self.of_og[c].prod()] + bbufs(c) + fns,
-                                 tile=tiles[c], stack_size=0x1800))
+                                 tile=tiles[c], stack_size=0x1000))
             return ws
         if self.SHARED:
             def sbufs(c):
@@ -697,8 +701,8 @@ def layer_sequence(G, L, stop, bands, a_pool, c_xres, a_consts, a_kv, a_act, a_p
     if kw_ps:                                                 # issued early: it reads only rows earlier tokens wrote
         kvs, kvbs = kw_slices                                 # compiled for one block, sized per token (attnpos)
         for kp, kvb in zip(kw_ps, kvbs):
-            if BFP:                                           # one kv head's blocks, whole (KVH 1: contiguous)
-                assert G.KVH == 1
+            if BFP:                                           # whole blocks of every kv head: contiguous
+                assert kvs == G.KVH
                 pa_in.fill(kp, a_kv, TensorAccessPattern((1, K_B), 0, [1, 8, 2, L.KV_ROW // 2], [0, L.KV_ROW, L.KV_ROW // 2, 1]))
             else:
                 pa_in.fill(kp, a_kv, TensorAccessPattern((1, K_B), kvb * G.HD * 2,

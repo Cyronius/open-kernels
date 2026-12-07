@@ -11710,6 +11710,37 @@ With `auto` on (a refreshed set, the load log names "the host up to 4096 tokens,
 **138.0 tok/s** (224.8 s) and decodes at 3.06 tok/s, a ratio of **45x**, against the host's attention on the same box
 40.8 tok/s (760 s; 30.9 tok/s on the earlier, busier run), so 3.4x faster than the host's attention.
 
+### OPEN-GEMMA4E-KVBFP: Gemma 4 E-series global caches in 8 bits, scored in bfp16
+**Applies to:** open-kernels (`open_kernels/designs/attn/kvbfp.py`, `attn_kvbfp.h`, `attn_bfp*.cc`, `designs/dense/dxkit.py`,
+`recipes/gemma4e.py`, `harness/stream_patch.hpp`, `src/open_qwen36/` `kvbfp_host.hpp`, `core.cpp`, `manifest.cpp`, `block_host.cpp`)
+**Verification:** test (the format, the engine's reader and writer) and manual (the kernels on the NPU, the model gates)
+
+A set exported with `G4E_KVBFP=1` keeps the global kinds' K / V cache as records of int8 mantissas over one
+exponent per K row and one per V row of a kv head (`[K x HD | Ek Ev 0 x6 | V x HD | 0 x8]`), 8 tokens a block, each
+8x8 operand one 64-byte chunk (`kvbfp.py` is the reference). The decode kernels write the record and score blocks
+with the bfp16 8x8x8 multiply: q in the log2 domain, an integer row maximum, P times 2^(Ev - 133) quantized per
+block of 8 keys, V's mantissas as integers. The manifest marks the kernel `kv_format: bfp8` and the layer state
+`format: bfp8`; the engine patches the record's drain into its block and the window in whole blocks through the
+one holding `pos`, and the host block attention reads and writes the same records (no second copy of the cache).
+`G4E_KVBFP=0` (the default) exports the bf16 cache.
+
+**Acceptance criteria:**
+- The record round-trips each value within half a step, block-8 quantization equals the NPU conversion
+  (`bfp16_host`), the tiling puts each operand in one chunk, and the scorer's arithmetic stays within cosine
+  0.9995 of exact attention (`tests/test_gemma4e_kvbfp.py`).
+- The engine's `kvbfp::put` writes the bytes `kvbfp.py` writes, and `kvbfp::get` reads the values `kvbfp.kv`
+  reads (`tests/test_gemma4e_kvbfp.py`, compiled with the host compiler).
+- On one NPU core (`kvbfp_check.py` on `kvbfp_probe.py`): the record bit-exact, the q tiles within 2^-6, the
+  attention cosine >= 0.9999 against the scorer's arithmetic and >= 0.999 against exact attention (manual).
+- Model gates against the bf16 set: greedy tokens identical or diverging at a near tie; logits close at 2K and 32K;
+  the 32K needle (manual).
+
+**Verification (manual):** `python build_design.py designs/attn/kvbfp_probe.py <dir>` then
+`python designs/attn/kvbfp_check.py <dir> --norms <E2B q/k norms .npz> --pos 37` (pos 32-39 with the default 5
+blocks): prints PASS. For the model, export with `G4E_KVBFP=1`, run `open_qwen36_cli --gemm-block` on the 27, 2,098,
+8,018 and 32,018-token prompts against the bf16 set, compare tokens and `--dump-logits`, and run the 32K needle
+through `phlegm serve`. Results are in `plans/gemma4e-production-bar.md`.
+
 ### OPEN-SERVE-TOOL-FOLLOWUP: a tool round trip prefills only what is new
 **Applies to:** openflowlm-next (`src/server/tool_messages.hpp`, `src/common/AutoModel/modeling_gemma4e.cpp`)
 **Verification:** test (the follow-up prompt, `src/server/tool_messages_test.cpp`) and manual (the cache on the NPU)
