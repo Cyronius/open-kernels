@@ -476,7 +476,13 @@ Proposed layout. S per head is 128 x 128 fp32, 64 KB, which is one core's whole 
   phase. It would become: GEMM for every block of the window, host conv (or item 2's kernel), one
   delta-rule dispatch per block on its own context, then the out GEMM. That is two more context switches a
   window.
-Open questions before building: the bf16 token gates on the real model (only random data so far); the
+Real-model gate (probe, not a route): `OPEN_DN_CHUNK_PROBE=32` makes `deltanet_block` run this chunked form
+with every product's operands rounded to bf16 (fp64 sums, slow on purpose; `OPEN_DN_CHUNK_PROBE_FP64=1`
+drops the rounding, and then `block_host_test` matches the fixture to 0). On `kernels-long3`, 24 greedy tokens
+after 2,100, 8,000 and 32,000-token prompts are identical to the per-token form. So bf16 operands are
+accurate enough for the NPU port; that open question is closed. Logs: `scratchpad/dn/g-ch_{2100,8000,32000}.log`.
+
+Open questions before building: the
 64 x 64 or 32 x 32 triangular solve on a core (scalar substitution, about 5k multiply-adds a chunk at 32);
 and the shim budget for the prep-to-slice traffic. The estimate is several days for kernel, design, engine and
 gates.

@@ -161,6 +161,95 @@ void conv_state_tail(size_t pre, size_t nch, const float* qkv, size_t R, void* h
     }
 }
 
+// PROBE ONLY (OPEN_DN_CHUNK_PROBE=<chunk>, 2026-12-07): one head's delta rule in the chunked form an NPU
+// port would run (open_kernels/model/chunked_delta.py), every product's operands rounded to bf16, to gate
+// that arithmetic on the real model. Slower than the per-token form; not a route.
+size_t dn_chunk_probe() {
+    static const size_t c = [] {
+        const char* e = std::getenv("OPEN_DN_CHUNK_PROBE");
+        return e ? static_cast<size_t>(std::strtoul(e, nullptr, 10)) : size_t{0};
+    }();
+    return c;
+}
+
+template <class Out>
+void delta_head_chunked(size_t dim, size_t R, size_t C, float* Sh, const float* K, size_t ks, const float* Q, size_t qs,
+                        const float* V, size_t vs, const float* dec, const float* bet, size_t ds, Out out) {
+    static const bool exact = std::getenv("OPEN_DN_CHUNK_PROBE_FP64") != nullptr;   // the form alone, no rounding
+    auto r = [](double x) { return exact ? x : static_cast<double>(bf16_to_f32(f32_to_bf16(static_cast<float>(x)))); };
+    std::vector<double> S(dim * dim), G(C), D(C * C), Tm(C * C), W(C * dim), U(C * dim), kd(C * dim), qe(C * dim),
+        ke(C * dim), Sr(dim * dim), QK(C * C), Ur(C * dim);
+    std::vector<float> o(dim);
+    for (size_t i = 0; i < dim * dim; ++i) S[i] = Sh[i];
+    for (size_t c0 = 0; c0 < R; c0 += C) {
+        const size_t n = std::min(C, R - c0);
+        double acc = 0;
+        for (size_t i = 0; i < n; ++i) G[i] = acc += std::log(static_cast<double>(dec[(c0 + i) * ds]));
+        auto k = [&](size_t i, size_t m) { return static_cast<double>(K[(c0 + i) * ks + m]); };
+        auto q = [&](size_t i, size_t m) { return static_cast<double>(Q[(c0 + i) * qs + m]); };
+        for (size_t i = 0; i < n; ++i)
+            for (size_t j = 0; j <= i; ++j) {
+                double kk = 0, qk = 0;
+                for (size_t m = 0; m < dim; ++m) {
+                    kk += r(k(i, m)) * r(k(j, m));
+                    qk += r(q(i, m)) * r(k(j, m));
+                }
+                D[i * C + j] = std::exp(G[i] - G[j]);
+                Tm[i * C + j] = i == j ? 1.0 : -static_cast<double>(bet[(c0 + i) * ds]) * kk * D[i * C + j];
+                QK[i * C + j] = r(qk * D[i * C + j]);
+            }
+        for (size_t i = 1; i < n; ++i) {                      // (I - A)^-1, A the strict lower part held in Tm
+            std::vector<double> row(i, 0.0);
+            for (size_t j = 0; j < i; ++j) {
+                double s = 0;
+                for (size_t m = j; m < i; ++m) s += Tm[i * C + m] * (m == j ? 1.0 : Tm[m * C + j]);
+                row[j] = s;
+            }
+            for (size_t j = 0; j < i; ++j) Tm[i * C + j] = row[j];
+        }
+        for (size_t i = 0; i < dim * dim; ++i) Sr[i] = r(S[i]);
+        for (size_t i = 0; i < n; ++i)
+            for (size_t m = 0; m < dim; ++m) {
+                ke[i * dim + m] = r(k(i, m) * std::exp(G[i]));
+                qe[i * dim + m] = r(q(i, m) * std::exp(G[i]));
+                kd[i * dim + m] = r(k(i, m) * std::exp(G[n - 1] - G[i]));
+            }
+        for (size_t i = 0; i < n; ++i) {
+            std::fill(W.begin() + i * dim, W.begin() + (i + 1) * dim, 0.0);
+            std::fill(U.begin() + i * dim, U.begin() + (i + 1) * dim, 0.0);
+            for (size_t j = 0; j <= i; ++j) {
+                const double tb = r(Tm[i * C + j] * bet[(c0 + j) * ds]);
+                for (size_t m = 0; m < dim; ++m) {
+                    W[i * dim + m] += tb * ke[j * dim + m];
+                    U[i * dim + m] += tb * r(V[(c0 + j) * vs + m]);
+                }
+            }
+            for (size_t m = 0; m < dim; ++m) {
+                const double w = r(W[i * dim + m]);
+                for (size_t jj = 0; jj < dim; ++jj) U[i * dim + jj] -= w * Sr[m * dim + jj];
+            }
+            for (size_t m = 0; m < dim; ++m) Ur[i * dim + m] = r(U[i * dim + m]);
+        }
+        for (size_t i = 0; i < n; ++i) {
+            for (size_t jj = 0; jj < dim; ++jj) {
+                double s = 0;
+                for (size_t m = 0; m < dim; ++m) s += qe[i * dim + m] * Sr[m * dim + jj];
+                for (size_t j = 0; j <= i; ++j) s += QK[i * C + j] * Ur[j * dim + jj];
+                o[jj] = static_cast<float>(s);
+            }
+            out(c0 + i, o.data());
+        }
+        const double gn = std::exp(G[n - 1]);
+        for (size_t m = 0; m < dim; ++m)
+            for (size_t jj = 0; jj < dim; ++jj) {
+                double s = gn * S[m * dim + jj];
+                for (size_t i = 0; i < n; ++i) s += kd[i * dim + m] * Ur[i * dim + jj];
+                S[m * dim + jj] = s;
+            }
+    }
+    for (size_t i = 0; i < dim * dim; ++i) Sh[i] = static_cast<float>(S[i]);
+}
+
 // One token's gated delta-rule update of one head's S, in place. `o`, when given, also gets
 // S^T q for the same token (the decayed-and-updated S, as the layer's output reads it); a
 // rollback replays the state and passes nullptr for it and for `qq`. The two inner loops
@@ -1023,6 +1112,18 @@ void deltanet_block(const DeltaGeom& g, const float* qkv, const float* z, const 
         std::vector<float> tv(dim), delta(dim), o(dim), on(dim);
         float* Sh = S + h * g.s_rows * dim;
         const size_t kh = g.key_head_tiled ? h % g.key_heads : h / (g.value_heads / g.key_heads);
+        if (dn_chunk_probe() && !tape && R > 0) {
+            delta_head_chunked(dim, R, dn_chunk_probe(), Sh, Kk.data() + kh * dim, key_w, Q.data() + kh * dim, key_w,
+                               V.data() + h * dim, vw, decay.data() + h, beta.data() + h, g.value_heads,
+                               [&](size_t t, float* ot) {
+                                   for (size_t j = 0; j < dim; ++j) ot[j] *= inv_sqrt;
+                                   rms_vec(ot, dim, nw, g.eps, on.data());
+                                   float* out = og + t * vw + h * dim;
+                                   const float* zz = z + t * vw + h * dim;
+                                   for (size_t j = 0; j < dim; ++j) out[j] = on[j] * silu(zz[j]);
+                               });
+            continue;
+        }
         if (have_avx512f() && dim % 16 == 0 && R > 0) {
             std::vector<float> tvn(dim);
             delta_head_avx512(dim, R, Sh, Kk.data() + kh * dim, key_w, Q.data() + kh * dim, key_w, V.data() + h * dim, vw,

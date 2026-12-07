@@ -1094,6 +1094,13 @@
         "src/open_qwen36/manifest.hpp": "70e60e3695280c1751b8a638349bf8bba25c4128a7bb84e67d1a9d8d5f0714e1",
         "src/open_qwen36/pools.cpp": "8413a06445c1bb1a88b65ec29f45ed1c163a49afe2eaec1150f1e7d6baa411c7"
       }
+    },
+    {
+      "id": "dn-chunk-probe",
+      "origin": "open-kernels: OPEN_DN_CHUNK_PROBE, a probe-only chunked (WY / UT) delta rule with bf16-rounded operands in deltanet_block, to gate an NPU port's arithmetic on the real model; off unless the variable is set",
+      "files": {
+        "src/open_qwen36/block_host.cpp": "fc77cce7d5cabb31abbd2468cc406c6e93e70974a290ecbb08fac1ca0968d132"
+      }
     }
   ]
 }
