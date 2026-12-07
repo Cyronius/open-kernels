@@ -211,10 +211,19 @@ def kvslice(spec: ModelSpec, acores: int, rb: int, qkv_bias: bool = False, windo
     return rb if on and acores > 1 and rb > 1 and not qkv_bias and not window else 0
 
 
+# Qwen3.5 4B / 9B (2026-12-07, Linux Strix Halo): per-core windows with the ax attention on 8 cores and the G5
+# joint-tree scorer (QWEN35_AX_ACORES8 / QWEN35_AX_G5, designs/layer_x/xlayer.py). 32 greedy tokens identical after
+# 300- and 2,100-token block prefills; synthetic 32,512-row decode 213 -> 134 ms (4B). QWEN35_AX_KVSLICE=0 restores it.
+QWEN35_AX_KVSLICE_MEASURED = ((2560, 9216, 16, 4, 256), (4096, 12288, 16, 4, 256))
+
+
 def qwen35_ax_kvslice(spec: ModelSpec, a: AttnKnobs, paired: bool = False) -> int:
     """Rows a per-core window element holds on the dense Qwen3.5 ax stream (designs/layer_x/ax.py), 0 for the broadcast.
-    One kv head a core (NH / KVH heads each), the four-row block route; QWEN35_AX_KVSLICE=1 opts in."""
-    if os.environ.get("QWEN35_AX_KVSLICE") != "1" or spec.family != "qwen35" or spec.num_experts or paired:
+    One kv head a core (NH / KVH heads each), the four-row block route; on by default for the measured shapes."""
+    shape = (spec.hidden, spec.intermediate, spec.num_heads, spec.num_kv_heads, spec.head_dim)
+    forced = os.environ.get("QWEN35_AX_KVSLICE")
+    on = forced == "1" if forced is not None else shape in QWEN35_AX_KVSLICE_MEASURED
+    if not on or spec.family != "qwen35" or spec.num_experts or paired:
         return 0
     return a.RB if a.RB > 1 and a.ACORES == spec.num_kv_heads and a.NHL == spec.num_heads // spec.num_kv_heads else 0
 
