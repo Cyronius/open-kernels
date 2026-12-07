@@ -103,3 +103,9 @@ dump showed the norm output as the absolute value of llama.cpp's). Fixed in `87a
 - Bonsai 2, "Write a Python function that returns the nth Fibonacci number.": 32/32 equal (`<think>` ...).
 - Bonsai 2.5, "The capital of France is": " Paris." then `<|im_end|>`, as llama.cpp (which stops there).
 - Decode 4.6-6.8 tok/s (148-216 ms a step) on a busy machine; llama.cpp CPU here: 3.35 tok/s decode.
+
+### Phlegm (open, 20:30)
+
+- chat_template.jinja written beside both models from the GGUF's tokenizer.chat_template.
+- Bridge built with Phlegm's own benchmarks/reference/build.py --reference-root ~/code/open-kernels-bonsai (/usr/bin/c++; the conda compiler fails to link libuuid) at ~/models/Ternary-Bonsai-2-27B-NPU2/bridge2.
+- phlegm run refuses it ("engine_tree_sha256 differs from this Phlegm build"): Phlegm itself must be rebuilt against this engine tree, from the worktree ~/code/phlegm-bonsai (detached at phlegm HEAD, open-kernels symlinked to this worktree) with its own CARGO_TARGET_DIR and the phlegm-cli/npu feature. Not done: the shared build slot was held past 20:45.
