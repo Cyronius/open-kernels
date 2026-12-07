@@ -211,6 +211,14 @@ def kvslice(spec: ModelSpec, acores: int, rb: int, qkv_bias: bool = False, windo
     return rb if on and acores > 1 and rb > 1 and not qkv_bias and not window else 0
 
 
+def qwen35_ax_kvslice(spec: ModelSpec, a: AttnKnobs, paired: bool = False) -> int:
+    """Rows a per-core window element holds on the dense Qwen3.5 ax stream (designs/layer_x/ax.py), 0 for the broadcast.
+    One kv head a core (NH / KVH heads each), the four-row block route; QWEN35_AX_KVSLICE=1 opts in."""
+    if os.environ.get("QWEN35_AX_KVSLICE") != "1" or spec.family != "qwen35" or spec.num_experts or paired:
+        return 0
+    return a.RB if a.RB > 1 and a.ACORES == spec.num_kv_heads and a.NHL == spec.num_heads // spec.num_kv_heads else 0
+
+
 # The L-row pass (designs/dxl) joins by its own measurement: ROWS PASS and Uno identical on its kernels.
 DXL_KVSLICE_MEASURED: tuple[str, ...] = ("granite",)
 

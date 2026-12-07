@@ -391,7 +391,8 @@ def probe_env() -> dict[str, str]:
     function of the spec, which the key already hashes."""
     e = dict(_attn_probe_env())
     for k in ("OPEN_LAYER_ONE_CTX", "OPEN_LAYER_TAIL", "OPEN_LAYER_VERIFY", "QWEN35_GGUF_BLOCK", "QWEN35_GGUF_FLASH",
-              "QWEN35_GGUF_FLASH_MAX_CTX", "QWEN35_GGUF_BF16", "QWEN35_GGUF_VERIFY", "QWEN35_GGUF_AX_BLOCK4"):
+              "QWEN35_GGUF_FLASH_MAX_CTX", "QWEN35_GGUF_BF16", "QWEN35_GGUF_VERIFY", "QWEN35_GGUF_AX_BLOCK4",
+              "QWEN35_AX_KVSLICE", "QWEN35_AX_G5"):
         if os.environ.get(k) is not None:
             e[k] = os.environ[k]
     return e
@@ -452,6 +453,9 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
             # attn.h ATTN_BLOCK_WIN (dux.py): the host streams the window as whole blocks of RB
             # rows, padded past `pos`; a kernel and a driver that disagree deadlock the fifo
             out["kernels"]["ax"]["rb_win"] = A.RB
+        elif A.KVSLICE:
+            # per-core window fills padded to whole elements (OPEN-ATTN-KVSLICE); the new row is its own block
+            out["kernels"]["ax"]["kvslice"] = A.KVSLICE
         elif A.BLOCK:
             # attn.h ATTN_BLOCK_ONLY: pad the cached window before the new row.
             out["kernels"]["ax"]["rb"] = A.RB
