@@ -23,9 +23,9 @@ The model cards give native capacities of 32,768 and 262,144 tokens respectively
 | Profiled prefill and decode | Live 4K profile and grouped NPU curve through 32K. Vulkan decode 2.16× faster at 32K | Live 4K profile and matched release curve through 32K. Four-row candidate cuts the synthetic NPU step by 18.7% at 32K | Live 4K profile and matched release curve through 32K. Four-row candidate cuts the synthetic NPU step by 34.7% at 32K | Live 4K profile and matched release curve through 32K. Four-row candidate cuts the synthetic NPU step by 31.0% at 32K |
 | Native context through serving | Rebuilt grouped default serves at 32,768 and reproduces all three codes from 32,704 uncached prompt tokens | Corrected bundle serves 262,144 and recalls all three codes from 262,112 prompt tokens | Corrected bundle serves 262,144 and recalls all three codes from 262,112 prompt tokens | Rebuilt four-row bundle with MTP configured serves at 262,144 and reproduces all three codes from 262,112 uncached prompt tokens |
 | Device coverage and host costs | Prefill host stages and decode overhead measured | Prefill host stages, decode overhead and host vision cost measured | Prefill host stages, decode overhead and host vision cost measured | Prefill host stages, decode overhead and host vision cost measured |
-| Speculative decoding | Four-row lookup passes Phlegm parity, 0.93–1.47× on sliced KV; opt-in | Both-order MTP parity passes, 0.96–1.14×; opt-in | Both-order MTP parity passes, 0.97–1.10×; opt-in | Both-order MTP parity passes, 1.17–1.31×; enable MTP |
+| Speculative decoding | Four-row lookup passes Phlegm parity, 0.93–1.47× on sliced KV; opt-in | Both-order MTP parity passes, 0.96–1.14×; opt-in | **Prompt lookup is the default drafter** (user decision 2026-12-06). Linux: lookup output equals plain decode on four CLI and two HTTP prompts; HTTP 0.97–1.43× (noisy, one order). MTP stays opt-in (0.97–1.10×) | **Prompt lookup is the default drafter** (user decision 2026-12-06). Linux: lookup output equals plain decode on four CLI and two HTTP prompts; HTTP 1.05–1.07× (one order). MTP stays an opt-in (1.17–1.31× on Windows) |
 | GGUF pack, numerical and quality gates | Same-GGUF wider check +0.60% fresh and −0.61% cached PPL | −0.13% fresh and −1.42% cached | −0.81% fresh and +3.39% cached against CPU, with exact NPU split parity over 128 positions | +0.46% fresh and −0.73% cached |
-| Phlegm run, serve and bench | Rebuilt grouped default passes short run, HTTP serve and tagged v0.1.0 benchmark validation at 512–4,096 | Short run and HTTP serve pass, tagged v0.1.0 benchmark validated at 512–4,096 | Short run and HTTP serve pass on the corrected bundle. Tagged v0.1.0 benchmark also validates the rebuilt four-row bundle at 512–4,096 | Short run and HTTP serve pass, tagged v0.1.0 benchmark validated at 512–4,096 |
+| Phlegm run, serve and bench | Rebuilt grouped default passes short run, HTTP serve and tagged v0.1.0 benchmark validation at 512–4,096 | Short run and HTTP serve pass, tagged v0.1.0 benchmark validated at 512–4,096 | Short run and HTTP serve pass on the corrected bundle. Tagged v0.1.0 benchmark also validates the rebuilt four-row bundle at 512–4,096. Linux Strix Halo (2026-12-06, development build): run, serve, reasoning, tool round trip; bench 237–245 tok/s prefill, 6.8–8.1 tok/s decode | Short run and HTTP serve pass, tagged v0.1.0 benchmark validated at 512–4,096. Linux Strix Halo (2026-12-06, development build): run, serve, reasoning, tool round trip; bench 130–163 tok/s prefill, 5.1–5.7 tok/s decode |
 | Model features in Phlegm | Reasoning and tool round trip pass | Reasoning, tool round trip, PNG/JPEG/WebP and timestamped video pass | Reasoning, tool round trip, PNG/JPEG/WebP and timestamped video pass | Reasoning, tool round trip, PNG/JPEG/WebP and timestamped video pass |
 
 The Qwen3 and Qwen3.5 family results in [spec.md](../spec.md) establish earlier NPU
@@ -2220,6 +2220,52 @@ so this is a generation check. The stdout, frame timestamps and clips are
 under `video-cpu-reference/`. The llama.cpp build was
 `npurun-v0.1.0-1-g676bf85-dirty`, binary SHA-256
 `89e01665dca5e0679323269b279107bef33e9275cabd073000421960fc6869d0`.
+
+## Linux Strix Halo, Qwen3.5-4B and 9B (2026-12-06)
+
+Ryzen AI MAX+ 395, Linux 7.2.15-4 (Omarchy), in-tree `amdxdna`, NPU power mode
+`default`, toolchain `phlegm/target/npu-dev/env.sh` (mlir-aie 1.4.2, Peano
+`21.0.0.2026080301+c9c5ecb7`). The machine was shared with other agent sessions
+throughout, so every timing is NOISY. Development build: Phlegm `af88614` with this
+branch as its engine tree; bridge built by Phlegm's `build.py`.
+
+Bundles were exported on Linux from the pinned Unsloth Q4_K_S GGUFs with
+`QWEN35_GGUF_BLOCK=1 QWEN35_GGUF_FLASH=1 QWEN35_GGUF_FLASH_MAX_CTX=262144
+QWEN35_GGUF_BF16=1 QWEN35_GGUF_VERIFY=1 QWEN35_GGUF_AX_BLOCK4=1
+OPEN_KERNELS_FORCE_Q4_1=1` (four-row AX and verifier, flash tiers to 262,144). The
+merge of main broke a brace in `gguf_pack_test.cpp`; after the fix the native
+`GGUF-PACK` test passes on Linux.
+
+| Check | Qwen3.5-4B | Qwen3.5-9B |
+|---|---|---|
+| `phlegm run` | "Berlin" | coherent code and list answers |
+| `phlegm serve` reasoning | reasoning_content streamed | reasoning_content streamed |
+| `phlegm serve` tool round trip | `get_weather` call, then a correct answer from the tool result | same |
+| Lookup parity, CLI (two prompts, 128 tokens) | identical to plain decode | identical |
+| Lookup parity and timing, HTTP (warm server, 256-token cap, one order) | identical content; code 21.7 s to 17.1–22.3 s, chat 16.9 s to 11.8–17.4 s | identical content; code 35.6 s to 33.9 s (1.05×), chat 24.0 s to 22.4–22.6 s (1.07×) |
+| `phlegm bench --development` (1 warmup, 1 run, 512 / 1K / 2K / 4K) | prefill 236.9 / 231.3 / 244.9 / 244.6, decode 8.11 / 6.98 / 6.83 / 6.76 tok/s | prefill 151.5 / 156.4 / 163.4 / 130.0, decode 5.66 / 5.56 / 5.39 / 5.06 tok/s |
+| 32K needle, `phlegm serve` (32,597 prompt tokens, key at 50% depth) | `ZIRCON-4821` exact; prefill 153 s (212 tok/s) | `ZIRCON-4821` exact; prefill 302 s (108 tok/s) |
+| Decode at 32K depth (129 tokens after a cached 32,512-token prefix) | 50.1 s, about 385 ms a token | not measured |
+
+**Near optimal.** At short context 4B reads about 2.86 GB a token (32 layer pools of
+68.2 MB and the 677 MB Q8 head) in 148 ms at 4K, 19.3 GB/s; 9B reads about 5.27 GB in
+198 ms, about 27 GB/s by pool size (pools include padding, so this overstates the real
+bytes). Inkling 2 decode on this machine and power mode streams at 21 GB/s, so
+short-context decode sits at the measured DMA rate. At 32K, 4B adds about 1.07 GB of
+BF16 K/V a token (8 full-attention layers, 4 KV heads of 256); a 21 GB/s floor would be
+about 187 ms and the measured step is about 385 ms, roughly 2.1× the floor. What is
+left: decode attention at depth (the same gap the Windows Vulkan comparison found), and
+NPU power mode `performance`, which needs the machine's owner.
+
+**Drafter.** Prompt lookup is the default drafter for 4B and 9B (user decision,
+2026-12-06; at these sizes it costs no resident memory, unlike MemDraft). Phlegm still
+ships speculation off for every registry entry; the Phlegm registry entries for
+Qwen3.5-4B/9B, with `speculative: lookup`, are Phlegm-side work.
+
+Skipped today: 262K recall on the Linux bundles (Windows evidence stands), the 9B
+decode at 32K, the 9B full-model peak memory, both-order timing pairs, image and video
+checks on Linux. Evidence: `~/models/qwen35-npu/` (bench JSON, serve and timing
+captures, depth summaries).
 
 ## Validation order
 
