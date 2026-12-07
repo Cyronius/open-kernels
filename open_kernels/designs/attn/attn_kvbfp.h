@@ -7,12 +7,23 @@
 #if !ATTN_KVS || !(ATTN_KVS == 1 || (ATTN_KVB_ALIGN && ATTN_KVS == ATTN_KVH)) || ATTN_RB != 8
 #error "attn_kvbfp.h: a window element is one 8-row block of one kv head, or of every kv head (ATTN_KVB_ALIGN), ATTN_RB 8"
 #endif
-static_assert(kNHL <= 8 && kNH % kKVH == 0 && (kNH / kKVH) % kNHL == 0, "attn_kvbfp.h: a core's heads share one kv head");
+#ifndef ATTN_KVB_SPLIT
+#define ATTN_KVB_SPLIT 0
+#endif
+// ATTN_KVB_SPLIT n: each of n cores scores every head (the 8x8 multiply's rows) on every n-th block; the partial
+// states are merged core to core and core 0 writes every head. Without it a core scores only its own heads.
+#if ATTN_KVB_SPLIT
+static_assert(kKVH == 1 && kNH <= 8, "attn_kvbfp.h ATTN_KVB_SPLIT: one kv head, at most 8 heads");
+static constexpr unsigned kBH = kNH;
+#else
+static constexpr unsigned kBH = kNHL;
+#endif
+static_assert(kBH <= 8 && kNH % kKVH == 0 && (kNH / kKVH) % kBH == 0, "attn_kvbfp.h: a core's heads share one kv head");
 
 static constexpr unsigned kBC = kHD / 8;            // 8-dim chunks of a row
 static constexpr unsigned kRec = 2 * kHD + 16;      // record bytes, one kv head
 static constexpr unsigned kRegion = 8 * (kHD + 8);  // block bytes of K (or V): kBC + 1 chunks of 64
-static constexpr unsigned kOL = 8 * kNHL;           // oacc floats a chunk: [local head][8 dims]
+static constexpr unsigned kOL = 8 * kBH;            // oacc floats a chunk: [local head][8 dims]
 static constexpr unsigned kQT = kBC * 72;           // q tiles: kBC x 64 mantissas, then kBC x 8 exponents
 static constexpr float kLog2e = 1.4426950408889634f;
 static constexpr int32_t kMInit = -16384;           // the running max before the first block (log2 domain)
@@ -115,8 +126,8 @@ static inline void kvb_q_impl(const float *__restrict qe, const bfloat16 *__rest
   alignas(64) int8_t mt[kHD];
   const bfloat16 sh = (bfloat16)(kScale * kLog2e), sl = (bfloat16)(kScale * kLog2e - (float)sh);
   for (unsigned i = 0; i < kHPE; ++i) {
-    const int r = (int)(e * kHPE + i) - h0;          // this head's row in the tiles
-    if (r < 0 || r >= (int)kNHL) continue;
+    const int r = (int)(e * kHPE + i) - (ATTN_KVB_SPLIT ? 0 : h0);   // this head's row in the tiles
+    if (r < 0 || r >= (int)kBH) continue;
     norm_rope(qe + i * kHD, qn, cs, t);
     for (unsigned j = 0; j < kHD; j += 32)
       aie::store_v(row + j, mac_vs<32>(aie::zeros<accfloat, 32>(), aie::load_v<32>(t + j), sh, sl).template to_vector<bfloat16>());
@@ -128,7 +139,7 @@ static inline void kvb_q_impl(const float *__restrict qe, const bfloat16 *__rest
   }
 }
 
-// ---- the scorer state: oacc [kBC][kNHL][8] f32; ml = [row max int32 x 16 | l f32 x 16]
+// ---- the scorer state: oacc [kBC][kBH][8] f32; ml = [row max int32 x 16 | l f32 x 16]
 static inline void kvb_init_impl(float *__restrict oacc, float *__restrict ml) {
   aie::set_rounding(aie::rounding_mode::conv_even);
   for (unsigned j = 0; j < kBC * kOL; j += 16) aie::store_v(oacc + j, aie::zeros<float, 16>());
@@ -323,3 +334,66 @@ static inline void kvb_put(uint8_t *__restrict e, const uint8_t *__restrict rec,
       d[1] = s[1];
     }
 }
+
+#if ATTN_KVB_SPLIT
+// does this core score the walk's next block? (pb[7] counts the blocks, attn_bfpm resets it)
+static inline bool kvb_mine(int32_t *pb, int core) { return (unsigned)(pb[7]++) % ATTN_KVB_SPLIT == (unsigned)core; }
+
+// the merge element: [ml x 32 | oacc floats kMG]; a core's state goes over in kBC * kOL / kMG pieces
+static constexpr unsigned kMG = 512;
+static constexpr unsigned kMGN = kBC * kOL / kMG;
+static_assert(kBC * kOL % kMG == 0, "attn_kvbfp.h: whole merge pieces");
+
+static inline void kvb_send_impl(float *__restrict e, const float *__restrict oacc, const float *__restrict ml, int k) {
+  aie::store_v(e, aie::load_v<16>(ml));
+  aie::store_v(e + 16, aie::load_v<16>(ml + 16));
+  for (unsigned j = 0; j < kMG; j += 16) aie::store_v(e + 32 + j, aie::load_v<16>(oacc + k * kMG + j));
+}
+
+// 2^d for integer d <= 0 per lane, as f32 (0 below 2^-126)
+static inline aie::vector<float, 16> kvb_pow2(const aie::vector<int32, 16> &d) {
+  return aie::upshift(aie::max(aie::add(d, (int32)127), (int32)0), 23).cast_to<float>();
+}
+
+// oacc, ml <- the merge of this core's state and the sender's (piece k of it); ml changes with the last piece
+static inline void kvb_merge_impl(const float *__restrict e, float *__restrict oacc, float *__restrict ml, int k) {
+  aie::set_rounding(aie::rounding_mode::conv_even);
+  const aie::vector<int32, 16> ma = aie::load_v<16>((const int32_t *)ml), mb = aie::load_v<16>((const int32_t *)e);
+  const aie::vector<int32, 16> m = aie::max(ma, mb);
+  const aie::vector<float, 16> fa = kvb_pow2(aie::sub(ma, m)), fb = kvb_pow2(aie::sub(mb, m));
+  // factors per oacc lane: [head][8 dims] over kOL lanes
+  alignas(64) float fal[kOL], fbl[kOL];
+  for (unsigned h = 0; h < kBH; ++h) {
+    aie::store_v(fal + 8 * h, aie::broadcast<float, 8>(fa[h]));
+    aie::store_v(fbl + 8 * h, aie::broadcast<float, 8>(fb[h]));
+  }
+  for (unsigned j = 0; j < kMG; j += kOL)
+    for (unsigned i = 0; i < kOL; i += 16) {
+      float *o = oacc + k * kMG + j + i;
+      aie::store_v(o, faddN<16>(fmulN<16>(aie::load_v<16>(o), aie::load_v<16>(fal + i)),
+                                fmulN<16>(aie::load_v<16>(e + 32 + j + i), aie::load_v<16>(fbl + i))));
+    }
+  if (k == (int)kMGN - 1) {
+    const aie::vector<float, 16> l = faddN<16>(fmulN<16>(aie::load_v<16>(ml + 16), fa), fmulN<16>(aie::load_v<16>(e + 16), fb));
+    aie::store_v((int32_t *)ml, m);
+    aie::store_v(ml + 16, l);
+  }
+}
+
+// out = oacc / l for every head, bf16 [head][HD]
+static inline void kvb_fin_all_impl(const float *__restrict oacc, const float *__restrict ml, bfloat16 *__restrict og) {
+  aie::set_rounding(aie::rounding_mode::conv_even);
+  const aie::vector<float, 16> l = aie::max(aie::load_v<16>(ml + 16), aie::broadcast<float, 16>(1e-30f));
+  const aie::vector<float, 16> inv = vrecipN<16>(l);
+  for (unsigned h = 0; h < kBH; ++h) {
+    const aie::vector<float, 16> f = aie::broadcast<float, 16>(inv[h]);
+    for (unsigned c = 0; c < kBC; c += 2) {
+      const aie::vector<float, 16> x = aie::concat(aie::load_v<8>(oacc + c * kOL + 8 * h),
+                                                   aie::load_v<8>(oacc + (c + 1) * kOL + 8 * h));
+      aie::accum<accfloat, 16> y;
+      y.from_vector(fmulN<16>(x, f));
+      aie::store_v(og + h * kHD + c * 8, y.to_vector<bfloat16>());
+    }
+  }
+}
+#endif

@@ -71,6 +71,8 @@ def attn_flags(G, probe_env) -> list[str]:
             f.append("-DATTN_INTFP=1")
         if G.KVBFP and G.KV_SHARED:                            # attn_bfpt.cc: no record of its own
             f.append("-DATTN_KVBFP_SHARED=1")
+        if G.KVB_SPLIT:
+            f.append(f"-DATTN_KVB_SPLIT={G.ACORES}")
         if os.environ.get("G4E_G5", "1") == "1" and not G.KVBFP:   # the G5 block scorer (attn.h), its rows unrolled by 4
             f += ["-DATTN_G5=1", "-DATTN_T8_UNROLL=4", "-DATTN_KVH_MUL=1"]
             # bf16 q and p (attn.h ATTN_HI_ONLY): 93 -> 77 ms on E2B at 32K, the same tokens; G4E_HI=0 gives f32 back
@@ -258,6 +260,15 @@ class Attn:
             self.u8_recb = np.ndarray[(-(-G.KVH * self.REC // 64) * 64,), np.dtype[np.uint8]]
             self.fq = np.ndarray[(HD // 8 * 72,), np.dtype[np.uint8]]
             self.fml = np.ndarray[(32,), np.dtype[np.float32]]
+        # KVB_SPLIT: every core scores all heads on every ACORES-th block; the states merge core c+1 -> c in
+        # pieces of 512 floats (attn_kvbfp.h kMG) and core 0 writes every head's og
+        self.SPLIT = bool(G.KVB_SPLIT)
+        if self.SPLIT:
+            assert self.BFP and G.KVH == 1 and G.ACORES > 1, "dxkit KVB_SPLIT: the 8-bit cache at one kv head"
+            self.foacc = np.ndarray[(G.NH * HD,), np.dtype[np.float32]]
+            self.mg_ty = np.ndarray[(32 + 512,), np.dtype[np.float32]]
+            self.MGN = G.NH * HD // 512
+            self.og_all = np.ndarray[(G.NH * HD,), np.dtype[bfloat16]]
 
     def kernels(self):
         if self.BFP:
@@ -300,6 +311,9 @@ class Attn:
                                     compile_flags=self.flags, **kw)
         pz = [u8_a] if self.NPTAB > 1 else []
         self.f_meta = ef("attn_bfpm", [u8_a, u8_a] + pz + [bhd, bhd, fcs, pb_ty])
+        if self.SPLIT:
+            self.f_snd = ef("attn_bfps", [self.mg_ty, foacc, fml, i32])
+            self.f_mrg = ef("attn_bfpg", [self.mg_ty, foacc, fml, i32])
         # q and k take the core's oacc as scratch: it is free until init, and L1 has no room for more (E4B)
         self.f_q = ef("attn_bfpq", [u8_a, bhd, fcs, fq, foacc, i32, i32])
         self.f_k = None if self.SHARED else ef("attn_bfpk", [u8_a, bhd, fcs, foacc, rec, i32])
@@ -308,7 +322,7 @@ class Attn:
         self.f_stepb = ef("attn_bfpw", [self.u8_w, fq, foacc, fml, pb_ty, i32])
         self.f_step = ef("attn_bfpt", [self.u8_w] + ([] if self.SHARED else [rec]) + [fq, foacc, fml, pb_ty, i32])
         self.f_stepn = None
-        self.f_fin = ef("attn_bfpf", [foacc, fml, og_ty, i32])
+        self.f_fin = ef("attn_bfpo", [foacc, fml, self.og_all]) if self.SPLIT else ef("attn_bfpf", [foacc, fml, og_ty, i32])
 
     def fifos(self, join=False, join_tile=None):
         """`join`: the cores' og elements are gathered in a memory tile and drained as one (gx.py, whose
@@ -327,7 +341,12 @@ class Attn:
         # a KVSLICE core's two 8 KB window elements leave no room for a second row buffer (E4B, one stream a kind)
         self.of_aout = None if self.SHARED else ObjectFifo(self.u8_rec if self.BFP else self.brow, name=f"aout{s}",
                                                            depth=1 if self.KVSL else 2)
-        if join:
+        if self.SPLIT:
+            assert join, "dxkit KVB_SPLIT: core 0 drains the joined og element itself"
+            self.of_ogj = ObjectFifo(self.og_all, name=f"og{s}", depth=1)
+            self.of_og = None
+            self.of_mg = [ObjectFifo(self.mg_ty, name=f"mg{c}{s}", depth=2) for c in range(self.ACORES - 1)]
+        elif join:
             assert self.N_OG == 1, "dxkit: a joined og drain takes one element per core"
             jt = np.ndarray[(self.ACORES * self.OGH * G.HD,), np.dtype[bfloat16]]
             self.of_ogj = ObjectFifo(jt, name=f"og{s}", depth=2)
@@ -506,6 +525,79 @@ class Attn:
             return body
         return attn_body, make_attn_body
 
+    def _split_body(self, c):
+        """KVB_SPLIT core c: fn_args are ain, kw, [aout], [og], [merge in], [merge out], the buffers, the kernels."""
+        G, SHARED, NPTAB, CSE, REC, PP, A, MGN = self.G, self.SHARED, self.NPTAB, self.CSE, self.REC, self.PP, self.ACORES, self.MGN
+        own, first, last = not SHARED, c == 0, c == A - 1
+
+        def body(*a):
+            a = list(a)
+            ain, kw = a.pop(0), a.pop(0)
+            aout = a.pop(0) if first and own else None
+            ogout = a.pop(0) if first else None
+            mgin = a.pop(0) if not last else None
+            mgout = a.pop(0) if not first else None
+            qn, kn, cs, qs = a.pop(0), a.pop(0), a.pop(0), a.pop(0)
+            rec = a.pop(0) if own else None
+            oacc, ml, pb = a.pop(0), a.pop(0), a.pop(0)
+            f_meta, f_q = a.pop(0), a.pop(0)
+            f_k, f_v = (a.pop(0), a.pop(0)) if own else (None, None)
+            f_init, f_step, f_stepb = a.pop(0), a.pop(0), a.pop(0)
+            f_fin = a.pop(0) if first else None
+            f_mrg = a.pop(0) if not last else None
+            f_snd = a.pop(0) if not first else None
+            e = ain.acquire(1 + NPTAB)
+            if NPTAB > 1:
+                f_meta(e[0], e[1], e[1 + CSE], qn, kn, cs, pb)
+            else:
+                f_meta(e[0], e[1], qn, kn, cs, pb)
+            ain.release(1 + NPTAB)
+            for h in range_(G.Q_AIN_ELEMS):
+                e = ain.acquire(1)
+                f_q(e, qn, cs, qs, oacc, h, 0)
+                ain.release(1)
+            if own:
+                for h in range_(G.K_AIN_ELEMS):
+                    e = ain.acquire(1)
+                    f_k(e, kn, cs, oacc, rec, h)
+                    ain.release(1)
+                for h in range_(G.K_AIN_ELEMS):
+                    e = ain.acquire(1)
+                    f_v(e, rec, h)
+                    ain.release(1)
+            if aout is not None:
+                o = aout.acquire(1)
+                for r in range(2):
+                    for j in range_(G.HD + 8):
+                        o[r * 8 * PP + j] = rec[r * (G.HD + 8) + j]
+                aout.release(1)
+            f_init(oacc, ml)
+            for _ in range_(pb[4]):
+                e = kw.acquire(1)
+                f_stepb(e, qs, oacc, ml, pb, c)
+                kw.release(1)
+            e = kw.acquire(1)
+            if own:
+                f_step(e, rec, qs, oacc, ml, pb, c)
+            else:
+                f_step(e, qs, oacc, ml, pb, c)
+            kw.release(1)
+            if mgin is not None:
+                for k in range_(MGN):
+                    e = mgin.acquire(1)
+                    f_mrg(e, oacc, ml, k)
+                    mgin.release(1)
+            if mgout is not None:
+                for k in range_(MGN):
+                    e = mgout.acquire(1)
+                    f_snd(e, oacc, ml, k)
+                    mgout.release(1)
+            if ogout is not None:
+                o = ogout.acquire(1)
+                f_fin(oacc, ml, o)
+                ogout.release(1)
+        return body
+
     def _bodies(self):
         """(core 0's body, make_body(c) for the rest). One shape of worker body per combination of
         knobs, not one with defaulted arguments: a family that does not block, or has no bias, must
@@ -609,6 +701,24 @@ class Attn:
                     Buffer(brow, name=f"vout{n}"), Buffer(foacc, name=f"oacc{n}"), Buffer(fml, name=f"ml{n}"),
                     Buffer(pb_ty, name=f"pb{n}")]
 
+        if self.SPLIT:
+            for c in range(ACORES):
+                n = s if c == 0 else f"{c}{s}"
+                own = not self.SHARED
+                fa = [self.of_ain.cons()] + kwc(c)
+                fa += [self.of_aout.prod()] if c == 0 and own else []
+                fa += [self.of_ogj.prod()] if c == 0 else []
+                fa += [self.of_mg[c].cons()] if c < ACORES - 1 else []
+                fa += [self.of_mg[c - 1].prod()] if c > 0 else []
+                fa += [Buffer(bhd, name=f"qn{n}"), Buffer(bhd, name=f"kn{n}"), Buffer(fcs, name=f"cs{n}"), Buffer(fq, name=f"qs{n}")]
+                fa += [Buffer(self.u8_recb, name=f"rec{n}")] if own else []
+                fa += [Buffer(foacc, name=f"oacc{n}"), Buffer(fml, name=f"ml{n}"), Buffer(pb_ty, name=f"pb{n}")]
+                fa += [self.f_meta, self.f_q] + ([self.f_k, self.f_v] if own else []) + [self.f_init, self.f_step, self.f_stepb]
+                fa += [self.f_fin] if c == 0 else []
+                fa += [self.f_mrg] if c < ACORES - 1 else []
+                fa += [self.f_snd] if c > 0 else []
+                ws.append(Worker(self._split_body(c), fn_args=fa, tile=tiles[c], stack_size=0x1000))
+            return ws
         if self.BFP:
             def bbufs(c):
                 n = s if c == 0 else f"{c}{s}"

@@ -6,5 +6,6 @@ void attn_bfpm(const uint8_t *__restrict m0, const uint8_t *__restrict m1 ATTN_P
   attn_meta_impl(m0, m1 ATTN_PTAB2_ARG, qn, kn, cs, pb);
   pb[4] = (int32_t)((uint32_t)pb[0] >> 3);
   pb[6] = 1;
+  pb[7] = 0;
 }
 }

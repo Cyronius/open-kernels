@@ -97,6 +97,16 @@ def kind_bfp(spec: ModelSpec, kind: str) -> bool:
     return G.KVH == 1 or kv_share(spec, kind) == G.KVH
 
 
+def kvb_split() -> bool:
+    """G4E_KVB_SPLIT=1: an 8-bit global kind at one kv head splits its blocks over its cores, not its heads
+    (attn_kvbfp.h ATTN_KVB_SPLIT). Off by default: one window stream bounds the walk either way (E2B 32K 60 ms)."""
+    return kvbfp() and os.environ.get("G4E_KVB_SPLIT", "0") == "1"
+
+
+def kind_split(spec: ModelSpec, kind: str) -> int:
+    return int(kvb_split() and kind_bfp(spec, kind) and geometry(sub_spec(spec, kind)).KVH == 1)
+
+
 def kind_rb(spec: ModelSpec, kind: str) -> int:
     """global_rb() on the global kinds at one kv head (E2B). At two (E4B) 4-row blocks overflow the attention cores'
     data memory, on the broadcast walk and the KVSLICE one alike, so they keep 2."""
@@ -162,6 +172,8 @@ def probe_env() -> dict[str, str]:
         e["G4E_KVPAIR"] = "0"
     if kvbfp():
         e["G4E_KVBFP"] = "1"
+    if kvb_split():
+        e["G4E_KVB_SPLIT"] = "1"
     if os.environ.get("G4E_HI", "1") != "1":
         e["G4E_HI"] = "0"
     return e
@@ -244,7 +256,7 @@ def image_geometry(spec: ModelSpec, kind: str, max_ctx: int = 4096):
     s = sub_spec(spec, kind)
     L, G = kind_layout(spec, kind, max_ctx), geometry(s)
     n = image_cores(spec)
-    return L, replace(G, KVBFP=int(kind_bfp(spec, kind)), N_CORES=n, Q_PC=G.QW // D.BAND_ROWS // n, KV_PC=G.KVW // D.BAND_ROWS // n,
+    return L, replace(G, KVBFP=int(kind_bfp(spec, kind)), KVB_SPLIT=kind_split(spec, kind), N_CORES=n, Q_PC=G.QW // D.BAND_ROWS // n, KV_PC=G.KVW // D.BAND_ROWS // n,
                       O_PC=G.HID // D.BAND_ROWS // n, UP_PC=G.FF // D.BAND_ROWS // n, DOWN_PC=G.HID // D.BAND_ROWS // n,
                       RB=kind_rb(spec, kind), KVSLICE=kvslice(spec, kind), KVSHARE=kv_share(spec, kind))
 
@@ -563,7 +575,7 @@ def builds(spec: ModelSpec) -> dict[str, dict]:
     n = D.cores_for(spec)
     tag = (("gxp_" if ple_on_npu() else "gx_") + ("q40_" if wq(spec) == "q4_0" else "")
            + ("kvs_" if kvslice(spec, DENSE) else "") + (f"grb{global_rb()}_" if global_rb() != 4 else "")
-           + ("nog5_" if not g5() else "") + ("nokvp_" if not kv_pair() else "") + ("bfp_" if kvbfp() else ""))
+           + ("nog5_" if not g5() else "") + ("nokvp_" if not kv_pair() else "") + (("bfps_" if kvb_split() else "bfp_") if kvbfp() else ""))
     b = {f"dx_{PART[k]}": {"design": "dense/gx.py",
                            "build_dir": f"dense/build_gemma4e_h{spec.hidden}_{tag}{PART[k]}",
                            "env": {"G4_PART": PART[k], "G4_WRING": str(weight_ring())}} for k in kinds(spec)}

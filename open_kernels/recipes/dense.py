@@ -111,6 +111,7 @@ class DenseGeometry:
     PTAB_CS_OFF: int = 512                                          # where cos / sin sit in the position record
     KV_SHARED: bool = False                                         # E-series: no k / v, attend over another layer's cache
     KVBFP: int = 0                                                  # E-series: the 8-bit global cache (designs/attn/kvbfp.py)
+    KVB_SPLIT: int = 0                                              # KVBFP at one kv head: cores split the blocks, not the heads
 
 
 @dataclass(frozen=True)

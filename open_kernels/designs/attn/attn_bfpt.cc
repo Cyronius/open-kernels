@@ -5,10 +5,18 @@ extern "C" {
 #if ATTN_KVBFP_SHARED
 void attn_bfpt(uint8_t *__restrict e, const uint8_t *__restrict qa, float *__restrict oacc, float *__restrict ml,
                int32_t *__restrict pb, int h0) {
+#if ATTN_KVB_SPLIT
+  if (!kvb_mine(pb, h0)) return;
+  h0 = 0;
+#endif
   e += kvb_eoff(h0);
 #else
 void attn_bfpt(uint8_t *__restrict e, const uint8_t *__restrict rec, const uint8_t *__restrict qa, float *__restrict oacc,
                float *__restrict ml, int32_t *__restrict pb, int h0) {
+#if ATTN_KVB_SPLIT
+  if (!kvb_mine(pb, h0)) return;
+  h0 = 0;
+#endif
   e += kvb_eoff(h0);
   kvb_put(e, rec + attn_kvh((unsigned)h0) * kRec, (unsigned)pb[0] & 7u);
 #endif
