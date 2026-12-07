@@ -117,7 +117,7 @@ PackOp parse_op(const json& j, const std::string& where) {
         p.op == "transpose" || p.op == "transpose_banked" || p.op == "gx_q8" || p.op == "gx_down" ||
         p.op == "gx_down_mx4" || p.op == "gx_lmhead" || p.op == "gp_bfp16" ||
         p.op == "q35_mat" || p.op == "q35_q8" || p.op == "q35_bf16" || p.op == "q35_lmhead" || p.op == "q35_lmhead6" || p.op == "q35_t" ||
-        p.op == "q35_vec" || p.op == "q35_conv" || p.op == "q35_t2") {
+        p.op == "q35_vec" || p.op == "q35_conv" || p.op == "q35_t2" || p.op == "t2_perm") {
         if (p.tensor.empty()) fail(where, p.op + " without a tensor");
     } else if (p.op == "expert_stripes" || p.op == "expert_stripes_gguf" || p.op == "q35_stripes" || p.op == "gx_ug" || p.op == "gx_ug_mx4") {
         if (p.up.empty() || p.gate.empty()) fail(where, p.op + " without up / gate");
@@ -142,7 +142,7 @@ PackOp parse_op(const json& j, const std::string& where) {
     else if (p.op == "lmhead_q8") need_all({{"chunk_bytes", p.chunk_bytes}, {"in_dim", p.in_dim}});
     else if (p.op == "conv_transpose") need_all({{"taps", p.taps}, {"groups", p.groups}, {"width", p.width}});
     else if (p.op == "q35_mat" || p.op == "q35_q8" || p.op == "q35_bf16") need_all({{"nch", p.nch}, {"in_dim", p.in_dim}});
-    else if (p.op == "q35_t2") need_all({{"nch", p.nch}, {"in_dim", p.in_dim}, {"chunk_bytes", p.chunk_bytes}});
+    else if (p.op == "q35_t2" || p.op == "t2_perm") need_all({{"nch", p.nch}, {"in_dim", p.in_dim}, {"chunk_bytes", p.chunk_bytes}});
     else if (p.op == "q35_stripes") need_all({{"stripe_bytes", p.stripe_bytes}, {"stripes", p.stripes}, {"experts", p.experts}});
     else if (p.op == "q35_down") need_all({{"expert_bytes", p.expert_bytes}, {"experts", p.experts}});
     else if (p.op == "q35_lmhead") need_all({{"in_dim", p.in_dim}});
