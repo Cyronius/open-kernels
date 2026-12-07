@@ -239,6 +239,36 @@ What would close the gap, largest first:
    give (packet-switched flows would).
 3. **The final norm and head in the layer image** (about 3 ms a token, item 2 above), not tried here.
 
+### 8-bit K/V cache for the global walk: measured first, not built (2026-12-07, branch `gemma4e-kv8`)
+
+The plan was to halve the global walk's stream bytes with int8 K and V codes (a bf16 scale per 32 dims, as
+Inkling 2's `inkling2-kvq-v1`) and dequantize them to bf16 on the attention cores before the existing G5 block
+scorer. A compute probe says that cannot pay:
+
+| E2B, `q40kv2` kernels, same session | short | 32,018 |
+|---|---|---|
+| decode ms a token | 34 | 77 |
+| `ATTN_REPEAT=2` (each block scored twice) | 35 | 117 |
+
+Scoring every block twice adds 40 ms at 32K and 1 ms at a short prompt (the sliding kinds' 512-row windows), so
+the global walk's arithmetic is about 40 ms a token at 32K. The `ATTN_NULL` build above puts its stream at about
+39 ms (16.1 + 22.6). The walk is bound by both at once: the earlier note that it is "bound by its stream, not by the
+cores" holds only in that removing the arithmetic saves little. Halving the bytes leaves 40 ms of arithmetic, and
+the dequantize step (unpack, convert, scale, round, per value) adds to it, so an int8 cache read through the bf16
+scorer would be no faster and probably slower. Nothing was exported or committed for it; the probe set was deleted.
+
+What would close the gap, given both limits:
+1. **An 8-bit scorer, not an 8-bit cache alone.** K and V cached as bfp16 (int8 mantissas, one exponent per 8
+   values: 9 bits a value, 56 % of bf16), scored with the native bfp16 8x8x8 multiply (`mac_8x8_8x8T`, as
+   `bert_fused.h` attend already does for BERT's int8 cache), q and p converted to bfp16 once a block. That cuts the
+   bytes and the arithmetic together. It is a new block kernel (scores, online softmax, P x V), a bfp16 row writer in
+   `attn_k` / `attn_v`, a reader for the KV-shared kinds' current row, the host prefill writer (`block_host.cpp`)
+   and `fa_wide` reading the same rows, and the manifest's KV format with them: multi-day.
+2. **A second stream a kind** (the two free MM2S channels, one per global kind today) only helps once the
+   arithmetic is also cut; on its own it moves the 39 ms stream bound, not the 40 ms arithmetic one.
+3. `ATTN_G5_MMUL` (bf16 8x8x4 mmul scorer) needs 8-row blocks: E2B's window elements would double to 16 KB a
+   buffer, the size that already failed to fit E4B at RB4. Not tried.
+
 ## Spec impact
 
 New requirements (names provisional):
