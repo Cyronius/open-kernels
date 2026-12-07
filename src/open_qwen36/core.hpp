@@ -471,6 +471,8 @@ private:
     std::vector<int> tap_layers_, tap_index_;
     TapRing tap_ring_;
     bool tap_on(int l) const { return !tap_index_.empty() && tap_index_[l] >= 0; }
+    void tap_rows(int l, const double* x, size_t n, long pos0);
+    void tap_rows(int l, const float* x, size_t n, long pos0);
     bool weights_loaded_ = false;
     int pos_ = 0;
     /// Dispatch bookkeeping, for the intermittent dx timeout. A failure needs to say

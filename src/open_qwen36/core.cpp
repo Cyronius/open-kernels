@@ -4414,12 +4414,17 @@ void Core::step_gemm_block(const std::vector<int>& ids, size_t t_real, bool want
     }
 
     profile_begin("gemm-block", t_real, 1);
+    const size_t tap_keep = tap_ring_.on() ? std::min(t_real, tap_ring_.window()) : 0;
+    if (tap_keep) tap_ring_.begin(pos_ + static_cast<long>(t_real - tap_keep), tap_keep);
     for (int l = 0; l < nl_; ++l) {
         profile_switch(l);
         if (types_[l]->gemm_block.t == 0)
             throw std::runtime_error("open_qwen36: layer " + std::to_string(l) + " (" + types_[l]->name + ") has no gemm_block program");
         step_gemm_block_layer(l, xres, T, t_real);
+        if (tap_keep && tap_on(l))
+            tap_rows(l, xres.data() + (t_real - tap_keep) * w_->hidden, tap_keep, pos_ + static_cast<long>(t_real - tap_keep));
     }
+    if (tap_keep) tap_ring_.end(pos_ + static_cast<long>(t_real - tap_keep), tap_keep, false);
     profile_close();
     pos_ += static_cast<int>(t_real);
 
@@ -5186,6 +5191,8 @@ void Core::step_gemm_prompt(const std::vector<int>& ids, bool want_logits) {
     timing_.setup_ms += ms_since(tsetup);
     timing_.part1_ms += ms_since(tsetup);
     profile_begin("gemm-prompt", N, B);
+    const size_t tap_keep = tap_ring_.on() ? std::min(N, tap_ring_.window()) : 0;
+    if (tap_keep) tap_ring_.begin(static_cast<long>(pos0 + N - tap_keep), tap_keep);
     for (int l = 0; l < nl_; ++l) {
         profile_switch(l);
         const std::string& kind = types_[l]->gemm_block.kind;
@@ -5193,15 +5200,17 @@ void Core::step_gemm_prompt(const std::vector<int>& ids, bool want_logits) {
             if (kind == "linear") layer_linear_staged(l, xres.data(), B, T, N);
             else layer_full_staged(l, xres.data(), B, T, N, pos0);
             block_layer_moe(l, TOT, N, xres.data());
-            continue;
+        } else {
+            for (size_t b = 0; b < B; ++b) {
+                const size_t row0 = b * T, t_real = std::min(T, N - row0);
+                if (kind == "linear") block_layer_linear(l, xres.data() + row0 * hid, T, t_real, row0, b == 0, b + 1 == B);
+                else block_layer_full(l, xres.data() + row0 * hid, T, t_real, pos0 + row0, row0, b == 0);
+            }
+            block_layer_moe(l, TOT, N, xres.data());
         }
-        for (size_t b = 0; b < B; ++b) {
-            const size_t row0 = b * T, t_real = std::min(T, N - row0);
-            if (kind == "linear") block_layer_linear(l, xres.data() + row0 * hid, T, t_real, row0, b == 0, b + 1 == B);
-            else block_layer_full(l, xres.data() + row0 * hid, T, t_real, pos0 + row0, row0, b == 0);
-        }
-        block_layer_moe(l, TOT, N, xres.data());
+        if (tap_keep && tap_on(l)) tap_rows(l, xres.data() + (N - tap_keep) * hid, tap_keep, static_cast<long>(pos0 + N - tap_keep));
     }
+    if (tap_keep) tap_ring_.end(static_cast<long>(pos0 + N - tap_keep), tap_keep, false);
     profile_close();
     if (mpos_block_) {
         // the decode kernels never read a prefilled row's record, but the MTP draft reads the last one's
@@ -6998,6 +7007,7 @@ void Core::restore(const Snapshot& s) {
         }
     }
     pos_ = s.pos;
+    tap_ring_.truncate(s.pos);
     mrope_pos_ = s.mrope_pos;
     mrope_on_ = s.mrope_on;
 }
@@ -7822,5 +7832,19 @@ void Core::set_taps(const std::vector<int>& layers, size_t window) {
     tap_layers_ = layers;
     tap_index_ = std::move(index);
     tap_ring_.configure(layers.size(), weights().hidden, layers.empty() ? 0 : window);
+}
+
+void Core::tap_rows(int l, const double* x, size_t n, long pos0) {
+    const size_t hid = w_->hidden;
+    std::vector<float> row(hid);
+    for (size_t t = 0; t < n; ++t) {
+        for (size_t c = 0; c < hid; ++c) row[c] = static_cast<float>(x[t * hid + c]);
+        tap_ring_.put(static_cast<size_t>(tap_index_[l]), pos0 + static_cast<long>(t), row.data());
+    }
+}
+
+void Core::tap_rows(int l, const float* x, size_t n, long pos0) {
+    for (size_t t = 0; t < n; ++t)
+        tap_ring_.put(static_cast<size_t>(tap_index_[l]), pos0 + static_cast<long>(t), x + t * w_->hidden);
 }
 }  // namespace open_qwen36
