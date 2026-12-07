@@ -1760,15 +1760,18 @@ xrt::bo& Core::buffer(const std::string& name, int layer) {
     if (name == "act") return act_[layer];
     if (name == "vact") return vact_.at(layer);
     if (const size_t at = name.find('@'); at != std::string::npos && verify_on_) {
-        // row r of a verify global: an R-row buffer split evenly
+        // row r of a verify global: an R-row buffer split evenly; "name@r:n" is n rows from row r
         auto it = vrow_sub_.find(name);
         if (it == vrow_sub_.end()) {
-            const std::string base = name.substr(0, at);
+            const std::string base = name.substr(0, at), rows = name.substr(at + 1);
             xrt::bo& whole = buffer(base, layer);
             // the manifest's size, not the BO's: an allocation may be rounded up
-            const size_t r = std::stoul(name.substr(at + 1)), rb = w_->globals.at(base) / verify_rows_;
-            if (r >= verify_rows_) throw std::runtime_error("open_qwen36: no row " + std::to_string(r) + " in '" + name + "'");
-            it = vrow_sub_.emplace(name, xrt::bo(whole, rb, r * rb)).first;
+            const size_t colon = rows.find(':');
+            const size_t r = std::stoul(rows.substr(0, colon)), rb = w_->globals.at(base) / verify_rows_;
+            const size_t n = colon == std::string::npos ? 1 : std::stoul(rows.substr(colon + 1));
+            if (n == 0 || r + n > verify_rows_)
+                throw std::runtime_error("open_qwen36: no rows " + rows + " in '" + name + "'");
+            it = vrow_sub_.emplace(name, xrt::bo(whole, n * rb, r * rb)).first;
         }
         return it->second;
     }

@@ -134,6 +134,36 @@ def test_dense_qwen_gguf_verify_reuses_decode_pack_and_has_rollback_slots(monkey
     assert result["builds"]["dv_lm"]["env"]["LMHEAD_ROWS"] == "2"
 
 
+@pytest.mark.parametrize("size,rows", [("4b", 3), ("4b", 4), ("9b", 3), ("9b", 4)])
+def test_dense_qwen_gguf_wide_verify_rows_slots_and_paired_head(monkeypatch, size, rows):
+    spec = ModelSpec.from_hf_config(cfg(size))
+    for name, value in (("QWEN35_GGUF_BLOCK", "1"), ("QWEN35_GGUF_VERIFY", "1"), ("QWEN35_GGUF_VERIFY_ROWS", str(rows))):
+        monkeypatch.setenv(name, value)
+    result = manifest(spec)
+    gguf = result["gguf"]
+    assert gguf["globals"]["vxres"] == rows * spec.hidden * 4
+    assert gguf["globals"]["vlogits"] == rows * spec.vocab * 4
+    for kind, layer in gguf["layer_types"].items():
+        assert layer["verify"]["rows"] == rows
+        assert layer["verify"]["state_slots"] == (rows + 1 if kind == "linear_attention" else 0)
+        assert layer["verify"]["act"] == rows * layer["buffers"]["act"]
+    heads = [s["args"][1:] for s in gguf["verify_tail"] if s["kernel"] == "dv_lm"]
+    assert heads == [["vhn@0:2", "vlogits@0:2"], ["vhn@" + str(rows - 2) + ":2", "vlogits@" + str(rows - 2) + ":2"]]
+    for name in ("dv_lx", "dv_ax"):
+        assert result["builds"][name]["env"]["VERIFY_ROWS"] == str(rows)
+        assert result["builds"][name]["build_dir"].endswith(f"_r{rows}")
+    assert result["builds"]["dv_lm"]["env"]["LMHEAD_ROWS"] == "2"
+    assert Q35.probe_env()["QWEN35_GGUF_VERIFY_ROWS"] == str(rows)
+
+
+def test_dense_qwen_gguf_wide_verify_refuses_the_q8_2b(monkeypatch):
+    spec = replace(ModelSpec.from_hf_config(cfg("2b")), quant=dict.fromkeys(Q35.Q8_ROLES, "q8"))
+    for name, value in (("QWEN35_GGUF_BLOCK", "1"), ("QWEN35_GGUF_VERIFY", "1"), ("QWEN35_GGUF_VERIFY_ROWS", "4")):
+        monkeypatch.setenv(name, value)
+    with pytest.raises(Exception, match="past two rows"):
+        manifest(spec)
+
+
 @pytest.mark.parametrize("size", ["2b", "4b", "9b"])
 def test_dense_qwen_gguf_block_ax_and_verifier_share_padding(monkeypatch, size):
     spec = ModelSpec.from_hf_config(cfg(size))

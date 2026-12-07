@@ -42,7 +42,7 @@ D = R.attn
 DENSE = X.KIND == "dense"
 if D is None or D.XN_F32 or D.KV_PAIR:
     sys.exit("vax.py: verification requires BF16 attention input and the ordinary KV route")
-if not DENSE and "attn" not in X.Q8:
+if not DENSE and (NR != 2 or "attn" not in X.Q8):
     sys.exit("vax.py: built for q8 projections (the probed shape)")
 HID = X.HID
 HD = D.HD
@@ -87,27 +87,27 @@ def vax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, p
     afns = XL.attn_kernels(inc, a)
 
     # The paired dense preparation only acquires one activation element at a time.
-    of_w, of_y, of_x = XL.main_fifos(t, x_depth=1 if DENSE else 2)
+    of_w, of_y, of_x = XL.main_fifos(t, x_depth=1 if DENSE else 2, y_depth=max(2, NR))
     w_src = of_w if DENSE else XL.weight_ring(of_w, t, XL.X_WRING_AX)
     of_lni, of_lno = XL.ln_fifos(tl)
     of_ain, of_aout, of_og = XL.attn_fifos(a)
 
-    def main_body(win, xin, yout, tab1, *args):
-        ms1, args = (args[0], args[1:]) if DENSE else (None, args)
-        down, args = (args[:3], args[3:]) if V.DOWN_K else ((), args)
+    def main_body(win, xin, yout, *args):
+        tabs, mss, down, args = V.split_row_args(args, DENSE, down_kernels)
         B, K = X.unpack_args(args)
-        tab0 = B["tab"]
+        tabs = [B["tab"]] + tabs
+        mss = [B["ms"]] + mss
         if DENSE:
-            V.dense_prep2(xin, tab0, tab1, K["prep"], HID, D.XN_ELEMS)
-            V.role_gemv2(win, yout, tab0, tab1, K, "attn", 2 * Q_PC + 2 * KV_PC, HID)
-            V.dense_prep2(xin, tab0, tab1, K["prep"], O_K, D.OG_ELEMS)
-            V.role_gemv2(win, yout, tab0, tab1, K, "attn", O_PC, O_K)
-            V.dense_ffn2(win, xin, yout, tab0, tab1, B["ms"], ms1, K, down)
+            V.dense_prep2(xin, tabs, K["prep"], HID, D.XN_ELEMS)
+            V.role_gemv2(win, yout, tabs, K, "attn", 2 * Q_PC + 2 * KV_PC, HID)
+            V.dense_prep2(xin, tabs, K["prep"], O_K, D.OG_ELEMS)
+            V.role_gemv2(win, yout, tabs, K, "attn", O_PC, O_K)
+            V.dense_ffn2(win, xin, yout, tabs, mss, K, down)
             return
-        V.prep2(xin, tab0, tab1, [K["prep2048"]])
-        V.role_gemv2(win, yout, tab0, tab1, K, "attn", 2 * Q_PC + 2 * KV_PC, HID)   # q | gate | k | v
-        V.prep2(xin, tab0, tab1, [K["prep4096a"], K["prep4096b"]])
-        V.role_gemv2(win, yout, tab0, tab1, K, "attn", O_PC, O_K)
+        V.prep2(xin, tabs, [K["prep2048"]])
+        V.role_gemv2(win, yout, tabs, K, "attn", 2 * Q_PC + 2 * KV_PC, HID)   # q | gate | k | v
+        V.prep2(xin, tabs, [K["prep4096a"], K["prep4096b"]])
+        V.role_gemv2(win, yout, tabs, K, "attn", O_PC, O_K)
         for _ in range_(NR):
             X.moe_body(win, xin, yout, B, K, nx=X.NX_DECODE)
 
@@ -135,14 +135,9 @@ def vax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, p
                                               L["racc"], L["rfin"]], tile=Tile(0, 3), stack_size=XL.STACK)
 
     def extra(c):
-        buffers = [Buffer(t["tab"], name=f"tabr{c}")]
-        if DENSE:
-            buffers.append(Buffer(t["ms"], name=f"msr{c}"))
-        if down_kernels:
-            buffers.extend((Buffer(t["down"], name=f"down{c}"), *down_kernels))
-        return buffers
+        return V.row_buffers(t, c, DENSE, down_kernels)
 
-    workers = ([norm] + XL.main_workers(main_body, of_w, of_x, of_y, t, K, extra=extra)
+    workers = ([norm] + V.main_workers(main_body, of_w, of_x, of_y, t, K, extra)
                + attn_workers)
 
     def y2(off, n):
@@ -153,6 +148,9 @@ def vax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, p
         tg = TaskGroup()
         ln_width = ELN if DENSE else ELEM
         for r in range(NR):
+            if r == 2:
+                tg.finish()      # past two rows the norms and the first weight fills overrun shim (0, 0)'s 16 BDs
+                tg = TaskGroup()
             lni.fill(c_xres, tap=bt(XRES_T, r * HID, HID), wait=True, group=tg)
             lni.fill(a_consts, tap=bt(CA_BYTES, CA_LNW, ln_width), wait=True, group=tg)
             lno.drain(a_act, tap=bt(ACT_T, r * AA_BYTES + AA_XN, ln_width), wait=True, group=tg)

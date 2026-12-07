@@ -1026,6 +1026,14 @@
       "files": {
         "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308"
       }
+    },
+    {
+      "id": "qwen35-verify-wide-rows",
+      "origin": "open-kernels: a verify global named name@r:n is n rows from row r, so a pass wider than its two-row head can run the head once a row pair; --verify-check checks any width (keeping every row, then one fewer each cycle).",
+      "files": {
+        "src/open_qwen36/core.cpp": "8ad5aba1183e129c7c1d1101a68f255d42ea2477a511eaf466dacbe015e5c222",
+        "src/open_qwen36/cli.cpp": "65e61a3f4d22c674ea04fcc97c6df219f4114d722e54eac70a5e7bb19a62fa29"
+      }
     }
   ]
 }

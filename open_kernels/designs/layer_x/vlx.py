@@ -47,7 +47,7 @@ D = R.linear
 DENSE = X.KIND == "dense"
 if D is None or D.CONV_F32 or D.XN_F32:
     sys.exit("vlx.py: verification requires the ordinary BF16 convolution path")
-if not DENSE and not ({"linear", "linear_out"} <= set(X.Q8)):
+if not DENSE and (NR != 2 or not ({"linear", "linear_out"} <= set(X.Q8))):
     sys.exit("vlx.py: the MoE verifier requires q8 projections")
 HID = X.HID
 N_CORES = X.N_CORES
@@ -89,31 +89,31 @@ def vlx(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, *, part: Co
     L = X.ln_kernels(inc, tl)
     GK = XL.glue_post_kernels(inc, g)
 
-    of_w, of_y, of_x = XL.main_fifos(t, x_depth=1 if DENSE else 2)
+    of_w, of_y, of_x = XL.main_fifos(t, x_depth=1 if DENSE else 2, y_depth=max(2, NR))
     w_src = of_w if DENSE else XL.weight_ring(of_w, t)
     of_lni, of_lno = XL.ln_fifos(tl)
     of_side, of_gact, of_gout, of_pin, of_pout = XL.glue_post_fifos(g)
 
-    def main_body(win, xin, yout, tab1, *args):
-        ms1, args = (args[0], args[1:]) if DENSE else (None, args)
-        down, args = (args[:3], args[3:]) if V.DOWN_K else ((), args)
+    def main_body(win, xin, yout, *args):
+        tabs, mss, down, args = V.split_row_args(args, DENSE, down_kernels)
         B, K = X.unpack_args(args)
-        tab0 = B["tab"]
+        tabs = [B["tab"]] + tabs
+        mss = [B["ms"]] + mss
         if DENSE:
-            V.dense_prep2(xin, tab0, tab1, K["prep"], HID, D.XN_SIDE_ELEMS)
-            V.role_gemv2(win, yout, tab0, tab1, K, "linear", QKV_PC + Z_PC, HID)
+            V.dense_prep2(xin, tabs, K["prep"], HID, D.XN_SIDE_ELEMS)
+            V.role_gemv2(win, yout, tabs, K, "linear", QKV_PC + Z_PC, HID)
             for _ in range_(NR):
                 X.dn_body(win, yout, B, K)
-            V.dense_prep2(xin, tab0, tab1, K["prep"], OUT_K, D.OG_ELEMS)
-            V.role_gemv2(win, yout, tab0, tab1, K, "linear_out", OUT_PC, OUT_K)
-            V.dense_ffn2(win, xin, yout, tab0, tab1, B["ms"], ms1, K, down)
+            V.dense_prep2(xin, tabs, K["prep"], OUT_K, D.OG_ELEMS)
+            V.role_gemv2(win, yout, tabs, K, "linear_out", OUT_PC, OUT_K)
+            V.dense_ffn2(win, xin, yout, tabs, mss, K, down)
             return
-        V.prep2(xin, tab0, tab1, [K["prep2048"]])
-        V.role_gemv2(win, yout, tab0, tab1, K, "linear", QKV_PC + Z_PC, HID)
+        V.prep2(xin, tabs, [K["prep2048"]])
+        V.role_gemv2(win, yout, tabs, K, "linear", QKV_PC + Z_PC, HID)
         for _ in range_(NR):
             X.dn_body(win, yout, B, K)
-        V.prep2(xin, tab0, tab1, [K["prep4096a"], K["prep4096b"]])
-        V.role_gemv2(win, yout, tab0, tab1, K, "linear_out", OUT_PC, OUT_K)
+        V.prep2(xin, tabs, [K["prep4096a"], K["prep4096b"]])
+        V.role_gemv2(win, yout, tabs, K, "linear_out", OUT_PC, OUT_K)
         for _ in range_(NR):
             X.moe_body(win, xin, yout, B, K, nx=X.NX_DECODE)
 
@@ -136,14 +136,9 @@ def vlx(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, *, part: Co
                                          L["racc"], L["rfin"]], tile=Tile(0, 3), stack_size=XL.STACK)
 
     def extra(c):
-        buffers = [Buffer(t["tab"], name=f"tabr{c}")]
-        if DENSE:
-            buffers.append(Buffer(t["ms"], name=f"msr{c}"))
-        if down_kernels:
-            buffers.extend((Buffer(t["down"], name=f"down{c}"), *down_kernels))
-        return buffers
+        return V.row_buffers(t, c, DENSE, down_kernels)
 
-    workers = ([norm] + XL.main_workers(main_body, of_w, of_x, of_y, t, K, extra=extra)
+    workers = ([norm] + V.main_workers(main_body, of_w, of_x, of_y, t, K, extra)
                + [Worker(post2, fn_args=[of_pin.cons(), of_pout.prod(), Buffer(g["nw"], name="nwb"),
                                          GK["post"], GK["post_copy"]], tile=Tile(1, 3), stack_size=XL.STACK),
                   Worker(glue2, fn_args=[of_side.cons(), of_gact.cons(), of_gout.prod(),
@@ -238,13 +233,14 @@ def vlx(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, *, part: Co
             pipe.finish()
 
         V.interleave(glue(0))
-        V.interleave(deltanet(0), glue(1))               # glue(1) reads conv slot 1, which glue(0) wrote
-        V.interleave(deltanet(1), post(0))
-        # 6a. the out projection's weights and both rows' drains
+        for r in range(NR):
+            # glue(r + 1) reads conv slot r + 1, which glue(r) wrote; post(r - 1) reads row r - 1's o
+            V.interleave(deltanet(r), *([glue(r + 1)] if r + 1 < NR else []), *([post(r - 1)] if r else []))
+        # 6a. the out projection's weights and every row's drains
         for c in range(N_CORES):
             pw.fill(w_prods[c], a_consts, bt(C_BYTES, C_WOUT + c * OUT_PC * BB_OUT, OUT_PC * BB_OUT))
             py.drain(y_conss[c], a_act, V.y2_tap(ACT_T, A_BYTES, A_OUT + c * OUT_PC * YB, OUT_PC * YB))
-        V.interleave(post(1))
+        V.interleave(post(NR - 1))
         # 6b. out against both rows' og
         for r in range(NR):
             px.fill(x_prod, a_act, bt(ACT_T, r * A_BYTES + A_OG, VW * 2))

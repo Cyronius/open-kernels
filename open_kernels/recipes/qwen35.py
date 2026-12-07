@@ -391,7 +391,8 @@ def probe_env() -> dict[str, str]:
     function of the spec, which the key already hashes."""
     e = dict(_attn_probe_env())
     for k in ("OPEN_LAYER_ONE_CTX", "OPEN_LAYER_TAIL", "OPEN_LAYER_VERIFY", "QWEN35_GGUF_BLOCK", "QWEN35_GGUF_FLASH",
-              "QWEN35_GGUF_FLASH_MAX_CTX", "QWEN35_GGUF_BF16", "QWEN35_GGUF_VERIFY", "QWEN35_GGUF_AX_BLOCK4"):
+              "QWEN35_GGUF_FLASH_MAX_CTX", "QWEN35_GGUF_BF16", "QWEN35_GGUF_VERIFY", "QWEN35_GGUF_AX_BLOCK4",
+              "QWEN35_GGUF_VERIFY_ROWS"):
         if os.environ.get(k) is not None:
             e[k] = os.environ[k]
     return e
@@ -585,6 +586,14 @@ def gguf_bf16_view(spec: ModelSpec) -> bool:
             and (gguf_block_view(spec) or Q8_ROLES <= spec.q8_roles))
 
 
+def gguf_verify_rows() -> int:
+    """Token rows of the GGUF verify pass: 2 (default), 3 or 4 (QWEN35_GGUF_VERIFY_ROWS; the head runs once a row pair)."""
+    rows = int(os.environ.get("QWEN35_GGUF_VERIFY_ROWS", "2"))
+    if rows not in (2, 3, 4):
+        raise OpRangeError(f"QWEN35_GGUF_VERIFY_ROWS={rows}: 2, 3 or 4")
+    return rows
+
+
 def gguf_verify_builds(spec: ModelSpec) -> dict:
     if (os.environ.get("QWEN35_GGUF_VERIFY") != "1" or spec.hadamard
             or not (spec.has_linear and spec.has_full)):
@@ -600,10 +609,16 @@ def gguf_verify_builds(spec: ModelSpec) -> dict:
             or (r.attn.RB != 1 and not (r.attn.BLOCK and r.attn.RB == 4))
             or (compact_q4 and r.common.PER_CALL != 1)):
         raise OpRangeError("QWEN35_GGUF_VERIFY needs the ordinary BF16 norm, convolution, and KV paths")
-    suffix = f"{spec.hidden}_{spec.spec_hash()[7:19]}"
+    rows = gguf_verify_rows()
+    if rows != 2 and not compact_q4:
+        raise OpRangeError("a verify pass past two rows is built for the compact Q4 4B / 9B shapes")
+    suffix = f"{spec.hidden}_{spec.spec_hash()[7:19]}" + ("" if rows == 2 else f"_r{rows}")
+    rows_env = {} if rows == 2 else {"VERIFY_ROWS": str(rows)}
     return {
-        "dv_lx": {"design": "layer_x/vlx.py", "build_dir": f"layer_x/build_dense_vlx_{suffix}", "env": {"VLX_PART": "0"}},
-        "dv_ax": {"design": "layer_x/vax.py", "build_dir": f"layer_x/build_dense_vax_{suffix}", "env": {"VAX_PART": "0"}},
+        "dv_lx": {"design": "layer_x/vlx.py", "build_dir": f"layer_x/build_dense_vlx_{suffix}",
+                  "env": {"VLX_PART": "0", **rows_env}},
+        "dv_ax": {"design": "layer_x/vax.py", "build_dir": f"layer_x/build_dense_vax_{suffix}",
+                  "env": {"VAX_PART": "0", **rows_env}},
         "dv_lm": {"design": "lm_head_q8/lm_head_q8.py", "build_dir": f"lm_head_q8/build_dense_verify_{suffix}",
                   "env": {"LMHEAD_N": str(spec.vocab), "LMHEAD_K": str(spec.hidden),
                           "LMHEAD_CORES": str(LIMITS["n_cols"]), "LMHEAD_ROWS": "2"}},
@@ -613,7 +628,7 @@ def gguf_verify_builds(spec: ModelSpec) -> dict:
 def gguf_verify_program(spec: ModelSpec, view: dict) -> None:
     if not gguf_verify_builds(spec):
         return
-    rows = 2
+    rows = gguf_verify_rows()
     L = layout(spec)
     for name in ("dv_lx", "dv_ax", "dv_lm"):
         view["contexts"][name] = f"{name}/final.xclbin"
@@ -634,7 +649,10 @@ def gguf_verify_program(spec: ModelSpec, view: dict) -> None:
     view["verify_tail"] = [
         {"op": "run", "kernel": "ln", "args": [f"vxres@{r}", "zero", "normw", "xresf", f"vhn@{r}"]}
         for r in range(rows)
-    ] + [{"op": "run", "kernel": "dv_lm", "args": ["lmpool", "vhn", "vlogits"]}]
+    ] + ([{"op": "run", "kernel": "dv_lm", "args": ["lmpool", "vhn", "vlogits"]}] if rows == 2 else
+         # the two-row head once a pair; an odd last row shares a pass with the row before it
+         [{"op": "run", "kernel": "dv_lm", "args": ["lmpool", f"vhn@{min(p, rows - 2)}:2", f"vlogits@{min(p, rows - 2)}:2"]}
+          for p in range(0, rows, 2)])
 
 
 def gguf_view(spec: ModelSpec, base: dict) -> dict | None:

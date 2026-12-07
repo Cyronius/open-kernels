@@ -95,9 +95,9 @@ def weight_ring(of_w, t, depth=None):
     return of_wm
 
 
-def main_fifos(t, x_depth=2):
+def main_fifos(t, x_depth=2, y_depth=2):
     of_w = [ObjectFifo(t["elem"], name=f"w{c}", depth=2) for c in range(N_CORES)]
-    of_y = [ObjectFifo(t["y"], name=f"y{c}", depth=2) for c in range(N_CORES)]
+    of_y = [ObjectFifo(t["y"], name=f"y{c}", depth=y_depth) for c in range(N_CORES)]
     of_x = ObjectFifo(t["x"], name="x", depth=x_depth)
     return of_w, of_y, of_x
 

@@ -1,7 +1,8 @@
-"""Two-row helpers shared by the verify images vlx.py and vax.py."""
+"""Row helpers shared by the verify images vlx.py and vax.py (VERIFY_ROWS token rows a pass, 2 or 4)."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -13,17 +14,75 @@ import xcommon as X
 from ironutil import Pipeline
 from recipes.qwen36moe import tab_bytes
 
-NR = 2                                        # token rows a pass
+NR = int(os.environ.get("VERIFY_ROWS", 2))    # token rows a pass
+assert NR in (2, 3, 4), NR
+# Past two rows the main core runs out of local memory: DeltaNet's scratch then lives in the last row's table
+# (free between the qkv pass and the out projection's preparation) and the stack is 5 KB instead of 6.
+ALIAS_DS = NR > 2
+MAIN_STACK = 0x1400 if NR > 2 else None
+PAIRS = [(2 * p, min(2 * p + 1, NR - 1)) for p in range((NR + 1) // 2)]   # an odd last row pairs with itself
 YB = X.BAND_ROWS * 4
 DOWN_K = 3072 if X.KIND == "dense" and X.FF in (9216, 12288) else 0
 
 
+def row_buffers(t, c, dense, down_kernels):
+    """A main core's buffers past decode's own (tab, ms): rows 1.. tables and accumulators, then one down partial a
+    row pair and the down kernels."""
+    from aie.iron import Buffer
+    def name(base, i):          # the two-row image keeps its original buffer names
+        return f"{base}{c}" if NR == 2 else f"{base}{i}_{c}"
+    b = [Buffer(t["tab"], name=name("tabr", r)) for r in range(1, NR)]
+    if dense:
+        b += [Buffer(t["ms"], name=name("msr", r)) for r in range(1, NR)]
+    if down_kernels:
+        b += [Buffer(t["down"], name=name("down", p)) for p in range(len(PAIRS))] + list(down_kernels)
+    return b
+
+
+def main_workers(body, of_w, of_x, of_y, t, K, extra):
+    """XL.main_workers with the row buffers, the DeltaNet scratch aliased past two rows, and the main stack."""
+    from aie.iron import Worker
+    from aie.iron.device import Tile
+    import xlayer as XL
+    out = []
+    for c in range(X.N_CORES):
+        ex = extra(c)
+        B = X.core_buffers(t, c)
+        if ALIAS_DS:
+            B["ds"] = ex[NR - 2]
+        out.append(Worker(body, fn_args=[of_w[c].cons(), of_x.cons(), of_y[c].prod(), *ex, *X.worker_args(B, K)],
+                          tile=Tile(c, 2), stack_size=MAIN_STACK or XL.STACK))
+    return out
+
+
+def split_row_args(args, dense, down_kernels):
+    """main_body's view of row_buffers: (tables 1.., accumulators 1.., (partials, multiply, emit), decode's args)."""
+    tabs, args = list(args[:NR - 1]), args[NR - 1:]
+    mss = []
+    if dense:
+        mss, args = list(args[:NR - 1]), args[NR - 1:]
+    down = ()
+    if down_kernels:
+        n = len(PAIRS)
+        down, args = (list(args[:n]), args[n], args[n + 1]), args[n + 2:]
+    return tabs, mss, down, args
+
+
 def verifier_types():
     t = X.types()
+    if ALIAS_DS:
+        # one f32 type for the tables and the scratch, so a table can be passed as DeltaNet's ds
+        tb = X.TAB_BYTES
+        if DOWN_K:
+            tb = tab_bytes(max(X.HID, X.R.attn.O_K if X.R.attn else 0, X.R.linear.OUT_K if X.R.linear else 0, DOWN_K))
+        assert tb % 4 == 0 and tb // 4 >= X.DS_FLOATS, (tb, X.DS_FLOATS)
+        t["tab"] = np.ndarray[(tb // 4,), np.dtype[np.float32]]
+        t["ds"] = t["tab"]
     if DOWN_K:
         width = max(X.HID, X.R.attn.O_K if X.R.attn else 0, X.R.linear.OUT_K if X.R.linear else 0, DOWN_K)
-        t["tab"] = np.ndarray[(tab_bytes(width),), np.dtype[np.uint8]]
-        t["down"] = np.ndarray[(X.FFN.DOWN_PC * NR * X.BAND_ROWS,), np.dtype[np.float32]]
+        if not ALIAS_DS:
+            t["tab"] = np.ndarray[(tab_bytes(width),), np.dtype[np.uint8]]
+        t["down"] = np.ndarray[(X.FFN.DOWN_PC * 2 * X.BAND_ROWS,), np.dtype[np.float32]]   # one row pair
     return t
 
 
@@ -43,32 +102,32 @@ def wide_down_kernels(t, inc):
                              arg_types=[p, t["y"], t["y"], i32])]
 
 
-def gemv2_bands(win, yout, tab0, tab1, gy, nbands, ngroups, per_band, rs):
-    """X.gemv_bands for two rows: each weight element goes to the one-row tile once per row."""
+def gemv2_bands(win, yout, tabs, gy, nbands, ngroups, per_band, rs):
+    """X.gemv_bands for NR rows: each weight element goes to the one-row tile once per row."""
     for _ in range_(nbands):
-        ye = yout.acquire(2)
+        ye = yout.acquire(NR)
         for g in X.band_range(ngroups):
             we = win.acquire(1)
-            gy(we, tab0, ye[0], g, per_band, rs)
-            gy(we, tab1, ye[1], g, per_band, rs)
+            for r in range(NR):
+                gy(we, tabs[r], ye[r], g, per_band, rs)
             win.release(1)
-        yout.release(2)
+        yout.release(NR)
 
 
-def role_gemv2(win, yout, tab0, tab1, K, role, nbands, kk):
+def role_gemv2(win, yout, tabs, K, role, nbands, kk):
     q8 = role in X.Q8
-    gemv2_bands(win, yout, tab0, tab1, K["gy8" if q8 else "gy"], nbands,
+    gemv2_bands(win, yout, tabs, K["gy8" if q8 else "gy"], nbands,
                 X.role_groups(role, kk), X.role_per_band(role, kk), 4 if q8 else 2)
 
 
-def dense_prep2(xin, tab0, tab1, prep, width, elements):
-    X.prep_stream(xin, prep, tab0, width, elements)
-    X.prep_stream(xin, prep, tab1, width, elements)
+def dense_prep2(xin, tabs, prep, width, elements):
+    for tb in tabs:
+        X.prep_stream(xin, prep, tb, width, elements)
 
 
-def dense_ffn2(win, xin, yout, tab0, tab1, ms0, ms1, K, down):
-    """Dense gate/up and down stream each weight band once, keeping both decode accumulators."""
-    dense_prep2(xin, tab0, tab1, K["prep"], X.HID, X.FFN.XM_ELEMS)
+def dense_ffn2(win, xin, yout, tabs, mss, K, down):
+    """Dense gate/up and down stream each weight band once, keeping every row's decode accumulators."""
+    dense_prep2(xin, tabs, K["prep"], X.HID, X.FFN.XM_ELEMS)
     gms = K["gms8" if "ffn" in X.Q8 else "gms"]
     groups = X.role_groups("ffn", X.HID)
     per_band = X.role_per_band("ffn", X.HID)
@@ -76,30 +135,32 @@ def dense_ffn2(win, xin, yout, tab0, tab1, ms0, ms1, K, down):
         for dst in (X.C.MS_U, X.C.MS_G):
             for g in X.band_range(groups):
                 we = win.acquire(1)
-                gms(we, tab0, ms0, g, per_band, dst)
-                gms(we, tab1, ms1, g, per_band, dst)
+                for r in range(NR):
+                    gms(we, tabs[r], mss[r], g, per_band, dst)
                 win.release(1)
-        ye = yout.acquire(2)
-        K["act"](ms0, ye[0])
-        K["act"](ms1, ye[1])
-        yout.release(2)
+        ye = yout.acquire(NR)
+        for r in range(NR):
+            K["act"](mss[r], ye[r])
+        yout.release(NR)
     if DOWN_K:
-        partial, multiply, emit = down
+        partials, multiply, emit = down
         groups = X.role_groups("ffn", DOWN_K)
         for segment in range_(X.FF // DOWN_K):
-            dense_prep2(xin, tab0, tab1, K["prepf"], DOWN_K, DOWN_K * 4 // X.ELEM)
+            dense_prep2(xin, tabs, K["prepf"], DOWN_K, DOWN_K * 4 // X.ELEM)
             for band in range_(X.FFN.DOWN_PC):
                 for group in X.band_range(groups):
                     we = win.acquire(1)
-                    multiply(we, tab0, tab1, partial, segment, band, group)
+                    for (a, b), partial in zip(PAIRS, partials):
+                        multiply(we, tabs[a], tabs[b], partial, segment, band, group)
                     win.release(1)
         for band in range_(X.FFN.DOWN_PC):
-            ye = yout.acquire(2)
-            emit(partial, ye[0], ye[1], band)
-            yout.release(2)
+            ye = yout.acquire(NR)
+            for (a, b), partial in zip(PAIRS, partials):
+                emit(partial, ye[a], ye[b], band)
+            yout.release(NR)
     else:
-        dense_prep2(xin, tab0, tab1, K["prepf"], X.FF, X.FFN.H_ELEMS)
-        role_gemv2(win, yout, tab0, tab1, K, "ffn", X.FFN.DOWN_PC, X.FF)
+        dense_prep2(xin, tabs, K["prepf"], X.FF, X.FFN.H_ELEMS)
+        role_gemv2(win, yout, tabs, K, "ffn", X.FFN.DOWN_PC, X.FF)
 
 
 def ln_dense2(ain, aout, f_nr, f_lny, f_lnx):
@@ -177,10 +238,10 @@ def dense_ffn_sequence(pw, px, py, a_pool, a_act, a_consts, xres, w_prods, x_pro
         residual(r, True)
 
 
-def prep2(xin, tab0, tab1, preps):
+def prep2(xin, tabs, preps):
     """Each row's activation into its own table, one 4 KB element per call (an acquire(2) would make the x fifo
     three buffers deep)."""
-    for tb in (tab0, tab1):
+    for tb in tabs:
         for prep in preps:
             xe = xin.acquire(1)
             prep(xe, tb)
