@@ -62,10 +62,15 @@ the GPU) and runs were single, not `arbiter run --measure`.
 | Near optimal | Decode 101 ms a token (CLI, 9.9 tok/s): layers 74-87 ms for 2.22 GB of Q4_0 blocks (about 28 GB/s), Q8 head 14-15 ms for about 0.71 GB (about 49 GB/s), host embedding and per-layer inputs 3-5 ms. Prefill about 105 tok/s | Decode 65-70 ms (15.4 tok/s): layers 48 ms for 1.05 GB (about 22 GB/s), head 13 ms. Prefill 160-185 tok/s | The layer image streams at about 28 / 22 GB/s while the head kernel reaches 49 GB/s on the same machine: about 1.7x left in the layer image (per-layer dispatch, the per-layer-input stage). Not profiled further today |
 | Real context | 32K needle at 50% depth through `phlegm serve --max-ctx 40960`: `ZIRCON-4729` exact from 31,711 prompt tokens, 360 s for the request (`fa_wide` past 4,096) | not run | 131,072 (the model's context): not run today |
 | All on NPU | Text decode on the NPU except the token and per-layer embedding lookups (3-5 ms a token). Prefill attention up to 4,096 tokens on the host | same | vision, video and audio towers: no NPU tower exists; left out |
-| Drafter | Prompt lookup through `phlegm run --speculative lookup`: output identical to `off`, and slower (19.9 s against 17.4 s wall on a copy prompt), because the set has no L-row verify pass: Phlegm verifies a non-recurrent model's drafts as plain decode steps | same route | An L-row pass for `gx.py` (OPEN-DECODE-ROWS) is what would make lookup pay |
+| Drafter | Prompt lookup, opt-in (`--speculative lookup`; Phlegm's default is `off`): output identical to `off`, and slower (19.9 s against 17.4 s wall on a copy prompt), because the set has no L-row verify pass: Phlegm verifies a non-recurrent model's drafts as plain decode steps | same route | An L-row pass for `gx.py` (OPEN-DECODE-ROWS). Scoped 2026-12-06, not built: the dense L-row images (`designs/dxl`, `lmhl`) are K2/Granite's q4_1 pool-order layer and head, and the MoE two-row twins (`layer_x/vlx`, `vax`) are q8-only. `gx.py` needs its own rows image (Q4_0 rows, per-layer inputs, KV-shared layers, sliding/global alternation, the 262,144-row head with softcap) and `Core::step_rows` on its four-part context: days of work, not an evening |
 | Quantized GGUF | Google QAT Q4_0 (the engine's native Q4_0 law, QAT-trained for it); Unsloth comparison not measured today | same | KL against Unsloth Q4_0 / BF16 |
 | Phlegm run / serve | `run` answers; `serve`: plain, reasoning split into `reasoning_content`, a tool call and the tool-result round trip, streaming | same four checks pass | thinking defaults on in the template, so short `max_tokens` replies end inside reasoning |
 | Bench (`phlegm bench --development`, 1 warmup + 1 run, 64 output tokens) | prefill 109 / 100 / 106 / 106 tok/s, decode 8.8 / 8.3 / 8.3 / 7.7 tok/s at 512 / 1K / 2K / 4K | prefill 164 / 185 / 173 / 161, decode 15.0 / 16.3 / 13.8 / 11.2 | full 3-run bench on a quiet machine |
+
+Caveats:
+- The kernel-set exports and the Phlegm cargo build ran niced outside `arbiter build`, whose queue was
+  about 40 minutes deep. Every NPU run went through `arbiter run npu`.
+- Benchmarks are single runs on a shared machine (`--development`, not `arbiter run --measure`).
 
 ## Spec impact
 
