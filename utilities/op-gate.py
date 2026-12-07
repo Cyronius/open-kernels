@@ -104,6 +104,7 @@ NOT_AUTOMATED = {
     # at any width (the old (3, 2048) point came from an oflm serve run).
     "router": "no per-geometry fixture",
     "moe": "no per-geometry fixture (whole-layer MoE block only)",
+    "attn_gemma4": "the E2B / E4B kinds are validated by OPEN-FAMILY-GEMMA4's replica slice, not a per-shape fixture",
 }
 
 
