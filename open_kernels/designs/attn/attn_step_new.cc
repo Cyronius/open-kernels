@@ -13,7 +13,9 @@ void attn_step_new(const bfloat16 *__restrict Kt, const bfloat16 *__restrict Vt,
     K[r] = Kt + attn_kvb(h0) * kHD;
     V[r] = Vt + attn_kvb(h0) * kHD;
   }
-#if !ATTN_NULL
+#if !ATTN_NULL && ATTN_KVS_FUSE
+  attn_rowb_impl(K, V, qs, oacc, ml, 0x100u ATTN_H0_ARG);   // ATTN_BLOCK_ONLY's last block: new row last, the rest masked
+#elif !ATTN_NULL
   attn_rowb_impl(K, V, qs, oacc, ml, 1u ATTN_H0_ARG);
 #else
   (void)K; (void)V; (void)qs; (void)oacc; (void)ml;

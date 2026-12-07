@@ -185,6 +185,12 @@
 // max and its exponentials over the block. 0 = what every family compiles.
 #define ATTN_KVS_BLOCK_ONLY 0
 #endif
+#ifndef ATTN_KVS_FUSE
+// 1 (with ATTN_KVS_BLOCK_ONLY): the tail element's real rows and the new row share ONE block, the new row in
+// the last slot and the slots between masked -- ATTN_BLOCK_ONLY's peeled last block -- so the KVSLICE walk
+// groups rows as the broadcast walk does and its logits match it (and the verify image's) bit for bit.
+#define ATTN_KVS_FUSE 0
+#endif
 #ifndef ATTN_NHL
 #define ATTN_NHL ATTN_NH     // heads THIS core owns; < ATTN_NH splits attention over several cores
 #endif
@@ -531,6 +537,9 @@ static inline void attn_meta_impl(const uint8_t *__restrict m0, const uint8_t *_
   pb[5] = p[1] - pb[4] * (int32_t)kRB;
 #if ATTN_KVS
   pb[6] = pb[5] > 0;           // the window is padded to whole blocks, so the remainder rows share one more element
+#if ATTN_KVS_FUSE
+  pb[7] = pb[6] ? 0 : 1;       // no tail element: the new row's block runs on its own
+#endif
 #endif
 #endif
 }
@@ -1524,6 +1533,19 @@ __attribute__((noinline)) inline void attn_rowb_impl(const bfloat16 *const *__re
 #elif ATTN_KVS_BLOCK_ONLY
   // The padding slots [m_lo, kRB), -1e30 as the padding lanes are, by one select over the block's scores
   // (ATTN_BLOCK_WIN's store loop below crashed llvm-aie in copyPhysReg on this kernel, 2026-11-17).
+#if ATTN_KVS_FUSE
+  // bit 8 of m_lo: the new row sits in the last slot, so only slots [m_lo, kRB - 1) are padding
+  if (m_lo & 0x100u) {
+    const unsigned b = (m_lo & 0xffu) * kNL, e = (kRB - 1u) * kNL;
+    aie::mask<kPV> mk;
+#if ATTN_RB * (ATTN_NHL >= 8 ? ATTN_NHL : 8) <= 32      // kPV
+    mk = aie::mask<kPV>::from_uint32((uint32_t)(((1ull << e) - 1ull) & ~((1ull << b) - 1ull)));
+#else
+    mk = aie::mask<kPV>::from_uint64(((1ull << e) - 1ull) & ~((1ull << b) - 1ull));
+#endif
+    aie::store_v(sv, aie::select(aie::load_v<kPV>(sv), aie::broadcast<float, kPV>(-1e30f), mk));
+  } else
+#endif
   if (m_lo < kRB) {
     const unsigned b = m_lo * kNL;
     aie::mask<kPV> mk;

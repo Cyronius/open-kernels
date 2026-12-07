@@ -587,8 +587,15 @@ if A is not None:
         ATTN_FLAGS_KVS = [f for f in ATTN_FLAGS if f != "-DATTN_BLOCK_ONLY=1"] + \
             ["-DATTN_KVS=1", "-DATTN_KVS_BLOCK_ONLY=1", "-DATTN_INTFP=1", "-DATTN_EXP32=1",
              f"-DATTN_TREE={int(NHL == 4)}"]                # what ATTN_BLOCK_ONLY turned on at four heads a core
-        if os.environ.get("QWEN35_AX_G5") == "1" and os.environ.get("QWEN35_AX_ACORES8") == "0":   # 4 heads a core: overflows
+        # the shared-K G5 scorer: on by default with 8 attention cores (KV8 adds its joint tree below); with 4 heads a
+        # core it overflows program memory, so there it is opt-in
+        _acores8 = os.environ.get("QWEN35_AX_ACORES8", "1") == "1"
+        if os.environ.get("QWEN35_AX_G5", "1" if _acores8 else "0") == "1":
             ATTN_FLAGS_KVS += ["-DATTN_G5=1", "-DATTN_KVH_MUL=1", "-DATTN_T8_UNROLL=4", "-DATTN_EXPA=0"]
+        # the tail rows and the new row in one block, as the broadcast walk and the verify image group them
+        KVFUSE = os.environ.get("QWEN35_AX_KVFUSE", "1") == "1"
+        if KVFUSE:
+            ATTN_FLAGS_KVS += ["-DATTN_KVS_FUSE=1"]
         E_W = RB * 2 * HD * 2                                  # one element: RB rows of [K slice | V slice]
     # ... on 2 cores a kv head at Tile(c, 4) (QWEN35_AX_ACORES8=1): half the heads a core, og joined in two memtiles
     KV8 = KVSL and os.environ.get("QWEN35_AX_ACORES8", "1") == "1"
@@ -642,7 +649,8 @@ def attn_kernels(inc, a, kvsl=False):
                 af("attn_init", [foacc, fml]),
                 af("attn_fin", [foacc, fml, u8_1k, u8_1k, b512, np.int32]),
                 af("attn_stepw", [kw, fq, foacc, fml, pb_ty, np.int32]),
-                af("attn_tailw", [kw, fq, foacc, fml, pb_ty, np.int32]),
+                (af("attn_tailw_new", [kw, b512, b512, fq, foacc, fml, pb_ty, np.int32]) if KVFUSE else
+                 af("attn_tailw", [kw, fq, foacc, fml, pb_ty, np.int32])),
                 af("attn_step_new", [b512, b512, fq, foacc, fml, np.int32])]
 
     h0_arg = [np.int32] if ACORES > 1 else []                  # only a split needs the head offset
@@ -752,11 +760,19 @@ def _attn(ain, aout, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb,
             e = kw.acquire(1)
             fsb(e, qs, oacc, ml, pb, h0)
             kw.release(1)
-        for _ in range_(pb[6]):
-            e = kw.acquire(1)
-            fs(e, qs, oacc, ml, pb, h0)
-            kw.release(1)
-        fsn(kout, vout, qs, oacc, ml, h0)
+        if KVFUSE:                                          # tail rows + new row in one block, else the new row's
+            for _ in range_(pb[6]):
+                e = kw.acquire(1)
+                fs(e, kout, vout, qs, oacc, ml, pb, h0)
+                kw.release(1)
+            for _ in range_(pb[7]):
+                fsn(kout, vout, qs, oacc, ml, h0)
+        else:
+            for _ in range_(pb[6]):
+                e = kw.acquire(1)
+                fs(e, qs, oacc, ml, pb, h0)
+                kw.release(1)
+            fsn(kout, vout, qs, oacc, ml, h0)
     elif BLOCK:
         # pb[4] full blocks off the fifo, then ONE peeled block of RB - 1 fifo rows and
         # the new position's row. The host streams exactly RB * (pb[4] + 1) - 1 cached
@@ -1032,7 +1048,8 @@ def attn8_kernels(inc, a):
             af("attn_init", [foacc, fml]),
             af("attn_fin", [foacc, fml, u8_1k, u8_1k, og, np.int32]),
             af("attn_stepw", [kw, fq, foacc, fml, pb_ty, np.int32]),
-            af("attn_tailw", [kw, fq, foacc, fml, pb_ty, np.int32]),
+            (af("attn_tailw_new", [kw, b512, b512, fq, foacc, fml, pb_ty, np.int32]) if KVFUSE else
+             af("attn_tailw", [kw, fq, foacc, fml, pb_ty, np.int32])),
             af("attn_step_new", [b512, b512, fq, foacc, fml, np.int32])]
 
 
@@ -1081,11 +1098,19 @@ def _attn8(ain, kw, aout, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb,
         e = kw.acquire(1)
         fsw(e, qs, oacc, ml, pb, h0)
         kw.release(1)
-    for _ in range_(pb[6]):
-        e = kw.acquire(1)
-        ftw(e, qs, oacc, ml, pb, h0)
-        kw.release(1)
-    fsn(kout, vout, qs, oacc, ml, h0)
+    if KVFUSE:                                              # tail rows + new row in one block, else the new row's
+        for _ in range_(pb[6]):
+            e = kw.acquire(1)
+            ftw(e, kout, vout, qs, oacc, ml, pb, h0)
+            kw.release(1)
+        for _ in range_(pb[7]):
+            fsn(kout, vout, qs, oacc, ml, h0)
+    else:
+        for _ in range_(pb[6]):
+            e = kw.acquire(1)
+            ftw(e, qs, oacc, ml, pb, h0)
+            kw.release(1)
+        fsn(kout, vout, qs, oacc, ml, h0)
     # gate element i holds heads 2i, 2i + 1 (HPE = 2): exactly core i's
     for i in range(2 * A.OG_AOUT_ELEMS):
         g = ain.acquire(1)
