@@ -112,3 +112,15 @@ they are moved.
   All runs gave SPEC IDENTICAL. Next suspects: the drafter's own GEMV weights (pack checked only on attn_k /
   conv_proj, not fc / kv / qkv on the NPU with real weights), the conv2 / mask-token path, and the
   selector lattice. Diff one drafter pass against OFLM's or the training repo's reference logits for the same taps.
+
+### 21:40 update: llama.cpp oracle
+
+PrismML llama.cpp (`~/code/llama.cpp`, `150c132fd`), CPU only (`--device none`), the same Bonsai 2 PQ2_0 GGUF and the
+same HF drafter GGUF, `--spec-type draft-dflash --spec-draft-n-max 3`, the Fibonacci code prompt, 96 tokens greedy:
+draft acceptance 0.633 (62 of 98), mean accepted length 2.88. So the drafter file and its pairing with this target are
+fine, and the NPU port's ~1.25 is a port bug. Checked and ruled out by reading: the embedding the drafter borrows
+(`embed_row` un-rotates PrismML's PQ2_0 `token_embd`), the Hadamard block size and normalization (1024, 1/32), the
+folded-weight list, and `sample_from_anchor` (llama.cpp applies it to DSpark only; plain DFlash reads the mask rows,
+as the port does). Next: dump one drafter pass's per-layer hidden states and row logits from llama.cpp
+(`GGML_SCHED` eval callback on the draft context) and from the NPU port for the same taps, and find the first layer
+that differs.
