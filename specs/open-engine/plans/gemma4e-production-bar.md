@@ -191,6 +191,54 @@ What is left, largest first:
 4. **Host stages, 0.8-1.5 ms a token:** the per-layer-input projection (2560 x 10,752 on the host in f32 and
    doubles) and 42 per-layer `act` syncs. The token embedding and the per-layer embedding row gathers are small.
 
+### bf16 q and p on the global walk (2026-12-07, branch `gemma4e-decode-hi`)
+
+Goal: 32K decode at 1.7x the floor or less. Not reached: E4B is at 1.95x and E2B at 2.26x.
+
+The global kinds' G5 scorer now runs on bf16 q and p (`ATTN_HI_ONLY`, `ATTN_EXPA=3`). `G4E_HI=0` at export gives
+the f32 split back. Kernel sets: `~/models/gemma-4-E{4,2}B-it-NPU2/open_kernels_q40kv2`, next to `open_kernels_q40kv`.
+
+The gates, against `open_kernels_q40kv` on both models:
+- **Tokens:** identical on both models: 64 tokens on the short prompt and 24 at 2,098, 8,018 and 32,018.
+- **Logits:** first three steps at 2K and 32K, cosine 0.999994 or better, largest difference 0.107.
+- **32K needle:** E4B `q40kv2` through `phlegm serve --max-ctx 40960 --timeout 5400` (`context_recall.py`, Gemma 4
+  turn template, seed 1): three keys in 32,736 prompt tokens, "silver,green,violet", exact, 209 s for the request.
+
+Decode in ms a token (CLI, `--gemm-block`):
+
+| model | set | short | 2,098 | 8,018 | 32,018 |
+|---|---|---|---|---|---|
+| E4B | `q40kv` | 60 | 74 | 87 | 142 |
+| E4B | `q40kv2` | **60** | **73** | **85** | **135** |
+| E4B | floor | 50.7 | 52.7 | 55.8 | 69.1 |
+| E4B | ratio | 1.18x | 1.39x | 1.52x | 1.95x |
+| E2B | `q40kv` | 35 | 44 | 53 | 93 |
+| E2B | `q40kv2` | **35** | **43** | **49** | **77** |
+| E2B | floor | 25.0 | 25.9 | 27.5 | 34.1 |
+| E2B | ratio | 1.40x | 1.66x | 1.78x | 2.26x |
+
+The global walk is now bound by its stream, not by the cores. An `ATTN_NULL` build of E2B (bf16 set, the walk's
+arithmetic compiled out, every DMA kept) spends 16.1 ms on the dense kind and 22.6 on dense_shared at 32K, against
+17.6 and 24.6 with the arithmetic. That is about 11-12 GB/s of K and V rows a stream, the one-shim-stream rate in
+R-0012 (F-0199). The rest of the gap to the floor is the window's bytes through one MM2S channel a kind.
+
+Tried and dropped:
+- **Joint score tree (`ATTN_G5_JT`, E2B RB4):** 84 ms at 32K against 77, the same tokens.
+- **Memtile split per kv head (E4B, RB4 at one kv head a core):** exported (program memory 14.5 of 16 KB), but
+  the first decode dispatch timed out (ERT state 8, layer 5). Not debugged: at a stream-bound walk, RB4 on E4B
+  cuts calls, not bytes.
+- **The window's V halves on `ain`, the K halves on the window stream (two channels a kind):** slower, E2B 84 ms
+  at 32K (E4B unchanged at 135), and the tokens diverged from the second step. The per-token `ain` length patch or
+  the broadcast `ain` order is the likely fault; not debugged after the timing showed no gain.
+
+What would close the gap, largest first:
+1. **Fewer bytes a row:** an 8-bit K and V cache for the global kinds (per-row scale), half the stream's bytes.
+   The prefill image writes the same cache, so its writer changes too, and the numerics gate applies.
+2. **More channels a window:** the two kinds' channels (columns 6 and 7) are idle while the other kind runs. A
+   kind that used both needs a route from one channel to two sets of cores, which IRON's object FIFOs do not
+   give (packet-switched flows would).
+3. **The final norm and head in the layer image** (about 3 ms a token, item 2 above), not tried here.
+
 ## Spec impact
 
 New requirements (names provisional):

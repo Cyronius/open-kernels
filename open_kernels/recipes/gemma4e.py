@@ -143,6 +143,8 @@ def probe_env() -> dict[str, str]:
         e["G4E_G5"] = "0"
     if not kv_pair():
         e["G4E_KVPAIR"] = "0"
+    if os.environ.get("G4E_HI", "1") != "1":
+        e["G4E_HI"] = "0"
     return e
 
 

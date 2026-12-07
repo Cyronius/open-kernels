@@ -70,7 +70,9 @@ def attn_flags(G, probe_env) -> list[str]:
         if not G.VNORM:
             f.append("-DATTN_INTFP=1")
         if os.environ.get("G4E_G5", "1") == "1":           # the G5 block scorer (attn.h), its rows unrolled by 4
-            f += ["-DATTN_G5=1", "-DATTN_T8_UNROLL=4", "-DATTN_KVH_MUL=1", "-DATTN_EXPA=0"]
+            f += ["-DATTN_G5=1", "-DATTN_T8_UNROLL=4", "-DATTN_KVH_MUL=1"]
+            # bf16 q and p (attn.h ATTN_HI_ONLY): 93 -> 77 ms on E2B at 32K, the same tokens; G4E_HI=0 gives f32 back
+            f += ["-DATTN_HI_ONLY=1", "-DATTN_EXPA=3"] if os.environ.get("G4E_HI", "1") == "1" else ["-DATTN_EXPA=0"]
     if G.QLOCAL:
         raise ValueError("dxkit: ATTN_QLOCAL is the 12B's (dx.py); no E-series kind needs it")
     for _k, _v in probe_env.items():                       # ATTN_NULL / ATTN_ABL: see attn.h.
