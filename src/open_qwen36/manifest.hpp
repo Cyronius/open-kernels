@@ -74,6 +74,7 @@ struct PackOp {
                                                                         ///< direction-exact under RMSNorm, not what
                                                                         ///< llama.cpp computes (it multiplies instead)
     uint64_t period = 0, take = 0, offset = 0, kheads = 0, vperk = 0, vdim = 0, v0 = 0, vaxis = 0;
+    uint64_t planes = 0;                                                ///< q35_t2ab: ternary planes a lane
     uint64_t dst_rows = 0;                                              ///< transpose: pad the
                                                                         ///< destination row to this
                                                                         ///< many values, tail zeroed
@@ -230,6 +231,9 @@ struct GemmBlockProgram {
     // linear: the out projection's GEMM returns 2 x hidden rows, the hi and lo halves of a q8
     // weight's exact q4_1 split, and the host adds them (OPEN-PREFILL-BATCH)
     bool out_split = false;
+    /// OPEN-GEMM-T2-AB: program[0] also writes alpha | beta as ab_planes ternary planes of 2 x ab_lanes rows
+    /// after its qkv | z rows; the host sums the planes in place of its own alpha / beta products
+    uint64_t ab_planes = 0, ab_lanes = 0;
     bool y_tn = false;            ///< OPEN-GEMM-T2: every GEMM's y is [T, N], token-major
     uint64_t x_tile_k = 64;       ///< k per activation tile (128 for OPEN-GEMM-T2)
     bool x_bfp = false;           ///< x streams as bfp16ebs8 tiles, 9 B per 8 values (GQP_XBFP)

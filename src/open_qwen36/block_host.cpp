@@ -894,7 +894,8 @@ void deltanet_block(const DeltaGeom& g, const float* qkv, const float* z, const 
     auto* conv_fp32 = static_cast<float*>(history);
     const auto tp0 = std::chrono::steady_clock::now();
     const size_t dim = g.head_dim, key_w = g.key_heads * dim, vw = g.value_heads * dim, nch = 2 * key_w + vw;
-    if (!g.key_heads || !g.value_heads || g.value_heads % g.key_heads || g.t_real > g.T || g.s_rows < dim || g.lanes < g.value_heads)
+    if (!g.key_heads || !g.value_heads || g.value_heads % g.key_heads || g.t_real > g.T || g.s_rows < dim || g.lanes < g.value_heads ||
+        (g.ab && (g.ab_lanes < g.value_heads || !g.ab_planes || g.ab_ld < 2 * g.ab_lanes * g.ab_planes)))
         throw std::runtime_error("open_qwen36: deltanet_block: inconsistent geometry");
     const size_t R = g.t_real;
     const float inv_sqrt = 1.0f / std::sqrt(static_cast<float>(dim));
@@ -962,7 +963,19 @@ void deltanet_block(const DeltaGeom& g, const float* qkv, const float* z, const 
             std::copy(c.begin() + 2 * key_w, c.end(), V.begin() + t * vw);
             // sixteen lanes held in registers across all of hid, each summed over i in the same order as before
             const float* x = xn + t * g.hid;
-            const size_t lanes = g.lanes, hid = g.hid;
+            const size_t lanes = g.ab ? 0 : g.lanes, hid = g.hid;
+            if (g.ab) {
+                const float* y = g.ab + t * g.ab_ld;
+                for (size_t h = 0; h < g.value_heads; ++h) {
+                    float a = 0.f, b = 0.f;
+                    for (size_t p = 0; p < g.ab_planes; ++p) {
+                        a += y[p * 2 * g.ab_lanes + h];
+                        b += y[p * 2 * g.ab_lanes + g.ab_lanes + h];
+                    }
+                    al[h] = a;
+                    be[h] = b;
+                }
+            }
             size_t h0 = 0;
             for (; h0 + 16 <= lanes; h0 += 16) {
                 __m256 a0 = _mm256_setzero_ps(), a1 = a0, b0 = a0, b1 = a0;

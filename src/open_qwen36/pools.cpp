@@ -1742,7 +1742,7 @@ uint64_t op_bytes(const PackOp& op, size_t chunk_bytes) {
     if (op.op == "bfp16_gemm") return op.n_total * op.ksplit * op.in_dim / 8 * BFP16_BLOCK_BYTES;
     if (op.op == "gp_bfp16") return op.n_total * op.in_dim / 8 * BFP16_BLOCK_BYTES;
     if (op.op == "gp_mx4") return op.experts * op.expert_bytes;
-    if (op.op == "q35_t2" || op.op == "t2_perm") return op.nch * op.chunk_bytes;
+    if (op.op == "q35_t2" || op.op == "t2_perm" || op.op == "q35_t2ab") return op.nch * op.chunk_bytes;
     return op.op == "bf16_gemm" || op.op == "q35_bf16" ? op.nch * 2 * 8192 : op.nch * chunk_bytes;
 }
 
@@ -2260,6 +2260,91 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
             if (!t2_chunk(q4, dst + op.dst + c * stride, stride)) bad = static_cast<long long>(c);
         });
         if (bad >= 0) fail("q35_t2 " + name + ": chunk " + std::to_string(bad.load()) + " is not exact ternary");
+    } else if (op.op == "q35_t2ab") {
+        // OPEN-GEMM-T2-AB: the bf16 alpha | beta projections as `planes` ternary planes in t2 chunks, rows
+        // [plane][alpha lanes | beta lanes]; the planes sum to the projection, rotated like the GEMM's x
+        const size_t lanes = op.rows, hid = op.in_dim, P = op.planes, stride = op.chunk_bytes;
+        const size_t rows = 2 * lanes * P, ncol = hid / 256, ng = hid / 128;
+        if (!lanes || !P || rows % 32 || hid % 256 || stride < T2_BODY || stride % 64 || op.nch != rows / 32 * ncol)
+            fail("q35_t2ab " + op.tensor + ": " + std::to_string(op.nch) + " chunks for " + std::to_string(P) +
+                 " planes of 2 x " + std::to_string(lanes) + " lanes over " + std::to_string(hid));
+        bounds(op, op.nch * stride, dst_bytes);
+        PackOp a = op;
+        a.op = "q35_t";
+        a.cols = hid;
+        a.dst_rows = 0;
+        PackOp b = a;
+        b.tensor = op.up;
+        const std::vector<float> va = q35_values(a, m, layer), vb = q35_values(b, m, layer);
+        const auto* g = dynamic_cast<const GgufFile*>(&m);
+        const size_t block = g ? g->prism_block() : 0;
+        std::vector<float> W(2 * lanes * hid);
+        for (size_t i = 0; i < hid; ++i)
+            for (size_t j = 0; j < lanes; ++j) {
+                W[j * hid + i] = va[i * lanes + j];
+                W[(lanes + j) * hid + i] = vb[i * lanes + j];
+            }
+        if (block) {
+            if (hid % block) fail("q35_t2ab: hidden " + std::to_string(hid) + " is not whole Hadamard blocks");
+            const float norm = 1.0f / std::sqrt(static_cast<float>(block));
+            for (size_t r = 0; r < 2 * lanes; ++r)
+                for (size_t b0 = 0; b0 < hid; b0 += block) {
+                    float* v = W.data() + r * hid + b0;
+                    for (size_t h = 1; h < block; h <<= 1)
+                        for (size_t i = 0; i < block; i += 2 * h)
+                            for (size_t j = i; j < i + h; ++j) {
+                                const float x = v[j], y = v[j + h];
+                                v[j] = x + y;
+                                v[j + h] = x - y;
+                            }
+                    for (size_t j = 0; j < block; ++j) v[j] *= norm;
+                }
+        }
+        // greedy residual planes: scale = max / 1.5 picks the codes, then the least-squares scale for them
+        std::vector<uint8_t> code(rows * hid, 1);
+        std::vector<uint16_t> scale(rows * ng, 0);
+        for (size_t r = 0; r < 2 * lanes; ++r)
+            for (size_t gi = 0; gi < ng; ++gi) {
+                double res[128];
+                for (size_t k = 0; k < 128; ++k) res[k] = W[r * hid + gi * 128 + k];
+                for (size_t p = 0; p < P; ++p) {
+                    double mx = 0;
+                    for (double v : res) mx = std::max(mx, std::fabs(v));
+                    const float s0 = bf16_to_f32(f32_to_bf16(static_cast<float>(mx / 1.5)));
+                    if (!(s0 > 0)) break;
+                    int q[128];
+                    double num = 0, den = 0;
+                    for (size_t k = 0; k < 128; ++k) {
+                        q[k] = static_cast<int>(std::max(-1.0, std::min(1.0, std::nearbyint(res[k] / s0))));
+                        num += q[k] * res[k];
+                        den += q[k] * q[k];
+                    }
+                    const uint16_t sb = den > 0 ? f32_to_bf16(static_cast<float>(num / den)) : 0;
+                    const double s = bf16_to_f32(sb);
+                    const size_t row = p * 2 * lanes + r;
+                    scale[row * ng + gi] = sb;
+                    for (size_t k = 0; k < 128; ++k) {
+                        code[row * hid + gi * 128 + k] = static_cast<uint8_t>(q[k] + 1);
+                        res[k] -= q[k] * s;
+                    }
+                }
+            }
+        const auto perm = std_perm(op.nch, hid);
+        pack_dynamic(op.nch, [&](size_t c) {
+            uint8_t* o = dst + op.dst + c * stride;
+            std::memset(o, 0, stride);
+            const size_t row0 = 32 * (perm[c] / ncol), col0 = 256 * (perm[c] % ncol);
+            uint16_t sc[64];
+            for (unsigned gg = 0; gg < 2; ++gg)
+                for (unsigned r = 0; r < 32; ++r) sc[gg * 32 + r] = scale[(row0 + r) * ng + col0 / 128 + gg];
+            std::memcpy(o, sc, 128);
+            for (unsigned k = 0; k < 256; ++k)
+                for (unsigned p = 0; p < 8; ++p) {
+                    unsigned byte = 0;
+                    for (unsigned j = 0; j < 4; ++j) byte |= unsigned{code[(row0 + 8 * j + p) * hid + col0 + k]} << (2 * j);
+                    o[128 + (k >> 3) * 64 + (k & 7) * 8 + p] = static_cast<uint8_t>(byte);
+                }
+        });
     } else if (op.op == "q35_q8") {
         // a GGUF [out, in] matrix streamed at q8: q8_perm's half-tiles of the q8 chunks q35_chunk8
         // builds, through q35_mat's maps. `nch` counts pool half-tiles (5120 B each), as for q8_perm.

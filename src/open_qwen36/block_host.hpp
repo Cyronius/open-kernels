@@ -105,6 +105,10 @@ struct DeltaGeom {
     size_t lanes = 0;       ///< columns of the packed alpha / beta projection (the value heads, padded)
     size_t s_rows = 0;      ///< rows of one head's S in the state buffer (head_dim real, the rest zero)
     double eps = 1e-6;      ///< the gated norm's eps
+    /// OPEN-GEMM-T2-AB: alpha / beta logits from the GEMM, token t's at ab + t * ab_ld as ab_planes
+    /// planes of [ab_lanes alpha | ab_lanes beta] that sum to them; null = the host's own Wa / Wb products
+    const float* ab = nullptr;
+    size_t ab_ld = 0, ab_planes = 0, ab_lanes = 0;
 };
 
 /// What one verify block's DeltaNet produced per token, enough to put the layer's state back

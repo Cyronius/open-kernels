@@ -1081,6 +1081,19 @@
         "src/open_qwen36/manifest.cpp": "f4c2342f0f7b3d317f90cba2b704053221a4715f85e25441841bb3a3e94f8471",
         "src/open_qwen36/manifest.hpp": "ad707261b2c882bb52a5a416536835a83f78c512ea83591851e156ed9b962d3c"
       }
+    },
+    {
+      "id": "t2-ab-rows",
+      "origin": "open-kernels: OPEN-GEMM-T2-AB, the linear layer's alpha / beta projections as 8 ternary planes in the t2 qkv|z block GEMM (pools q35_t2ab, gemm_block ab_planes / ab_lanes, deltanet_block sums the planes instead of its Wa / Wb products)",
+      "files": {
+        "src/open_qwen36/block_host.cpp": "b0d22504c0266f2f5a74146ec2870f720477173ad91c3bb93accac701c79c865",
+        "src/open_qwen36/block_host.hpp": "2af860f8f7d42df9c36962f4652c1d9d052d70f2f3b9dc3e369ad0d3e93c01c3",
+        "src/open_qwen36/block_host_test.cpp": "4c75aa1bb238f51bb862ca29b8fad9e940cb6722b8688d4e3620c8cac9ab714e",
+        "src/open_qwen36/core.cpp": "ffa1cfc49343da1783f28f7dbef368dc8ef7941241def3c038b633ad49456a27",
+        "src/open_qwen36/manifest.cpp": "97a8c23ecef8f6d81431ecc88ced746348d56bd9cd494efea560c164e680842b",
+        "src/open_qwen36/manifest.hpp": "70e60e3695280c1751b8a638349bf8bba25c4128a7bb84e67d1a9d8d5f0714e1",
+        "src/open_qwen36/pools.cpp": "8413a06445c1bb1a88b65ec29f45ed1c163a49afe2eaec1150f1e7d6baa411c7"
+      }
     }
   ]
 }

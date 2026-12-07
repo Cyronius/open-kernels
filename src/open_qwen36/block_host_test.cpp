@@ -248,6 +248,32 @@ int main(int argc, char** argv) {
         bool zero_tail = true;
         for (size_t i = t_real * g.value_heads * g.head_dim; i < og.size(); ++i) zero_tail = zero_tail && og[i] == 0.f;
         check(zero_tail, "deltanet_block: og past t_real is zero");
+
+        // OPEN-GEMM-T2-AB: alpha / beta given as planes that sum to xn . Wa / Wb (here two planes, halves)
+        const size_t L = g.lanes, P = 2, ld = 2 * L * P + 3;
+        std::vector<float> ab(T * ld, 0.f);
+        for (size_t t = 0; t < T; ++t)
+            for (size_t h = 0; h < L; ++h) {
+                double a = 0, b = 0;
+                for (size_t i = 0; i < hid; ++i) {
+                    a += double(xn[t * hid + i]) * Wa[i * L + h];
+                    b += double(xn[t * hid + i]) * Wb[i * L + h];
+                }
+                for (size_t p = 0; p < P; ++p) {
+                    ab[t * ld + p * 2 * L + h] = float(a / P);
+                    ab[t * ld + p * 2 * L + L + h] = float(b / P);
+                }
+            }
+        host::DeltaGeom ga = g;
+        ga.ab = ab.data(); ga.ab_ld = ld; ga.ab_planes = P; ga.ab_lanes = L;
+        auto conv2 = to_bf16(read<float>(dir, "conv_state.f32"));
+        auto S2 = read<float>(dir, "S.f32");
+        std::vector<float> og2(og.size());
+        std::vector<float> no(Wa.size(), std::nanf(""));
+        host::deltanet_block(ga, qkv.data(), z.data(), xn.data(), convw.data(), no.data(), no.data(), A.data(), dtb.data(),
+                             nw.data(), conv2.data(), S2.data(), og2.data());
+        const double e3 = maxrel(og2, read<float>(dir, "out_og_lin.f32"));
+        check(e3 < 1e-3, "deltanet_block: og from GEMM alpha / beta planes, Wa / Wb unread (maxrel " + std::to_string(e3) + ")");
     }
 
     // ---- the verify route's rollback (OPEN-SPEC-VERIFY)

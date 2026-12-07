@@ -5888,13 +5888,14 @@ void Core::block_layer_linear(int l, float* xres, size_t T, size_t t_real, size_
     host::rmsnorm_rows(xres, T, hid, hc.ln.data(), gb.eps, xn);
     timing_.part1_ms += ms_since(tn);
     timing_.prenorm_ms += ms_since(tn);
-    const float* yq = gemm_run(gb.program[0], xn, T, hid, nch + vw, l);
+    const size_t nab = 2 * gb.ab_lanes * gb.ab_planes;   // OPEN-GEMM-T2-AB rows after qkv | z
+    const float* yq = gemm_run(gb.program[0], xn, T, hid, nch + vw + nab, l);
     float* qkv = BlockScratch::fit(bs_.part[0], T * nch);
     float* z = BlockScratch::fit(bs_.part[1], T * vw);
     {
         auto tt = std::chrono::steady_clock::now();
         const host::TransposePart parts[2] = {{qkv, 0, nch}, {z, nch, vw}};
-        if (gb.y_tn) host::split_rows(yq, T, nch + vw, parts, 2);
+        if (gb.y_tn) host::split_rows(yq, T, nch + vw + nab, parts, 2);
         else host::transpose_parts(yq, T, parts, 2);
         timing_.part1_ms += ms_since(tt);
         timing_.gemm_tr_ms += ms_since(tt);
@@ -5913,6 +5914,10 @@ void Core::block_layer_linear(int l, float* xres, size_t T, size_t t_real, size_
     g.key_heads = gb.key_heads; g.value_heads = gb.value_heads; g.head_dim = gb.head_dim; g.taps = gb.conv_kernel;
     g.key_head_tiled = gb.key_head_tiled;
     g.lanes = hc.lanes; g.s_rows = gb.s_rows; g.eps = gb.eps; g.conv_f32 = gb.conv_f32;
+    if (nab) {
+        g.ab = yq + nch + vw;
+        g.ab_ld = nch + vw + nab; g.ab_planes = gb.ab_planes; g.ab_lanes = gb.ab_lanes;
+    }
     float* og = BlockScratch::fit(bs_.og, T * vw);
     auto t0 = std::chrono::steady_clock::now();
     double phase[2] = {0, 0};
@@ -6636,10 +6641,12 @@ void Core::layer_linear_staged(int l, float* xres, size_t B, size_t T, size_t N)
     g.key_heads = gb.key_heads; g.value_heads = gb.value_heads; g.head_dim = gb.head_dim; g.taps = gb.conv_kernel;
     g.key_head_tiled = gb.key_head_tiled;
     g.lanes = hc.lanes; g.s_rows = gb.s_rows; g.eps = gb.eps; g.conv_f32 = gb.conv_f32;
+    const size_t nab = 2 * gb.ab_lanes * gb.ab_planes;   // OPEN-GEMM-T2-AB rows after qkv | z
+    g.ab_ld = nch + vw + nab; g.ab_planes = gb.ab_planes; g.ab_lanes = gb.ab_lanes;
     for (size_t base = 0; base < B; base += window) {
         const size_t count = std::min(window, B - base);
         // DeltaNet still goes block by block in order: S and the conv rows chain through it
-        gemm_phase(l, gb.program[0], count, T, hid, nch + vw,
+        gemm_phase(l, gb.program[0], count, T, hid, nch + vw + nab,
                    [&](size_t slot) -> const float* {
                        const size_t b = base + slot;
                        auto tn = std::chrono::steady_clock::now();
@@ -6655,11 +6662,13 @@ void Core::layer_linear_staged(int l, float* xres, size_t B, size_t T, size_t N)
                        float* z = BlockScratch::fit(bs_.part[1], T * vw);
                        auto tt = std::chrono::steady_clock::now();
                        const host::TransposePart parts[2] = {{qkv, 0, nch}, {z, nch, vw}};
-                       if (y_rows_) host::split_rows(yq, T, nch + vw, parts, 2);
+                       if (nab && !y_rows_) throw std::runtime_error("open_qwen36: alpha / beta GEMM rows need token-major y");
+                       if (y_rows_) host::split_rows(yq, T, nch + vw + nab, parts, 2);
                        else host::transpose_parts(yq, T, parts, 2);
                        timing_.part1_ms += ms_since(tt);
                        timing_.gemm_tr_ms += ms_since(tt);
                        g.t_real = std::min(T, N - b * T);
+                       g.ab = nab ? yq + nch + vw : nullptr;
                        auto t0 = std::chrono::steady_clock::now();
                        double phase[2] = {0, 0};
                        host::deltanet_block(g, qkv, z, xn_ring + (slot & 1) * T * hid, hc.convw.data(), hc.Wa.data(), hc.Wb.data(),

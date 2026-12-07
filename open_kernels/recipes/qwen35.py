@@ -305,7 +305,51 @@ def gemm_route(spec: ModelSpec, flash: bool = False, bf16: bool = False) -> dict
         return None
     if M.is_t2(spec):
         _t2_gemm_weights(route, plan)
+        if spec.hadamard and spec.has_linear and os.environ.get("QWEN35_T2_AB", "1") != "0":
+            _t2_ab_rows(spec, route)
     return route
+
+
+T2_AB_PLANES = 8      # ~3.6e-3 relative weight error, below the x operand's bfp16 rounding (measured 2026-12-07)
+
+
+def _t2_ab_rows(spec: ModelSpec, route: dict) -> None:
+    """OPEN-GEMM-T2-AB: the linear layer's bf16 alpha / beta projections ride the qkv | z GEMM as
+    T2_AB_PLANES ternary planes each (pools.cpp q35_t2ab), so the host only sums planes instead of
+    two [hidden x lanes] products a token. QWEN35_T2_AB=0 at export leaves them on the host."""
+    lanes = spec.lin_value_heads
+    rows = 2 * lanes * T2_AB_PLANES
+    gb = route["layer_types"].get(LINEAR)
+    if gb is None or rows % 256:
+        return
+    hid = spec.hidden
+    step = gb["program"][0]
+    old = step["kernel"]
+    n_old = gb["qkv_dim"] + gb["vw"]
+    n_new = n_old + rows
+    name = old.replace(f"n{n_old}_", f"n{n_new}_")
+    assert name != old and step["args"][0] == "gqkvz_w", step
+    w = gb["weights"]["gqkvz_w"]["pack"]
+    end = sum(op["nch"] * op["chunk_bytes"] for op in w)
+    w.append({"op": "q35_t2ab", "tensor": M._G + "ssm_alpha.weight", "up": M._G + "ssm_beta.weight", "dst": end,
+              "nch": rows // 32 * (hid // 256), "in_dim": hid, "chunk_bytes": M.T2_CHUNK, "rows": lanes,
+              "cols": hid, "planes": T2_AB_PLANES, **M.gguf_vtile(spec, 0, 1)})
+    gb["program"][0] = {**step, "kernel": name, "args": ["gqkvz_w", step["args"][1], f"gemm_y_n{n_new}"]}
+    gb["ab_planes"], gb["ab_lanes"] = T2_AB_PLANES, lanes
+    b = dict(route["builds"][old])
+    b["env"] = {**b["env"], "GQP_N": str(n_new)}
+    b["build_dir"] = b["build_dir"].replace(f"_n{n_old}_", f"_n{n_new}_")
+    route["builds"][name] = b
+    route["kernels"][name] = {**route["kernels"][old], "insts": f"{name}/insts.bin", "build": name}
+    route["globals"][f"gemm_y_n{n_new}"] = n_new * gb["t"] * 4
+    if not any(s["kernel"] == old for g in route["layer_types"].values()
+               for s in g["program"] + g.get("ffn_program", [])):
+        for k in ("builds", "kernels"):
+            route[k].pop(old)
+        route["globals"].pop(f"gemm_y_n{n_old}", None)
+        for ctx, path in route["contexts"].items():
+            if path.startswith(f"{old}/"):
+                route["contexts"][ctx] = f"{name}/final.xclbin"
 
 
 def _t2_gemm_weights(route: dict, plan: dict) -> None:
@@ -392,7 +436,7 @@ def probe_env() -> dict[str, str]:
     e = dict(_attn_probe_env())
     for k in ("OPEN_LAYER_ONE_CTX", "OPEN_LAYER_TAIL", "OPEN_LAYER_VERIFY", "QWEN35_GGUF_BLOCK", "QWEN35_GGUF_FLASH",
               "QWEN35_GGUF_FLASH_MAX_CTX", "QWEN35_GGUF_BF16", "QWEN35_GGUF_VERIFY", "QWEN35_GGUF_AX_BLOCK4",
-              "QWEN35_AX_KVSLICE", "QWEN35_AX_G5", "QWEN35_AX_ACORES8", "DUX_KVSLICE"):
+              "QWEN35_AX_KVSLICE", "QWEN35_AX_G5", "QWEN35_AX_ACORES8", "DUX_KVSLICE", "QWEN35_T2_AB"):
         if os.environ.get(k) is not None:
             e[k] = os.environ[k]
     return e
@@ -524,6 +568,8 @@ GGUF_DENSE_MAT = {"mlp.up_proj.weight": "ffn_up.weight", "mlp.gate_proj.weight":
 
 def _gguf_proj(spec: ModelSpec, op: dict) -> dict:
     """A std_perm / q8_perm projection (or a route weight's std_perm split half) -> q35_mat / q35_q8."""
+    if op["op"] == "q35_t2ab":
+        return op
     stem = op["tensor"].replace("model.layers.{l}.", "")
     name = GGUF_DENSE_MAT.get(stem) or M.GGUF_MAT.get(stem)
     if not name:

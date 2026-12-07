@@ -64,6 +64,7 @@ PackOp parse_op(const json& j, const std::string& where) {
     p.cols = j.value("cols", 0ull);
     p.elem = j.value("elem", 0ull);
     p.dst_rows = j.value("dst_rows", 0ull);
+    p.planes = j.value("planes", 0ull);
     p.split = j.value("split", "");
     p.via = j.value("via", "");
     p.fold = j.value("fold", 1.0);
@@ -119,6 +120,8 @@ PackOp parse_op(const json& j, const std::string& where) {
         p.op == "q35_mat" || p.op == "q35_q8" || p.op == "q35_bf16" || p.op == "q35_lmhead" || p.op == "q35_lmhead6" || p.op == "q35_t" ||
         p.op == "q35_vec" || p.op == "q35_conv" || p.op == "q35_t2" || p.op == "t2_perm") {
         if (p.tensor.empty()) fail(where, p.op + " without a tensor");
+    } else if (p.op == "q35_t2ab") {
+        if (p.tensor.empty() || p.up.empty()) fail(where, "q35_t2ab without its alpha tensor and its beta (up)");
     } else if (p.op == "expert_stripes" || p.op == "expert_stripes_gguf" || p.op == "q35_stripes" || p.op == "gx_ug" || p.op == "gx_ug_mx4") {
         if (p.up.empty() || p.gate.empty()) fail(where, p.op + " without up / gate");
     } else if (p.op == "gp_mx4") {
@@ -143,6 +146,8 @@ PackOp parse_op(const json& j, const std::string& where) {
     else if (p.op == "conv_transpose") need_all({{"taps", p.taps}, {"groups", p.groups}, {"width", p.width}});
     else if (p.op == "q35_mat" || p.op == "q35_q8" || p.op == "q35_bf16") need_all({{"nch", p.nch}, {"in_dim", p.in_dim}});
     else if (p.op == "q35_t2" || p.op == "t2_perm") need_all({{"nch", p.nch}, {"in_dim", p.in_dim}, {"chunk_bytes", p.chunk_bytes}});
+    else if (p.op == "q35_t2ab")
+        need_all({{"nch", p.nch}, {"in_dim", p.in_dim}, {"chunk_bytes", p.chunk_bytes}, {"rows", p.rows}, {"planes", p.planes}});
     else if (p.op == "q35_stripes") need_all({{"stripe_bytes", p.stripe_bytes}, {"stripes", p.stripes}, {"experts", p.experts}});
     else if (p.op == "q35_down") need_all({{"expert_bytes", p.expert_bytes}, {"experts", p.experts}});
     else if (p.op == "q35_lmhead") need_all({{"in_dim", p.in_dim}});
@@ -514,6 +519,10 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
             g.y_tn = gj.value("y_tn", false);
             g.x_tile_k = gj.value("x_tile_k", uint64_t{64});
             g.x_bfp = gj.value("x_bfp", false);
+            g.ab_planes = gj.value("ab_planes", uint64_t{0});
+            g.ab_lanes = gj.value("ab_lanes", uint64_t{0});
+            if (g.ab_planes && (g.kind != "linear" || !g.ab_lanes || !g.y_tn))
+                fail(gw, "ab_planes is the token-major linear route's (OPEN-GEMM-T2-AB), with ab_lanes");
             if (g.x_tile_k != 64 && g.x_tile_k != 128) fail(gw, "x_tile_k must be 64 or 128");
             if (g.y_tn && g.kind == "dense") fail(gw, "y_tn is the linear / full route's");
             if (g.x_bfp && (!g.y_tn || g.x_tile_k != 128)) fail(gw, "x_bfp is the token-major, 128-k tiled GEMM's (OPEN-GEMM-T2)");
@@ -537,11 +546,11 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
                         const std::string& kind = w.pack.front().op;
                         for (const auto& o : w.pack)
                             if (o.op != "std_perm" && o.op != "bf16_gemm" && o.op != "bfp16_dit" && o.op != "bfp16_gemm" &&
-                                o.op != "q35_mat" && o.op != "q35_bf16" && o.op != "t2_perm" && o.op != "q35_t2")
+                                o.op != "q35_mat" && o.op != "q35_bf16" && o.op != "t2_perm" && o.op != "q35_t2" && o.op != "q35_t2ab")
                                 fail(gw, "weight " + name + ": a packed weight is std_perm, bf16_gemm, bfp16_dit, bfp16_gemm, "
                                          "q35_mat, q35_bf16, t2_perm or q35_t2 ops, not " + o.op);
                         for (const auto& o : w.pack)
-                            if (o.op != kind)
+                            if (o.op != kind && !(o.op == "q35_t2ab" && (kind == "q35_t2" || kind == "t2_perm")))
                                 fail(gw, "weight " + name + " mixes " + kind + " and " + o.op + " ops; the GEMM reads one format");
                         into[name] = w;
                         continue;

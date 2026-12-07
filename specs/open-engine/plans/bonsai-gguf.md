@@ -337,6 +337,30 @@ still bound by the stream. The next step is four streams, one per kv head. That 
 8 cores x 3 heads, or 4 x 6, which qwen35-decode-floor found bound by compute. Estimated gain: about 5.5 ms a
 call, so about 205 ms at 32K (1.2x the floor).
 
+**2026-12-07 correction (branch `bonsai-deltanet-npu`): the two-stream walk is bound by compute, not by the
+streams.** An `ATTN_NULL=1` export of the same recipe (the attention kernels take the window elements and
+skip the arithmetic) gives `ax` 3.14 ms at 8,001 and 6.66 ms at 32,001, against 4.13 / 10.84 ms with the
+arithmetic (`--bench-decode 4 --bench-step 10`, same CLI, same session). Per window row (4 kv heads, 4 KB):
+
+| | time a row past position 2 | GB/s over both streams |
+|---|---|---|
+| null walk (stream only) | 0.145 us | 28 (14 a stream) |
+| real walk | 0.276 us | 15 |
+
+So the stream alone could sustain twice what the walk does today. Each attention core does 4 query heads
+(24 heads on 6 cores), about 2,048 multiply-adds a row, and that compute sets the pace. Four streams with
+the same six cores would not change it. The earlier "6 GB/s a stream" estimate divided the whole call by
+the bytes and missed that the compute, not the stream, was the limit. The 205 ms estimate does not hold;
+neither channel trade was built.
+
+What would pay: less compute per core. 8 cores x 3 heads cuts it by a quarter (needs cores (0, 3) and
+(1, 3) back from the norm helper and post, a 7-way og join, and 2 more window streams). 12 cores x 2 heads,
+or splitting the window rows between two cores per head with a softmax merge, halve it. At 32K a halved walk
+is about max(6.7, 5.4) = ~7 ms a call: ~60 ms a token (291 -> ~230 ms, 1.35x the floor). Each is a new
+layout of `dux.py`'s attention cores at 15,968 of 16,384 B program memory, so multi-day; not started.
+Evidence: `/tmp/claude-1000/s/632198032703/scratchpad/lc/bdec-null{8000,32000}.log`,
+`bdec-kv{8000,32000}.log`; probe export script `scratchpad/dn/exp_null.sh`.
+
 Phlegm (`~/code/phlegm-bonsai` release build, its bridge unchanged):
 - Recall, Bonsai 2.5, `phlegm serve --timeout 5400 --prefill-route auto`, `context_recall.py`, seed 1: 32,736
   prompt tokens, all three keys exact, 202 s (205 s on `kernels-long`; the prefill dominates).
@@ -362,6 +386,45 @@ At 32K the "conv" phase (17.4 s) is mostly not the conv: phase 1 also computes a
    and four 128-wide GEMMs per head. That is new kernels and a multi-day port; the per-token form cannot use
    the NPU's matrix units.
 Not started here: the time box went to the decode window, which the bar names first.
+
+### 2026-12-07: alpha / beta in the qkv | z GEMM (OPEN-GEMM-T2-AB, kernel set `kernels-long3`)
+
+Branch `bonsai-deltanet-npu` (cut from `bonsai-divergence-check`). Item 1 above, built as a t2-packed copy.
+The GGUF's alpha / beta are bf16, so they are not ternary. They go in as 8 ternary planes each: each plane is
+codes in {-1, 0, 1} with a bf16 scale per 128 columns (the t2 chunk's own scale), and the planes sum to the
+projection. The packer (`pools.cpp` op `q35_t2ab`) reads the two tensors through `q35_t`'s maps (value-head
+order, hidden signs), applies the same H / sqrt(1024) the GEMM applies to x, then peels planes greedily:
+codes from scale = max / 1.5, then the least-squares scale for those codes. That gives 768 more rows on the
+qkv | z GEMM (16,384 -> 17,152, still one stream on the `gemm` context), laid out [plane][48 alpha | 48 beta].
+`deltanet_block` sums the planes (`DeltaGeom::ab`) instead of computing its own Wa / Wb products. The recipe
+(`qwen35.py _t2_ab_rows`) does this for every t2 Hadamard spec with linear layers; `QWEN35_T2_AB=0` at export
+turns it off. The manifest names it as `gemm_block.ab_planes` / `ab_lanes`.
+
+Accuracy, before building (numpy, layers 0 / 1 / 2 / 30, random x): weight error relative 3.6e-3 at 8 planes
+(5.7e-2 at 4, 1.4e-2 at 6). For comparison, the bfp16 rounding of x that the GEMM already applies to qkv
+costs 6.6e-3 on these dot products, and the bf16 rounding of the weights themselves costs about 2e-3. Fewer
+planes were not tried on the model.
+
+Gates (CLI `--gemm-block`, 24 greedy tokens): identical to `kernels-long2` after 2,100, 8,000 and 32,000-token
+prompts. `block_host_test` has a new check: given planes that sum to xn . Wa / Wb, the og matches the fixture
+and Wa / Wb are never read. The 39 `grouped` failures in that test are there on the base commit too.
+
+Prefill (same CLI and machine, one run each; host stages from the CLI's breakdown):
+
+| prompt | `kernels-long2` | `kernels-long3` | DeltaNet phase 1 ("dn conv") | delta rule | GEMM |
+|---|---|---|---|---|---|
+| 8,000 | 42.8 s | 39.7 s | 4.37 -> 1.85 s | 3.43 -> 3.06 s | 25.9 s |
+| 32,000 | 201.5 s | 187.9 s | 17.0 -> 7.3 s | 14.2 -> 12.3 s | 133.8 -> 134.5 s |
+
+The extra rows cost nothing measurable on the GEMM (within run-to-run noise). What phase 1 still does on the
+host: the 4-tap conv, SiLU and the q / k L2 norm (7.3 s at 32K; item 2). Other host stages at 32K: the
+FFN tail and activation ("shared" 9.7 s), x tiling for the GEMM 8.1 s, sync 6.0 s, y split 3.0 s, residual
+tail 2.4 s, full-attention host part 2.1 s, norms 1.3 s.
+
+Merge points for the other Qwen3.5 sets (`qwen35-combined` and the q4_1 4B / 9B): the engine side is shared
+and off unless the manifest has `ab_planes`, so their behaviour is unchanged. Their block GEMM reads the q4_1
+band law, not t2, so their alpha / beta would need a q4_1 plane form (a 16-level code a plane, about 2 planes
+for bf16 accuracy). Not built.
 
 ### 2026-12-07: chat-prompt divergence on the long-context kernels is a near-tie, not a bug
 
