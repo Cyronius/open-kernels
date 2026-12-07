@@ -569,6 +569,9 @@ inline void attnv_apply(uint32_t* iw, const std::vector<AttnPatchV>& table, uint
                      : p.kind == 2 ? ps * g.ptab_row
                                    : start * g.kv_row;
         iw[p.word] = static_cast<uint32_t>(v) | p.flags;
+    }
+}
+
 /// OPEN-PREFILL-ATTN-WIDE: an fa_wide stream (designs/fa_wide) built at fa_wide.py's POS0_PLACEHOLDER. Its query rows sit at
 /// cache position pos0; pass p (fw_pass_rows(hd) rows) reads the key chunks fw_chunks gives, from the cache rows [K | V].
 constexpr uint32_t kFwPlaceholder = 1000, kFwKeyChunk = 32, kFwGroups = 4, kFwRtpC0 = 8;
