@@ -269,6 +269,33 @@ What would close the gap, given both limits:
 3. `ATTN_G5_MMUL` (bf16 8x8x4 mmul scorer) needs 8-row blocks: E2B's window elements would double to 16 KB a
    buffer, the size that already failed to fit E4B at RB4. Not tried.
 
+### bfp16 global cache and scorer: budgets checked, not built (2026-12-07, branch `gemma4e-kvbfp`)
+
+Stopped before writing kernels; three findings make it a multi-day port, not one session:
+
+1. **Both halves must fall.** E2B at 32K: 77 ms a token, about 35 ms of it the non-global layers; the global walk is
+   about max(40 ms arithmetic, 39 ms stream) = 42 ms. 1.7x of the 34.1 ms floor is 58 ms, so the global walk must
+   reach about 23 ms: the stream needs at most 59 % of today's bytes (bfp16 is 56 %, just inside) and the
+   arithmetic must also get about 1.75x faster. Cutting only one half moves nothing.
+2. **The PV product cannot read a per-token bfp16 V.** The native multiply (`mac_8x8_8x8T`) shares one exponent
+   across 8 values of the reduction axis. For q.K the axis is head dims, so a K row converts on its own. For P.V
+   the axis is keys, so V needs one exponent per dim per 8 tokens, which a one-row-a-step writer cannot produce.
+   V would have to stay bf16 for the newest partial block and be re-blocked into bfp16 tiles every 8 tokens (by
+   the attention core, out through `aout`), with the window walk reading full bfp16 blocks plus a bf16 tail.
+   `bert_fused.h` avoids this because BERT's whole sequence is known up front.
+3. **No L1 to spare on the global attention cores.** From the built images' `input_with_addresses.mlir`: E4B's
+   global cores end at 64,288 B and E2B's at 62,240 B of 65,536 (`qs` 16 KB, two 8 KB window elements, `oacc`
+   4 KB, og and ain elements, 0x1800 stack). An 8-row bfp16 block of K and V is 9.2 KB per kv head (E4B's paired
+   stream: 18.4 KB, two deep 36.9 KB against today's 16 KB), plus the exponent transpose and V re-block scratch.
+   E4B does not fit without a different core split; E2B fits only if `qs` shrinks to a bfp16 q (4.6 KB).
+
+What a working version needs, in order: a bfp16 K row writer and a bf16 V tail with an every-8-tokens block
+writer in `attn_k`/`attn_v`; a block kernel (q.K in bfp16, online softmax, P.V in bfp16 over full blocks and bf16
+over the tail); gx.py's window stream reading two regions; a cache-format manifest field with the engine reader;
+the prefill side either writing the same format (`block_host.cpp`, `fa_wide`) or a one-time conversion of the
+prefilled global rows into a bfp16 copy (about 450 MB at 32K on E2B, +56 % cache memory); E4B on a core split with
+room for the blocks. Estimate: several days, with an NPU gate after each step.
+
 ## Spec impact
 
 New requirements (names provisional):
