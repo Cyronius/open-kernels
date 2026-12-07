@@ -57,6 +57,7 @@ sys.path.insert(0, str(HERE))
 from ironutil import Pipeline, include_dirs  # noqa: E402
 from recipes.load import current_spec  # noqa: E402
 from recipes import dense as D, gemma4e as G4  # noqa: E402
+from recipes.attnknobs import kv_slices  # noqa: E402
 from recipes.qwen36moe import BAND_ROWS, ELEM  # noqa: E402
 import dxkit as DK  # noqa: E402
 from dxkit import bt  # noqa: E402
@@ -124,6 +125,19 @@ assert len(OWN_IX) <= len(AOUT_COLS)
 JOIN = N + 1 + len(OWN_IX) + sum(g.ACORES for _, g in GEOS) > 16
 OG_COLS = [[2, 3, 4, 5], [4, 5, 6, 7]]                            # unjoined og drains, per slot
 assert JOIN or (len(KINDS) <= len(OG_COLS) and N <= 4)
+
+# OPEN-ATTN-KVSLICE: a kind's per-slice window streams on the shim columns with an MM2S channel left after
+# w (0 .. N-1), lni (0), x (1) and each set's ain
+_mm2s = [0] * 8
+for _c in [0, 1] + list(range(N)) + [SLOTS[i][1] for i in range(len(KINDS))]:
+    _mm2s[_c] += 1
+_free = [c for c in range(8) for _ in range(2 - _mm2s[c])]
+KW_COLS = []                                                     # per kind: its streams' columns
+for _, _g in GEOS:
+    _n = len(set(kv_slices(_g.NH, _g.KVH, _g.ACORES, _g.KVSHARE)[1])) if _g.KVSLICE else 0
+    assert _n <= len(_free), f"gx.py KVSLICE: {_n} window streams, free MM2S columns {_free}; build with G4E_KVSLICE=0"
+    KW_COLS.append(_free[:_n])
+    _free = _free[_n:]
 
 _SZ = PLES if PLE else [L for L, _ in GEOS]
 TOT = {"pool": max(p.POOL_BYTES for p in _SZ), "act": max(p.AD_BYTES for p in _SZ),
@@ -286,7 +300,8 @@ def gx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
         pw.finish()
         tg_x.finish()
 
-    def sequence(a_pool, c_xres, a_consts, a_kv, a_act, a_ptab, lni, lno, w_prods, x_prod, y_conss, ain_ps, aout_cs, og_cs):
+    def sequence(a_pool, c_xres, a_consts, a_kv, a_act, a_ptab, lni, lno, w_prods, x_prod, y_conss, ain_ps, aout_cs, og_cs,
+                 *kw_all):
         L, G = GEOS[part]
         P = PLES[part]
         words = G4.rtp_words(SPEC, KINDS[part])
@@ -303,7 +318,9 @@ def gx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
             og = og_cs[o0:o0 + G.ACORES]
         DK.layer_sequence(G, L, 99, bb, a_pool, c_xres, a_consts, a_kv, a_act, a_ptab, lni, lno, w_prods, x_prod,
                           y_conss, ain_ps[part], aout, og, None, totals=TOT, og_joined=JOIN,
-                          y_at=P.AD_Y if PLE else None)
+                          y_at=P.AD_Y if PLE else None,
+                          kw_ps=kw_all[KW_IX[part]] if KW_COLS[part] else None,
+                          kw_slices=(attns[part].KVS, attns[part].KW_GROUPS) if KW_COLS[part] else None)
         if FULL_PLE:
             ple_sequence(P, L, a_pool, c_xres, a_consts, a_act, lni, lno, w_prods, x_prod, y_conss)
         elif PLE:                                                 # xres = y * scalar on the norm helper
@@ -313,6 +330,7 @@ def gx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
             lno.drain(c_xres, tap=bt(HID, 0, HID), wait=True, group=tg_s)
             tg_s.finish()
 
+    KW_IX = {i: j for j, i in enumerate(i for i in range(len(KINDS)) if KW_COLS[i])}
     pool_ty = np.ndarray[(TOT["pool"],), np.dtype[np.uint8]]
     xres_ty = np.ndarray[(HID,), np.dtype[np.float32]]
     consts_ty = np.ndarray[(TOT["consts"],), np.dtype[np.uint8]]
@@ -327,7 +345,9 @@ def gx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
                             [a.of_ain.prod(tile=Tile(slot[1], 0)) for a, slot in zip(attns, SLOTS)],
                             [attns[i].of_aout.cons(tile=Tile(col, 0)) for i, col in zip(OWN_IX, AOUT_COLS)],
                             [a.of_ogj.cons(tile=Tile(slot[2], 0)) for a, slot in zip(attns, SLOTS)] if JOIN else
-                            [a.of_og[c].cons(tile=Tile(cols[c], 0)) for a, cols in zip(attns, OG_COLS) for c in range(a.ACORES)]])
+                            [a.of_og[c].cons(tile=Tile(cols[c], 0)) for a, cols in zip(attns, OG_COLS) for c in range(a.ACORES)]]
+                 + [[a.of_kw[g].prod(tile=Tile(KW_COLS[i][g], 0)) for g in range(len(KW_COLS[i]))]
+                    for i, a in enumerate(attns) if KW_COLS[i]])
     return Program(iron.get_current_device(), rt, workers=workers).resolve_program()
 
 

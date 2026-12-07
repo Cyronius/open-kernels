@@ -59,7 +59,7 @@ the GPU) and runs were single, not `arbiter run --measure`.
 |---|---|---|---|
 | Block prefill | 256-token block route, block-major schedule; attention on the host up to 4,096 tokens, `fa_wide` on the NPU past it | same | NPU block attention below 4,096 tokens |
 | Greedy parity | 32 of 32 greedy ids equal llama.cpp CPU (same GGUF, `--device none`) on a 27-token code prompt; "The capital of France is Paris." on the chat prompt | 32 of 32 on the same prompt | -- |
-| Near optimal | 2026-12-07 (see [Decode against the floor](#decode-against-the-floor-2026-12-07-branch-gemma4e-decode-floor)): decode 59.6-60.5 ms a token at a short prompt, 1.18x its 50.7 ms floor; 80.8 ms at 2K (1.53x); 243 ms at 32K (3.5x: the KV walk). Block prefill 169-183 tok/s (`phlegm bench`) | 35.2 ms short, 1.41x its 25.0 ms floor | The KV walk at long context (per-core KV slices, not ported to gx.py); about 3 ms a token of context switches (head and norm off the layer image); E2B's per-layer fixed cost |
+| Near optimal | 2026-12-07 (see [Decode against the floor](#decode-against-the-floor-2026-12-07-branch-gemma4e-decode-floor)): decode 60 ms a token at a short prompt, 1.18x its 50.7 ms floor; 74 ms at 2K (1.40x); 87 ms at 8K (1.56x); 142 ms at 32K (2.05x; per-core KV slices + G5, [here](#per-core-kv-slices-in-gxpy-2026-12-07-branch-gemma4e-decode-kvslice)). Block prefill 169-183 tok/s (`phlegm bench`) | 35 ms short (1.40x its 25.0 ms floor), 44 at 2K (1.70x), 93 at 32K (2.73x) | The KV walk at long context (core-bound at about 0.6 µs a row; gx.py has no channels for more cores per window); about 3 ms a token of context switches (head and norm off the layer image); E2B's per-layer fixed cost |
 | Real context | 32K needle at 50% depth through `phlegm serve --max-ctx 40960`: `ZIRCON-4729` exact from 31,711 prompt tokens, 360 s for the request (`fa_wide` past 4,096) | not run | 131,072 (the model's context), 2026-12-07: three keys at 10/50/90% depth (`context_recall.py`, Gemma 4 turn template, seed 1) recalled exactly, "silver,green,violet", from 130,528 prompt tokens through `phlegm serve --max-ctx 131072 --timeout 5400`, 924 s for the request |
 | All on NPU | Text decode on the NPU except the token and per-layer embedding lookups (3-5 ms a token). Prefill attention up to 4,096 tokens on the host | same | vision, video and audio towers: no NPU tower exists; left out |
 | Drafter | Prompt lookup, opt-in (`--speculative lookup`; Phlegm's default is `off`): output identical to `off`, and slower (19.9 s against 17.4 s wall on a copy prompt), because the set has no L-row verify pass: Phlegm verifies a non-recurrent model's drafts as plain decode steps | same route | An L-row pass for `gx.py` (OPEN-DECODE-ROWS). Scoped 2026-12-06, not built: the dense L-row images (`designs/dxl`, `lmhl`) are K2/Granite's q4_1 pool-order layer and head, and the MoE two-row twins (`layer_x/vlx`, `vax`) are q8-only. `gx.py` needs its own rows image (Q4_0 rows, per-layer inputs, KV-shared layers, sliding/global alternation, the 262,144-row head with softcap) and `Core::step_rows` on its four-part context: days of work, not an evening |
@@ -116,14 +116,70 @@ with the Q4_0 GEMMs instead, within this machine's run-to-run spread, not separa
 | 2,048 | 183 -> 176 | 11.7 -> 12.3 | 315 -> 307 | 19.5 -> 19.8 |
 | 4,096 | 177 -> 169 | 10.3 -> 10.8 | 297 -> 289 | 16.6 -> 16.9 |
 
+### Per-core KV slices in gx.py (2026-12-07, branch `gemma4e-decode-kvslice`)
+
+OPEN-ATTN-KVSLICE is in dxkit's `Attn` and gx.py: a global kind's window leaves the shared `ain` walk for its own
+stream, each element RB rows of `[K slice | V slice]`, read with the `attn_stepw` / `attn_tailw` kernels. The engine
+and manifest were unchanged (the `kvslice` field and its attnpos patch were already there for the 12B). gx.py has
+two MM2S channels left after the four sets' fills (columns 6 and 7), so only the two global kinds get one:
+- **E4B (two kv heads):** one stream per global kind, carrying both kv heads (`kv_share` 2, `ATTN_KVB_ALIGN`).
+  Each element is 8 KB, so a core's two window buffers leave no room for a second `aout` row buffer: that FIFO
+  is one deep on KVSLICE kinds. RB stays 2, because RB4 overflows L1 (`qs` alone is 16 KB at head size 512).
+- **E2B (one kv head):** one stream per global kind, RB4 (`G4E_GRB`).
+- **Both:** the G5 block scorer (`ATTN_G5`, rows unrolled by 4) on the KVSLICE kinds.
+
+Knobs, all at export: `G4E_KVSLICE=0`, `G4E_KVPAIR=0`, `G4E_G5=0` and `G4E_GRB=2` give back each earlier step.
+
+Every step below gave the old set's greedy tokens: 64 tokens on the 27-token prompt and 24-32 tokens at 2K, 8K and
+32K. Token identity at 32K is the logit gate used; logits were not compared separately. Decode in ms a token (CLI,
+`--gemm-block`, busy machine), with the floor and the final ratio:
+
+| E4B | short | 2,098 | 8,018 | 32,018 |
+|---|---|---|---|---|
+| `open_kernels_q40` (before) | 60 | 80.8 | 112.2 | 242.6 |
+| KVSLICE on the own global kind (both channels) | 60 | 78 | 105.7 | 215.4 |
+| + G5 | 60 | 76 | 97.7 | 184.4 |
+| one stream per global kind + G5 (`open_kernels_q40kv`) | **60** | **74** | **87** | **142** |
+| floor | 50.7 | 52.7 | 55.8 | 69.1 |
+| ratio | 1.18x | 1.40x | 1.56x | 2.05x |
+
+| E2B | short | 2,098 | 8,018 | 32,018 |
+|---|---|---|---|---|
+| `open_kernels_q40` (before) | 35 | 49 | 75.0 | 178.7 |
+| RB4 on the broadcast walk | 35 | 47 | 68.4 | 152.9 |
+| KVSLICE, RB2 | 35 | 48 | — | 168.1 |
+| KVSLICE, RB4 + G5 (`open_kernels_q40kv`) | **35** | **44** | **53** | **93** |
+| floor | 25.0 | 25.9 | 27.5 | 34.1 |
+| ratio | 1.40x | 1.70x | 1.93x | 2.73x |
+
+Per-kind layer time at 32K (summed over the layers of each kind):
+
+| kind | E4B before | E4B after | E2B after |
+|---|---|---|---|
+| global own | 104.5 | 47.0 | 24.4 |
+| global shared | 77.5 | 34.7 | 33.4 |
+| sliding own | 30.0 | 30.0 | 11.3 |
+| sliding shared | 20.1 | 20.0 | 16.8 |
+
+The window walk is still core-bound: about 0.6 µs per row per core. G5 and RB4 helped because they cut per-call
+and per-row work, not bytes.
+
+Eight attention cores, as Qwen uses, do not fit. gx.py has 16 cores: the 8 main cores, plus four sets of 4
+attention cores, and S2MM already uses 15 of 16 channels with the og joins in the memtiles.
+
+Kernel sets (`--max-ctx 131072`): `~/models/gemma-4-E{4,2}B-it-NPU2/open_kernels_q40kv`, beside
+`open_kernels_q40`.
+
+32K recall on E4B `open_kernels_q40kv` through `phlegm serve --max-ctx 40960 --timeout 5400` passed. The probe was
+`context_recall.py` with the Gemma 4 turn template and seed 1: three keys at 10/50/90% depth in 32,736 prompt
+tokens, answered "silver,green,violet", exact, in 208 s for the request. The earlier set's 32K needle took 360 s.
+
 What is left, largest first:
-1. **The KV walk (long context).** At 32K each E4B global layer takes 26 ms: 134 MB of cache at 5.2 GB/s, one
-   shim channel broadcasting the window to the 4 attention cores (R-0012, F-0203). The 7 global layers are 182 of
-   the 243 ms. The sliding layers pay the same rate on their 1 MB window: 1.13 -> 1.41 ms each past 512 tokens,
-   10 ms a token over 35 layers. Fix: the 12B's per-core KV slices (OPEN-ATTN-KVSLICE, `dx.py` KVSL: each
-   attention core its own window on its own channel, the engine's `kvslice` attnpos patch) ported to dxkit's
-   `Attn` and gx.py's four slots. gx.py's shim channels are the constraint (four attention slots, og joins).
-   Not started.
+1. **The KV walk (long context), now 2.05x / 2.73x the floor at 32K.** The global layers are 82 of E4B's 142 ms at
+   32K, and 58 of E2B's 93. Each attention core walks its window at about 0.6 µs a row. More cores per window
+   would need more attention slots, which gx.py's shim and memtile budget does not have. A faster scorer per row
+   is the next lever. The sliding layers stay on the `ain` walk: about 10 ms a token over E4B's 35 layers past
+   512 tokens.
 2. **Context switches, about 3 ms a token.** Layer 0 costs 1.9 ms more than the others on both models: entering
    the `dx` image after the head's `lm` context. The tail enters `ln` and `lm`. Fix: the final norm and head as
    a stream of the layer image (R-0008, F-0155; `dx.py`'s ONE_CTX for Granite). The head's chunk law must then

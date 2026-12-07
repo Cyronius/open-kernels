@@ -106,6 +106,7 @@ class DenseGeometry:
     QLOCAL: int = 0                                                 # attn.h ATTN_QLOCAL: a core keeps only its q heads
     AWIDE: int = 0                                                  # dx.py: attention cores on row 4, og joined in memtiles
     KVSLICE: int = 0                                                # dx.py: rows a per-core window element holds; 0 = attnknobs.kvslice
+    KVSHARE: int = 1                                                # gx.py KVSLICE: kv heads a window stream carries (attnknobs.kv_slices share)
     KVJOIN: int = 0                                                 # dx.py: k | v split as one 2*KVW projection (kv_join_cores)
     PTAB_CS_OFF: int = 512                                          # where cos / sin sit in the position record
     KV_SHARED: bool = False                                         # E-series: no k / v, attend over another layer's cache

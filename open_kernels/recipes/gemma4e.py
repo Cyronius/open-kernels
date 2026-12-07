@@ -72,6 +72,57 @@ def weight_ring() -> int:
     return int(os.environ.get("G4_WRING", "8"))
 
 
+def global_rb() -> int:
+    """Cached rows a call of the global kinds' window walk at one kv head (attn.h ATTN_RB; kind_rb). E2B 2026-12-07,
+    4 against the dense recipe's 2: decode 178.7 -> 152.9 ms a token at 32K, 75.0 -> 68.4 at 8K, the same 24 tokens
+    at 2K / 8K / 32K and 32 at the short prompt. G4E_GRB=2 gives 2 back."""
+    rb = int(os.environ.get("G4E_GRB", "4"))
+    if rb not in (2, 4):
+        raise OpRangeError(f"gemma4e: G4E_GRB={rb} (2 | 4)")
+    return rb
+
+
+def kind_rb(spec: ModelSpec, kind: str) -> int:
+    """global_rb() on the global kinds at one kv head (E2B). At two (E4B) 4-row blocks overflow the attention cores'
+    data memory, on the broadcast walk and the KVSLICE one alike, so they keep 2."""
+    G = geometry(sub_spec(spec, kind))
+    if kind in (DENSE, DENSE_SHARED) and G.KVH == 1:
+        return global_rb()
+    return G.RB
+
+
+def kvslice(spec: ModelSpec, kind: str) -> int:
+    """OPEN-ATTN-KVSLICE on gx.py: rows a window element of `kind`'s own window stream, 0 for the walk on `ain`.
+    gx.py has two MM2S channels left over (columns 6, 7) after the four sets' fills: at two kv heads (E4B) both go
+    to the global own-cache kind, one a kv head's cores; at one (E2B) one to each global kind. G4E_KVSLICE=0 gives
+    the walk on `ain` back."""
+    if os.environ.get("G4E_KVSLICE", "1") != "1" or kind not in (DENSE, DENSE_SHARED):
+        return 0
+    G = geometry(sub_spec(spec, kind))
+    rb = kind_rb(spec, kind)
+    if rb < 2 or (kind == DENSE_SHARED and G.KVH > 1 and kv_share(spec, kind) == 1):
+        return 0
+    return rb
+
+
+def kv_share(spec: ModelSpec, kind: str) -> int:
+    """kv heads one gx.py window stream carries: 1, or at two kv heads (E4B) both, so each global kind's window
+    takes one of the two spare channels (attnknobs.kv_slices share). E4B at 32K: dense_shared 77.5 -> 34.7 ms a
+    token, the same tokens. G4E_KVPAIR=0 gives the own kind both channels and dense_shared the walk on `ain`."""
+    G = geometry(sub_spec(spec, kind))
+    return G.KVH if kv_pair() and kind in (DENSE, DENSE_SHARED) and G.KVH == 2 else 1
+
+
+def kv_pair() -> bool:
+    return os.environ.get("G4E_KVPAIR", "1") == "1"
+
+
+def g5() -> bool:
+    """The G5 block scorer on the KVSLICE kinds (dxkit attn_flags): E4B 32K 215 -> 184 ms a token, E2B 168 -> 92
+    with RB4, the same tokens. G4E_G5=0 gives the plain window kernels back."""
+    return os.environ.get("G4E_G5", "1") == "1"
+
+
 def ple_on_npu() -> bool:
     """The per-layer input inside gx.py's layer program. On by default; OPEN_G4_PLE_NPU=0 at export keeps
     it on the host, between the layer dispatches."""
@@ -84,6 +135,14 @@ def probe_env() -> dict[str, str]:
     e = dict(_attn_probe_env())
     if ple_on_npu():
         e["OPEN_G4_PLE_NPU"] = "1"
+    if os.environ.get("G4E_KVSLICE", "1") != "1":
+        e["G4E_KVSLICE"] = "0"
+    if global_rb() != 4:
+        e["G4E_GRB"] = str(global_rb())
+    if not g5():
+        e["G4E_G5"] = "0"
+    if not kv_pair():
+        e["G4E_KVPAIR"] = "0"
     return e
 
 
@@ -155,7 +214,8 @@ def image_geometry(spec: ModelSpec, kind: str, max_ctx: int = 4096):
     L, G = D.layout(s, max_ctx), geometry(s)
     n = image_cores(spec)
     return L, replace(G, N_CORES=n, Q_PC=G.QW // D.BAND_ROWS // n, KV_PC=G.KVW // D.BAND_ROWS // n,
-                      O_PC=G.HID // D.BAND_ROWS // n, UP_PC=G.FF // D.BAND_ROWS // n, DOWN_PC=G.HID // D.BAND_ROWS // n)
+                      O_PC=G.HID // D.BAND_ROWS // n, UP_PC=G.FF // D.BAND_ROWS // n, DOWN_PC=G.HID // D.BAND_ROWS // n,
+                      RB=kind_rb(spec, kind), KVSLICE=kvslice(spec, kind), KVSHARE=kv_share(spec, kind))
 
 
 @dataclass(frozen=True)
@@ -428,6 +488,8 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
         out["contexts"].setdefault(ctx, f"dx_{part}/final.xclbin")
         out["kernels"][kn] = {"context": ctx, "insts": f"dx_{part}/insts.bin", "patch": "attnpos",
                               "build": f"dx_{part}", "window": window, "kv_row": L.KV_ROW}
+        if kvslice(spec, k):               # per-core window fills of whole blocks (OPEN-ATTN-KVSLICE)
+            out["kernels"][kn]["kvslice"] = kvslice(spec, k)
         if k not in OWN:
             inv = ([spec.rope_local_theta ** (-2.0 * i / s.rotary_dim) for i in range(s.rotary_dim // 2)] if local
                    else proportional_inv_freq(spec.rope_theta, s.rotary_dim, s.head_dim))
@@ -465,7 +527,9 @@ def host_stages(spec: ModelSpec) -> dict:
 
 def builds(spec: ModelSpec) -> dict[str, dict]:
     n = D.cores_for(spec)
-    tag = ("gxp_" if ple_on_npu() else "gx_") + ("q40_" if wq(spec) == "q4_0" else "")
+    tag = (("gxp_" if ple_on_npu() else "gx_") + ("q40_" if wq(spec) == "q4_0" else "")
+           + ("kvs_" if kvslice(spec, DENSE) else "") + (f"grb{global_rb()}_" if global_rb() != 4 else "")
+           + ("nog5_" if not g5() else "") + ("nokvp_" if not kv_pair() else ""))
     b = {f"dx_{PART[k]}": {"design": "dense/gx.py",
                            "build_dir": f"dense/build_gemma4e_h{spec.hidden}_{tag}{PART[k]}",
                            "env": {"G4_PART": PART[k], "G4_WRING": str(weight_ring())}} for k in kinds(spec)}
