@@ -511,6 +511,12 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
             if (g.t == 0) fail(gw, "t must be > 0 when gemm_block is present");
             g.kind = gj.value("kind", "dense");
             g.eps = get<double>(gj, "eps", gw);
+            g.y_tn = gj.value("y_tn", false);
+            g.x_tile_k = gj.value("x_tile_k", uint64_t{64});
+            g.x_bfp = gj.value("x_bfp", false);
+            if (g.x_tile_k != 64 && g.x_tile_k != 128) fail(gw, "x_tile_k must be 64 or 128");
+            if (g.y_tn && g.kind == "dense") fail(gw, "y_tn is the linear / full route's");
+            if (g.x_bfp && (!g.y_tn || g.x_tile_k != 128)) fail(gw, "x_bfp is the token-major, 128-k tiled GEMM's (OPEN-GEMM-T2)");
             g.program = parse_program(need(gj, "program", gw), gw + ".program");
             for (const auto& s : g.program) {
                 check_step(m, s, gw, "gemm_block.program");
@@ -531,9 +537,9 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
                         const std::string& kind = w.pack.front().op;
                         for (const auto& o : w.pack)
                             if (o.op != "std_perm" && o.op != "bf16_gemm" && o.op != "bfp16_dit" && o.op != "bfp16_gemm" &&
-                                o.op != "q35_mat" && o.op != "q35_bf16")
+                                o.op != "q35_mat" && o.op != "q35_bf16" && o.op != "t2_perm" && o.op != "q35_t2")
                                 fail(gw, "weight " + name + ": a packed weight is std_perm, bf16_gemm, bfp16_dit, bfp16_gemm, "
-                                         "q35_mat or q35_bf16 ops, not " + o.op);
+                                         "q35_mat, q35_bf16, t2_perm or q35_t2 ops, not " + o.op);
                         for (const auto& o : w.pack)
                             if (o.op != kind)
                                 fail(gw, "weight " + name + " mixes " + kind + " and " + o.op + " ops; the GEMM reads one format");
@@ -813,7 +819,7 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
                     g.conv_f32 = m.linear_conv_f32;
                     if (g.conv_kernel < 2 || g.state_s_off != (g.conv_kernel - 1) * g.qkv_dim * (g.conv_f32 ? 4 : 2) ||
                         g.s_rows < g.head_dim || g.s_head_bytes != g.s_rows * g.head_dim * 4 ||
-                        t.state_bytes != g.state_s_off + g.value_heads * g.s_head_bytes)
+                        t.state_bytes < g.state_s_off + g.value_heads * g.s_head_bytes)   // t2 keeps a DMA tail past S
                         fail(gw, "linear state offsets/size disagree with conv dtype and recurrence geometry");
                     g.out_split = gj.value("out_split", false);
                     // the flag predates per-step `split` and means the same thing for the out step

@@ -491,8 +491,8 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
                                              "tail": [{"op": "run", "kernel": f"vlm{n}",
                                                        "args": ["lmpool", "vxres", "normw", "vlogits", "vlmact", "ptab"]}]}
                                     for n in range(2, w)}}
-    # PrismML GGUF: no t2 block route in the engine yet (OPEN-GEMM-T2), so its kernels are neither listed nor built
-    r = None if spec.hadamard and os.environ.get("QWEN35_PRISM_BLOCK") != "1" else gemm_route(spec)
+    # PrismML GGUF: QWEN35_PRISM_BLOCK=0 leaves out the t2 block route (OPEN-GEMM-T2) and prefills on the decode image
+    r = None if spec.hadamard and os.environ.get("QWEN35_PRISM_BLOCK") == "0" else gemm_route(spec)
     if r:
         for k in ("contexts", "kernels", "globals"):
             out[k].update(r[k])
@@ -652,8 +652,7 @@ def gguf_view(spec: ModelSpec, base: dict) -> dict | None:
         return None
     import copy
     g = copy.deepcopy({k: v for k, v in base.items() if k != "gguf"})
-    if spec.hadamard and os.environ.get("QWEN35_PRISM_BLOCK") != "1":
-        # PrismML GGUF: decode-image prefill until the engine carries the t2 block route (OPEN-GEMM-T2)
+    if spec.hadamard and os.environ.get("QWEN35_PRISM_BLOCK") == "0":
         for lt in g["layer_types"].values():
             lt.pop("gemm_block", None)
     flash, bf16 = gguf_flash_view(spec), gguf_bf16_view(spec)

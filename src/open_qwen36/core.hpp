@@ -438,6 +438,8 @@ private:
     Manifest man_;
     const Manifest* w_ = nullptr;              ///< the weights view (man_ or man_.gguf.get())
     bool gguf_ = false;                        ///< the weights are a GGUF (model.gguf)
+    size_t had_block_ = 0;                     ///< OPEN-HADAMARD: PrismML's rotation block; 0 = none
+    std::vector<float> had_og_;                ///< the attention-output-wide signs the GEMM input takes first
     std::unique_ptr<WeightFile> file_;
     int nl_ = 0;
     std::vector<const LayerType*> types_;      ///< per layer

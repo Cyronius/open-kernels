@@ -230,6 +230,9 @@ struct GemmBlockProgram {
     // linear: the out projection's GEMM returns 2 x hidden rows, the hi and lo halves of a q8
     // weight's exact q4_1 split, and the host adds them (OPEN-PREFILL-BATCH)
     bool out_split = false;
+    bool y_tn = false;            ///< OPEN-GEMM-T2: every GEMM's y is [T, N], token-major
+    uint64_t x_tile_k = 64;       ///< k per activation tile (128 for OPEN-GEMM-T2)
+    bool x_bfp = false;           ///< x streams as bfp16ebs8 tiles, 9 B per 8 values (GQP_XBFP)
     uint64_t state_s_off = 0, s_head_bytes = 0, s_rows = 0;
     // full: heads, kv heads, head dim, rotary dim (qw / kvw as above)
     uint64_t nh = 0, kvh = 0, hd = 0, rot = 0;

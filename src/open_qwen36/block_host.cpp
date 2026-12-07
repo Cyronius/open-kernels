@@ -358,11 +358,314 @@ void transpose_parts(const float* y, size_t T, const TransposePart* parts, size_
     }
 }
 
-void tile_x(const float* x, size_t T, size_t K, uint16_t* out) {
-    // [T,K] fp32 -> bf16, pre-tiled [K,T] in "k,n" order: K_TILE 64 x tile_n 32 tiles, each
-    // tile in (8 x 8) MAC sub-tiles -- the layout gemm_q4_prefill.py streams its activation in
-    constexpr size_t TK = 64, MAC = 8, TN = 32;
-    if (K % TK || T % TN) throw std::runtime_error("open_qwen36: tile_x: K or T does not tile by (64, 32)");
+void split_rows(const float* y, size_t T, size_t N, const TransposePart* parts, size_t n_parts) {
+#pragma omp parallel for
+    for (long long t = 0; t < static_cast<long long>(T); ++t)
+        for (size_t i = 0; i < n_parts; ++i) {
+            const TransposePart& q = parts[i];
+            std::memcpy(q.dst + static_cast<size_t>(t) * q.width, y + static_cast<size_t>(t) * N + q.off, q.width * 4);
+        }
+}
+
+void hadamard_rows(float* x, size_t T, size_t K, size_t block, const float* signs) {
+    const float scale = 1.0f / std::sqrt(static_cast<float>(block));   // 1/32 for 1024: exact
+#pragma omp parallel for
+    for (long long t = 0; t < static_cast<long long>(T); ++t) {
+        float* row = x + static_cast<size_t>(t) * K;
+        if (signs)
+            for (size_t j = 0; j < K; ++j) row[j] *= signs[j];
+        for (size_t b0 = 0; b0 + block <= K; b0 += block) {
+            float* v = row + b0;
+            for (size_t h = 1; h < block; h <<= 1)
+                for (size_t i = 0; i < block; i += 2 * h)
+                    for (size_t j = i; j < i + h; ++j) {
+                        const float a = v[j], c = v[j + h];
+                        v[j] = a + c;
+                        v[j + h] = a - c;
+                    }
+            for (size_t j = 0; j < block; ++j) v[j] *= scale;
+        }
+    }
+}
+
+namespace {
+
+/// f32_to_bf16 on eight lanes, the same integer arithmetic (round to nearest even, no NaN
+/// special case), packed to eight uint16 in order.
+inline __m128i bf16x8(__m256 v) {
+    const __m256i u = _mm256_castps_si256(v);
+    const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), _mm256_set1_epi32(1));
+    const __m256i r = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(u, _mm256_set1_epi32(0x7FFF)), lsb), 16);
+    // every lane is now in [0, 0xFFFF], so the unsigned-saturating pack is exact
+    return _mm_packus_epi32(_mm256_castsi256_si128(r), _mm256_extracti128_si256(r, 1));
+}
+
+/// The 8x8 transpose of t8x8, register to register.
+inline void tr8(__m256& r0, __m256& r1, __m256& r2, __m256& r3, __m256& r4, __m256& r5, __m256& r6, __m256& r7) {
+    const __m256 u0 = _mm256_unpacklo_ps(r0, r1), u1 = _mm256_unpackhi_ps(r0, r1);
+    const __m256 u2 = _mm256_unpacklo_ps(r2, r3), u3 = _mm256_unpackhi_ps(r2, r3);
+    const __m256 u4 = _mm256_unpacklo_ps(r4, r5), u5 = _mm256_unpackhi_ps(r4, r5);
+    const __m256 u6 = _mm256_unpacklo_ps(r6, r7), u7 = _mm256_unpackhi_ps(r6, r7);
+    const __m256 s0 = _mm256_shuffle_ps(u0, u2, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s1 = _mm256_shuffle_ps(u0, u2, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 s2 = _mm256_shuffle_ps(u1, u3, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s3 = _mm256_shuffle_ps(u1, u3, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 s4 = _mm256_shuffle_ps(u4, u6, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s5 = _mm256_shuffle_ps(u4, u6, _MM_SHUFFLE(3, 2, 3, 2));
+    const __m256 s6 = _mm256_shuffle_ps(u5, u7, _MM_SHUFFLE(1, 0, 1, 0));
+    const __m256 s7 = _mm256_shuffle_ps(u5, u7, _MM_SHUFFLE(3, 2, 3, 2));
+    r0 = _mm256_permute2f128_ps(s0, s4, 0x20);
+    r1 = _mm256_permute2f128_ps(s1, s5, 0x20);
+    r2 = _mm256_permute2f128_ps(s2, s6, 0x20);
+    r3 = _mm256_permute2f128_ps(s3, s7, 0x20);
+    r4 = _mm256_permute2f128_ps(s0, s4, 0x31);
+    r5 = _mm256_permute2f128_ps(s1, s5, 0x31);
+    r6 = _mm256_permute2f128_ps(s2, s6, 0x31);
+    r7 = _mm256_permute2f128_ps(s3, s7, 0x31);
+}
+
+/// hadamard_rows' butterflies on one run of n floats (n a power of two, at least 8), the same
+/// stages in the same order with the same operands: stage h maps (v[j], v[j + h]) to
+/// (a + c, a - c). Stages 1, 2 and 4 stay inside one 8-lane vector (a lane swap, then the sum
+/// on the low lane of each pair and the difference, taken as swapped - original so it is
+/// a - c and not -(c - a), on the high one: the two differ in the sign of an exact zero);
+/// stages 8 and up pair whole vectors, two stages per pass over the run.
+inline void fwht_run(float* v, size_t n) {
+    for (size_t j = 0; j < n; j += 8) {
+        __m256 x = _mm256_loadu_ps(v + j);
+        __m256 s = _mm256_permute_ps(x, 0xB1);                                  // h = 1
+        x = _mm256_blend_ps(_mm256_add_ps(x, s), _mm256_sub_ps(s, x), 0xAA);
+        s = _mm256_permute_ps(x, 0x4E);                                         // h = 2
+        x = _mm256_blend_ps(_mm256_add_ps(x, s), _mm256_sub_ps(s, x), 0xCC);
+        s = _mm256_permute2f128_ps(x, x, 0x01);                                 // h = 4
+        x = _mm256_blend_ps(_mm256_add_ps(x, s), _mm256_sub_ps(s, x), 0xF0);
+        _mm256_storeu_ps(v + j, x);
+    }
+    size_t h = 8;
+    for (; 2 * h < n; h *= 4)                       // stages h and 2h in one pass
+        for (size_t i = 0; i < n; i += 4 * h)
+            for (size_t j = i; j < i + h; j += 8) {
+                const __m256 a0 = _mm256_loadu_ps(v + j), a1 = _mm256_loadu_ps(v + j + h);
+                const __m256 a2 = _mm256_loadu_ps(v + j + 2 * h), a3 = _mm256_loadu_ps(v + j + 3 * h);
+                const __m256 b0 = _mm256_add_ps(a0, a1), b1 = _mm256_sub_ps(a0, a1);
+                const __m256 b2 = _mm256_add_ps(a2, a3), b3 = _mm256_sub_ps(a2, a3);
+                _mm256_storeu_ps(v + j, _mm256_add_ps(b0, b2));
+                _mm256_storeu_ps(v + j + 2 * h, _mm256_sub_ps(b0, b2));
+                _mm256_storeu_ps(v + j + h, _mm256_add_ps(b1, b3));
+                _mm256_storeu_ps(v + j + 3 * h, _mm256_sub_ps(b1, b3));
+            }
+    if (h < n)                                      // an odd stage count leaves the last one
+        for (size_t j = 0; j < h; j += 8) {
+            const __m256 a = _mm256_loadu_ps(v + j), c = _mm256_loadu_ps(v + j + h);
+            _mm256_storeu_ps(v + j, _mm256_add_ps(a, c));
+            _mm256_storeu_ps(v + j + h, _mm256_sub_ps(a, c));
+        }
+}
+
+}  // namespace
+
+namespace {
+
+/// hadamard_tile_x's body over any source: load(row, b0, v) writes the `block` floats of token
+/// row `row` starting at column b0 into v, before the transform.
+///
+/// hadamard_rows into a copy and then tile_x walked x five times (copy read and write, the
+/// transform's read and write, the tile's read) and the out buffer once. Here one task owns one
+/// 8-token sub-group of a tile_x token group and one transform block: it loads its eight runs
+/// into a private buffer, transforms them (fwht_run: hadamard_rows' butterflies, same stages,
+/// same operands, so the same floats), scales them by the same exact power of two, and writes
+/// each 8 x 8 MAC sub-tile as one register transpose and one 128-byte store. The source is
+/// read once and out written once. The first form converted one scalar at a time out of a
+/// 32-row buffer read at a 4 KB stride, ran the transform's first three stages as scalar loops
+/// of one, two and four, and split K 5120 into only 40 tasks for 24 threads.
+/// The GEMM's bfp16ebs8 activation block vector (OPEN-GEMM-T2, GQP_XBFP) from eight token rows of
+/// eight k each: every row is one block. Each value first takes the bf16 rounding the bf16 tiles
+/// give it (f32_to_bf16), then the conversion the bfp16 GEMM's core applies to its bf16 operand
+/// (to_v64bfp16ebs8 under conv_even), as read byte for byte off the hardware by
+/// open_kernels/designs/bfp_cvt: E is the block's largest biased exponent; a value's int8 mantissa
+/// is its 8-bit significand shifted right by E - e + 1, rounded to nearest even and signed; and
+/// if any mantissa of the block falls outside [-128, 127] the block takes E + 1 and every value is
+/// rounded again. Out: per block, the exponent byte then the eight mantissas (72 bytes).
+inline __m256i bfp16_mant(__m256i u, __m256i e, __m256i E) {
+    const __m256i one = _mm256_set1_epi32(1);
+    const __m256i normal = _mm256_cmpgt_epi32(e, _mm256_setzero_si256());
+    const __m256i sig =
+        _mm256_and_si256(normal, _mm256_or_si256(_mm256_and_si256(u, _mm256_set1_epi32(0x7F)), _mm256_set1_epi32(0x80)));
+    const __m256i sh = _mm256_min_epi32(_mm256_add_epi32(_mm256_sub_epi32(E, e), one), _mm256_set1_epi32(9));
+    __m256i q = _mm256_srlv_epi32(sig, sh);
+    const __m256i rem = _mm256_and_si256(sig, _mm256_sub_epi32(_mm256_sllv_epi32(one, sh), one));
+    const __m256i half = _mm256_sllv_epi32(one, _mm256_sub_epi32(sh, one));
+    const __m256i up = _mm256_or_si256(_mm256_cmpgt_epi32(rem, half),
+                                       _mm256_and_si256(_mm256_cmpeq_epi32(rem, half),
+                                                        _mm256_cmpeq_epi32(_mm256_and_si256(q, one), one)));
+    q = _mm256_sub_epi32(q, up);
+    const __m256i neg = _mm256_cmpgt_epi32(_mm256_and_si256(u, _mm256_set1_epi32(0x8000)), _mm256_setzero_si256());
+    return _mm256_sub_epi32(_mm256_xor_si256(q, neg), neg);             // -q where the sign bit is set
+}
+
+inline void bfp16_v64(const __m256 (&r)[8], uint8_t* o) {
+    const __m256i one = _mm256_set1_epi32(1), ff = _mm256_set1_epi32(0xFF);
+    for (int t = 0; t < 8; ++t) {
+        __m256i u = _mm256_castps_si256(r[t]);
+        u = _mm256_srli_epi32(
+            _mm256_add_epi32(_mm256_add_epi32(u, _mm256_set1_epi32(0x7FFF)), _mm256_and_si256(_mm256_srli_epi32(u, 16), one)),
+            16);                                                           // bf16 bits, as f32_to_bf16
+        const __m256i e = _mm256_and_si256(_mm256_srli_epi32(u, 7), ff);
+        __m256i E = _mm256_max_epi32(e, _mm256_permute2x128_si256(e, e, 1));
+        E = _mm256_max_epi32(E, _mm256_shuffle_epi32(E, 0x4E));
+        E = _mm256_max_epi32(E, _mm256_shuffle_epi32(E, 0xB1));          // the block max, every lane
+        __m256i q = bfp16_mant(u, e, E);
+        const __m256i out = _mm256_or_si256(_mm256_cmpgt_epi32(q, _mm256_set1_epi32(127)),
+                                            _mm256_cmpgt_epi32(_mm256_set1_epi32(-128), q));
+        if (!_mm256_testz_si256(out, out)) {                               // rare: a value rounded out of int8
+            E = _mm256_add_epi32(E, one);
+            q = bfp16_mant(u, e, E);
+        }
+        const __m256i p16 = _mm256_packs_epi32(q, q);
+        const __m256i p8 = _mm256_packs_epi16(p16, p16);
+        const uint64_t mant = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_castsi256_si128(p8))) |
+                              (static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(_mm256_extracti128_si256(p8, 1)))) << 32);
+        o[9 * t] = static_cast<uint8_t>(_mm_cvtsi128_si32(_mm256_castsi256_si128(E)));
+        std::memcpy(o + 9 * t + 1, &mant, 8);
+    }
+}
+
+template <bool BFP, class Load>
+void hadamard_tile(size_t T, size_t K, size_t block, void* out_v, size_t tk, const char* who, const Load& load) {
+    constexpr size_t MAC = 8, TN = 32;
+    const size_t TK = tk;
+    if ((TK != 64 && TK != 128) || K % TK || T % TN || block % TK || K % block || (block & (block - 1)))
+        throw std::runtime_error(std::string("open_qwen36: ") + who + ": K, T or the block does not tile by (" +
+                                 std::to_string(TK) + ", 32)");
+    if (BFP && TK != 128)
+        throw std::runtime_error(std::string("open_qwen36: ") + who + ": bfp16 activation tiles are 128-k tiles");
+    const size_t NB = T / TN, KBLK = K / block, SUB = TN / MAC;
+    const size_t LD = block + 16;                   // rows a 4 KB multiple apart would share L1 sets
+    uint16_t* out = static_cast<uint16_t*>(out_v);
+    uint8_t* outb = static_cast<uint8_t*>(out_v);
+    const size_t TB = TK * TN * 9 / 8;              // one bfp16 tile's bytes
+    const __m256 scale = _mm256_set1_ps(1.0f / std::sqrt(static_cast<float>(block)));
+#pragma omp parallel
+    {
+        std::vector<float> buf(MAC * LD);
+#pragma omp for schedule(dynamic, 2)   // the cores are not all equally fast (4 Zen 5 + 8 Zen 5c here)
+        for (long long task = 0; task < static_cast<long long>(NB * SUB * KBLK); ++task) {
+            const size_t nb = static_cast<size_t>(task) / (SUB * KBLK), rem = static_cast<size_t>(task) % (SUB * KBLK);
+            const size_t ti = rem / KBLK, b0 = (rem % KBLK) * block;
+            for (size_t r = 0; r < MAC; ++r) {
+                float* v = buf.data() + r * LD;
+                load(nb * TN + ti * MAC + r, b0, v);
+                fwht_run(v, block);
+            }
+            const float* b = buf.data();
+            if constexpr (BFP) {
+                // gemm_bfp_mm.cc's B tile: [token block pair ti / 2][k block si][ti % 2] block vectors,
+                // each eight token rows of eight k -- the loaded rows themselves, no transpose
+                for (size_t kl = 0; kl < block / TK; ++kl) {
+                    uint8_t* w = outb + ((b0 / TK + kl) * NB + nb) * TB;
+                    for (size_t si = 0; si < TK / MAC; ++si) {
+                        const size_t c = kl * TK + si * MAC;
+                        const __m256 rr[8] = {_mm256_mul_ps(_mm256_loadu_ps(b + 0 * LD + c), scale),
+                                              _mm256_mul_ps(_mm256_loadu_ps(b + 1 * LD + c), scale),
+                                              _mm256_mul_ps(_mm256_loadu_ps(b + 2 * LD + c), scale),
+                                              _mm256_mul_ps(_mm256_loadu_ps(b + 3 * LD + c), scale),
+                                              _mm256_mul_ps(_mm256_loadu_ps(b + 4 * LD + c), scale),
+                                              _mm256_mul_ps(_mm256_loadu_ps(b + 5 * LD + c), scale),
+                                              _mm256_mul_ps(_mm256_loadu_ps(b + 6 * LD + c), scale),
+                                              _mm256_mul_ps(_mm256_loadu_ps(b + 7 * LD + c), scale)};
+                        bfp16_v64(rr, w + ((ti / 2) * 2 * (TK / MAC) + 2 * si + (ti % 2)) * 72);
+                    }
+                }
+                continue;
+            }
+            for (size_t kl = 0; kl < block / TK; ++kl) {
+                uint16_t* w = out + ((b0 / TK + kl) * NB + nb) * TK * TN + ti * MAC * MAC;
+                for (size_t si = 0; si < TK / MAC; ++si) {
+                    const size_t c = kl * TK + si * MAC;
+                    __m256 r0 = _mm256_mul_ps(_mm256_loadu_ps(b + 0 * LD + c), scale);
+                    __m256 r1 = _mm256_mul_ps(_mm256_loadu_ps(b + 1 * LD + c), scale);
+                    __m256 r2 = _mm256_mul_ps(_mm256_loadu_ps(b + 2 * LD + c), scale);
+                    __m256 r3 = _mm256_mul_ps(_mm256_loadu_ps(b + 3 * LD + c), scale);
+                    __m256 r4 = _mm256_mul_ps(_mm256_loadu_ps(b + 4 * LD + c), scale);
+                    __m256 r5 = _mm256_mul_ps(_mm256_loadu_ps(b + 5 * LD + c), scale);
+                    __m256 r6 = _mm256_mul_ps(_mm256_loadu_ps(b + 6 * LD + c), scale);
+                    __m256 r7 = _mm256_mul_ps(_mm256_loadu_ps(b + 7 * LD + c), scale);
+                    tr8(r0, r1, r2, r3, r4, r5, r6, r7);     // row s now holds tokens t = 0..7 of k c + s
+                    __m128i* o = reinterpret_cast<__m128i*>(w + si * SUB * MAC * MAC);
+                    _mm_storeu_si128(o + 0, bf16x8(r0));
+                    _mm_storeu_si128(o + 1, bf16x8(r1));
+                    _mm_storeu_si128(o + 2, bf16x8(r2));
+                    _mm_storeu_si128(o + 3, bf16x8(r3));
+                    _mm_storeu_si128(o + 4, bf16x8(r4));
+                    _mm_storeu_si128(o + 5, bf16x8(r5));
+                    _mm_storeu_si128(o + 6, bf16x8(r6));
+                    _mm_storeu_si128(o + 7, bf16x8(r7));
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+namespace {
+
+struct LoadX {
+    const float* x;
+    size_t K, block;
+    const float* signs;
+    void operator()(size_t row, size_t b0, float* v) const {
+        const float* src = x + row * K + b0;
+        if (signs) {
+            const float* sg = signs + b0;
+            for (size_t j = 0; j < block; j += 8)
+                _mm256_storeu_ps(v + j, _mm256_mul_ps(_mm256_loadu_ps(src + j), _mm256_loadu_ps(sg + j)));
+        } else {
+            std::memcpy(v, src, block * 4);
+        }
+    }
+};
+
+struct LoadSwiglu {
+    const float* ug;
+    size_t ff, ld, block;
+    void operator()(size_t row, size_t b0, float* v) const {
+        const float* u = ug + row * ld + b0;
+        const float* g = u + ff;
+        // the exact expression the FFN's own loop evaluates, one element at a time: that loop
+        // is not vectorised (MSVC sees possible aliasing), so it calls the scalar expf, and a
+        // vectorised form here would call the vector library's exp and round differently
+        for (size_t j = 0; j < block; ++j) v[j] = g[j] / (1.f + std::exp(-g[j])) * u[j];
+    }
+};
+
+}  // namespace
+
+void hadamard_tile_x(const float* x, size_t T, size_t K, size_t block, const float* signs, uint16_t* out,
+                     size_t tk) {
+    hadamard_tile<false>(T, K, block, out, tk, "hadamard_tile_x", LoadX{x, K, block, signs});
+}
+
+void hadamard_tile_swiglu(const float* ug, size_t T, size_t ff, size_t ld, size_t block, uint16_t* out, size_t tk) {
+    hadamard_tile<false>(T, ff, block, out, tk, "hadamard_tile_swiglu", LoadSwiglu{ug, ff, ld, block});
+}
+
+void hadamard_tile_x_bfp(const float* x, size_t T, size_t K, size_t block, const float* signs, uint8_t* out) {
+    hadamard_tile<true>(T, K, block, out, 128, "hadamard_tile_x_bfp", LoadX{x, K, block, signs});
+}
+
+void hadamard_tile_swiglu_bfp(const float* ug, size_t T, size_t ff, size_t ld, size_t block, uint8_t* out) {
+    hadamard_tile<true>(T, ff, block, out, 128, "hadamard_tile_swiglu_bfp", LoadSwiglu{ug, ff, ld, block});
+}
+
+void tile_x(const float* x, size_t T, size_t K, uint16_t* out, size_t tk) {
+    // [T,K] fp32 -> bf16, pre-tiled [K,T] in "k,n" order: K_TILE tk (64, or 128 for a GQP_KT=128
+    // GEMM) x tile_n 32 tiles, each tile in (8 x 8) MAC sub-tiles -- the layout
+    // gemm_q4_prefill.py streams its activation in
+    constexpr size_t MAC = 8, TN = 32;
+    const size_t TK = tk;
+    if ((TK != 64 && TK != 128) || K % TK || T % TN)
+        throw std::runtime_error("open_qwen36: tile_x: K or T does not tile by (" + std::to_string(TK) + ", 32)");
     const size_t NB = T / TN;
 #pragma omp parallel for
     for (long long kb = 0; kb < static_cast<long long>(K / TK); ++kb)

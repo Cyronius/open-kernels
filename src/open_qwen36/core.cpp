@@ -418,9 +418,12 @@ Core::Core(const CoreConfig& cfg, xrt::device* dev) : cfg_(cfg) {
     // there); anything GGUF does not carry is refused with its name.
     if (gguf_) {
         auto g = std::make_unique<GgufFile>((md / "model.gguf").string());
-        if (g->prism_setup())
+        if (g->prism_setup()) {
+            had_block_ = g->prism_block();
+            had_og_ = g->prism_og_signs();
             log("PrismML rotated ternary GGUF: hidden signs folded into the norms and alpha / beta, ffn signs into "
                 "ffn_up's rows, the embedding un-rotated (OPEN-CONVERT-PRISM-TERNARY)");
+        }
         file_ = std::move(g);
     }
     // OPEN-LMHEAD-Q6: a Q6_K head runs on its own codes (6.6 bits a value, the lm_q6 / lmv_q6 kernels) instead of
@@ -3637,15 +3640,26 @@ const float* Core::gemm_run(const Step& s, const float* x, size_t T, size_t K, s
     const size_t rows = s.split ? 2 * N : N;
     xrt::bo& xb = buffer(s.args[1], 0);
     xrt::bo& yb = buffer(s.args[2], 0);
-    if (xb.size() < K * T * 2 || yb.size() < rows * T * 4)
+    const GemmBlockProgram& gbp = types_[layer]->gemm_block;
+    const size_t xbytes = gbp.x_bfp ? K * T * 9 / 8 : K * T * 2;
+    if (xb.size() < xbytes || yb.size() < rows * T * 4)
         throw std::runtime_error("open_qwen36: gemm " + s.kernel + ": the x / y globals are smaller than [" +
                                  std::to_string(K) + "] x " + std::to_string(T) + " -> [" + std::to_string(rows) + "]");
+    if (gbp.x_bfp && !had_block_)
+        throw std::runtime_error("open_qwen36: gemm " + s.kernel + ": bfp16 activation tiles are the rotated route's only");
     auto t0 = std::chrono::steady_clock::now();
-    host::tile_x(x, T, K, xb.map<uint16_t*>());          // straight into the mapped buffer
+    if (had_block_) {
+        // OPEN-HADAMARD: the rotated weights want H(x)/32 per block, the attention output sign-flipped first, as the decode preps do
+        const float* sg = K == had_og_.size() ? had_og_.data() : nullptr;
+        if (gbp.x_bfp) host::hadamard_tile_x_bfp(x, T, K, had_block_, sg, xb.map<uint8_t*>());
+        else host::hadamard_tile_x(x, T, K, had_block_, sg, xb.map<uint16_t*>(), gbp.x_tile_k);
+    } else {
+        host::tile_x(x, T, K, xb.map<uint16_t*>(), gbp.x_tile_k);   // straight into the mapped buffer
+    }
     timing_.part1_ms += ms_since(t0);
     timing_.gemm_tile_ms += ms_since(t0);
     auto ts = std::chrono::steady_clock::now();
-    xb.sync(XCL_BO_SYNC_BO_TO_DEVICE, K * T * 2, 0);
+    xb.sync(XCL_BO_SYNC_BO_TO_DEVICE, xbytes, 0);
     timing_.sync_ms += ms_since(ts);
     timing_.part1_ms += ms_since(ts);
     timing_.part0_ms += run(kerns_.at(s.kernel), s.args, layer);
@@ -3676,7 +3690,8 @@ void Core::gemm(const Step& s, const float* x, size_t T, size_t K, size_t N, int
     const float* y = gemm_run(s, x, T, K, N, layer);
     auto t1 = std::chrono::steady_clock::now();
     if (out.size() < T * N) out.resize(T * N);             // grow-only, so only the first block pays for it
-    host::transpose(y, N, T, out.data());                  // [N, T] on the device -> [T, N]
+    if (types_[layer]->gemm_block.y_tn) std::memcpy(out.data(), y, T * N * 4);   // OPEN-GEMM-T2: already [T, N]
+    else host::transpose(y, N, T, out.data());             // [N, T] on the device -> [T, N]
     timing_.part1_ms += ms_since(t1);
     timing_.gemm_tr_ms += ms_since(t1);
 }
@@ -5225,7 +5240,9 @@ void Core::step_gemm_prompt(const std::vector<int>& ids, bool want_logits) {
         if (embeds_ && (*embeds_)[r]) std::memcpy(xres.data() + t * hid, (*embeds_)[r], hid * 4);
         else file_->bf16_row(w_->embed_tensor, static_cast<size_t>(ids[r]), hid, xres.data() + t * hid);
     }
-    if (!stage_major_on_ || man_.has_moe || man_.family != "qwen35") moe_stage_resize(TOT);
+    // OPEN-GEMM-T2's token-major GEMM runs block-major only (the staged phases tile x their own way)
+    const bool stage_major = stage_major_on_ && !types_[0]->gemm_block.y_tn;
+    if (!stage_major || man_.has_moe || man_.family != "qwen35") moe_stage_resize(TOT);
     timing_.setup_ms += ms_since(tsetup);
     timing_.part1_ms += ms_since(tsetup);
     profile_begin("gemm-prompt", N, B);
@@ -5234,7 +5251,7 @@ void Core::step_gemm_prompt(const std::vector<int>& ids, bool want_logits) {
     for (int l = 0; l < nl_; ++l) {
         profile_switch(l);
         const std::string& kind = types_[l]->gemm_block.kind;
-        if (stage_major_on_) {
+        if (stage_major) {
             if (kind == "linear") layer_linear_staged(l, xres.data(), B, T, N);
             else layer_full_staged(l, xres.data(), B, T, N, pos0);
             block_layer_moe(l, TOT, N, xres.data());
@@ -5878,7 +5895,8 @@ void Core::block_layer_linear(int l, float* xres, size_t T, size_t t_real, size_
     {
         auto tt = std::chrono::steady_clock::now();
         const host::TransposePart parts[2] = {{qkv, 0, nch}, {z, nch, vw}};
-        host::transpose_parts(yq, T, parts, 2);
+        if (gb.y_tn) host::split_rows(yq, T, nch + vw, parts, 2);
+        else host::transpose_parts(yq, T, parts, 2);
         timing_.part1_ms += ms_since(tt);
         timing_.gemm_tr_ms += ms_since(tt);
     }
@@ -6206,7 +6224,8 @@ void Core::block_layer_full(int l, float* xres, size_t T, size_t t_real, size_t 
                                               {k, qw, kvw},
                                               {v, qw + kvw, kvw},
                                               {gate, qw + 2 * kvw, qw}};
-        host::transpose_parts(yf, T, parts, 4);
+        if (gb.y_tn) host::split_rows(yf, T, nf, parts, 4);
+        else host::transpose_parts(yf, T, parts, 4);
         timing_.part1_ms += ms_since(tt);
         timing_.gemm_tr_ms += ms_since(tt);
     }

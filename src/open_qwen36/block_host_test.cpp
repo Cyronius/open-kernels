@@ -448,11 +448,125 @@ int main(int argc, char** argv) {
                             for (size_t t = 0; t < 8; ++t)
                                 ref[w++] = f32_to_bf16(x[(nb * 32 + ti * 8 + t) * K2 + kb * 64 + si * 8 + s]);
         check(tiled == ref, "tile_x: the GEMM's k,n tiled bf16 layout");
+        // the fused rotated-basis path against hadamard_rows on a copy + tile_x, bit for bit,
+        // with and without the sign vector (Traces: OPEN-HADAMARD)
+        for (int with_signs = 0; with_signs < 2; ++with_signs)
+            for (size_t tk : {size_t{64}, size_t{128}}) {
+                const size_t T3 = 64, K3 = 256, blk = 128;
+                std::vector<float> x3(T3 * K3), sg(K3), cp;
+                for (size_t i = 0; i < x3.size(); ++i) x3[i] = static_cast<float>((i * 104729) % 2001) / 91.f - 11.f;
+                for (size_t j = 0; j < K3; ++j) sg[j] = ((j * 37) % 5) < 2 ? -1.f : 1.f;
+                cp = x3;
+                host::hadamard_rows(cp.data(), T3, K3, blk, with_signs ? sg.data() : nullptr);
+                std::vector<uint16_t> want(K3 * T3), got(K3 * T3), ref3(K3 * T3);
+                host::tile_x(cp.data(), T3, K3, want.data(), tk);
+                const std::vector<float> before = x3;
+                host::hadamard_tile_x(x3.data(), T3, K3, blk, with_signs ? sg.data() : nullptr, got.data(), tk);
+                check(got == want && x3 == before,
+                      std::string("hadamard_tile_x: bit-identical to hadamard_rows + tile_x, tk ") + std::to_string(tk) +
+                          (with_signs ? ", signed" : ""));
+                // tile_x at this tile width against the obvious loops (OPEN-GEMM-T2's 128-k tiles)
+                size_t w3 = 0;
+                for (size_t kb = 0; kb < K3 / tk; ++kb)
+                    for (size_t nb = 0; nb < T3 / 32; ++nb)
+                        for (size_t si = 0; si < tk / 8; ++si)
+                            for (size_t ti = 0; ti < 4; ++ti)
+                                for (size_t s8 = 0; s8 < 8; ++s8)
+                                    for (size_t t8 = 0; t8 < 8; ++t8)
+                                        ref3[w3++] = f32_to_bf16(cp[(nb * 32 + ti * 8 + t8) * K3 + kb * tk + si * 8 + s8]);
+                if (!with_signs) check(want == ref3, "tile_x: the k,n tiled layout at tk " + std::to_string(tk));
+            }
+        // the transform at the production block (1024, 128-k tiles), signed, against the two-step form
+        {
+            const size_t T3 = 64, K3 = 2048, blk = 1024;
+            std::vector<float> x3(T3 * K3), sg(K3), cp;
+            for (size_t i = 0; i < x3.size(); ++i) x3[i] = static_cast<float>((i * 7919) % 3001) / 77.f - 19.f;
+            for (size_t j = 0; j < K3; ++j) sg[j] = ((j * 13) % 7) < 3 ? -1.f : 1.f;
+            cp = x3;
+            host::hadamard_rows(cp.data(), T3, K3, blk, sg.data());
+            std::vector<uint16_t> want(K3 * T3), got(K3 * T3);
+            host::tile_x(cp.data(), T3, K3, want.data(), 128);
+            host::hadamard_tile_x(x3.data(), T3, K3, blk, sg.data(), got.data(), 128);
+            check(got == want, "hadamard_tile_x: bit-identical to hadamard_rows + tile_x at block 1024, tk 128");
+            // the FFN's down projection input made on the fly from the up|gate output [T, 2 ff],
+            // against Core::ffn_block's loop (scalar, as MSVC compiles it there) + hadamard_tile_x
+            const size_t ff = K3;
+            std::vector<float> ug(T3 * 2 * ff), h(T3 * ff);
+            for (size_t i = 0; i < ug.size(); ++i) ug[i] = static_cast<float>((i * 104729) % 4001) / 500.f - 4.f;
+            for (size_t t = 0; t < T3; ++t) {
+                const float* u = ug.data() + t * 2 * ff;
+                const float* gg = u + ff;
+#pragma loop(no_vector)
+                for (size_t j = 0; j < ff; ++j) h[t * ff + j] = gg[j] / (1.f + std::exp(-gg[j])) * u[j];
+            }
+            std::vector<uint16_t> want2(K3 * T3), got2(K3 * T3);
+            host::hadamard_tile_x(h.data(), T3, ff, blk, nullptr, want2.data(), 128);
+            host::hadamard_tile_swiglu(ug.data(), T3, ff, 2 * ff, blk, got2.data(), 128);
+            check(got2 == want2, "hadamard_tile_swiglu: bit-identical to the silu(g) * u loop + hadamard_tile_x");
+            // the bfp16 activation tiles (OPEN-GEMM-T2, GQP_XBFP): every block is the conversion of
+            // the very bf16 values the bf16 tiles hold -- E the block's largest exponent, each int8
+            // mantissa the 8-bit significand shifted right by E - e + 1, nearest even, and E + 1 for
+            // the block when a value would round out of int8 (the NPU's own conversion, matched byte
+            // for byte by open_kernels/designs/bfp_cvt) -- laid out [token block pair][k block]
+            // [token block % 2] x [exponent | 8 mantissas] x 8 tokens
+            auto ref_tiles = [&](const std::vector<uint16_t>& bf, size_t Tn, size_t Kn) {
+                const size_t NBn = Tn / 32;
+                std::vector<uint8_t> o(Kn * Tn * 9 / 8);
+                for (size_t kb = 0; kb < Kn / 128; ++kb)
+                    for (size_t nb = 0; nb < NBn; ++nb)
+                        for (size_t ti = 0; ti < 4; ++ti)
+                            for (size_t si = 0; si < 16; ++si) {
+                                uint8_t* v = o.data() + (kb * NBn + nb) * 4608 + ((ti / 2) * 32 + si * 2 + ti % 2) * 72;
+                                for (size_t tt = 0; tt < 8; ++tt) {
+                                    uint16_t b8[8];
+                                    int e[8], E = 0;
+                                    for (size_t s8 = 0; s8 < 8; ++s8) {
+                                        b8[s8] = bf[(kb * NBn + nb) * 4096 + (si * 4 + ti) * 64 + s8 * 8 + tt];
+                                        e[s8] = (b8[s8] >> 7) & 0xFF;
+                                        E = std::max(E, e[s8]);
+                                    }
+                                    auto mant = [&](int Eb, size_t s8) {
+                                        const int sig = e[s8] ? ((b8[s8] & 0x7F) | 0x80) : 0;
+                                        const int sh = std::min(Eb - e[s8] + 1, 9);
+                                        int q = sig >> sh;
+                                        const int rem = sig & ((1 << sh) - 1), half = 1 << (sh - 1);
+                                        if (rem > half || (rem == half && (q & 1))) ++q;
+                                        return (b8[s8] & 0x8000) ? -q : q;
+                                    };
+                                    bool over = false;          // a value rounding out of int8 bumps the block
+                                    for (size_t s8 = 0; s8 < 8; ++s8) {
+                                        const int q = mant(E, s8);
+                                        over = over || q > 127 || q < -128;
+                                    }
+                                    if (over) ++E;
+                                    v[tt * 9] = static_cast<uint8_t>(E);
+                                    for (size_t s8 = 0; s8 < 8; ++s8)
+                                        v[tt * 9 + 1 + s8] = static_cast<uint8_t>(static_cast<int8_t>(mant(E, s8)));
+                                }
+                            }
+                return o;
+            };
+            std::vector<uint8_t> bfp(K3 * T3 * 9 / 8), bfp2(K3 * T3 * 9 / 8);
+            host::hadamard_tile_x_bfp(x3.data(), T3, K3, blk, sg.data(), bfp.data());
+            host::hadamard_tile_swiglu_bfp(ug.data(), T3, ff, 2 * ff, blk, bfp2.data());
+            check(bfp == ref_tiles(want, T3, K3), "hadamard_tile_x_bfp: the bf16 tiles' values as bfp16 blocks");
+            check(bfp2 == ref_tiles(want2, T3, ff), "hadamard_tile_swiglu_bfp: the bf16 tiles' values as bfp16 blocks");
+        }
         host::transpose(y.data(), N2, T2, yt.data());
         bool ok = true;
         for (size_t n = 0; n < N2; ++n)
             for (size_t t = 0; t < T2; ++t) ok = ok && yt[t * N2 + n] == y[n * T2 + t];
         check(ok, "transpose: [N, T] -> [T, N]");
+        // split_rows on the token-major y gives what transpose_parts gives on y [N, T]
+        // (Traces: OPEN-GEMM-T2)
+        {
+            std::vector<float> a(T2 * 40), b(T2 * 56), a2(T2 * 40), b2(T2 * 56);
+            const host::TransposePart pt[2] = {{a.data(), 0, 40}, {b.data(), 40, 56}};
+            const host::TransposePart pr[2] = {{a2.data(), 0, 40}, {b2.data(), 40, 56}};
+            host::transpose_parts(y.data(), T2, pt, 2);
+            host::split_rows(yt.data(), T2, N2, pr, 2);
+            check(a == a2 && b == b2, "split_rows: a token-major y's column ranges");
+        }
     }
 
     // ---- OPEN-PREFILL-BFP16: the activation packer matches the NumPy one, the output untiles invert the kernel's

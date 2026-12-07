@@ -1068,6 +1068,19 @@
         "src/open_qwen36/cli.cpp": "3c6453ab8ca0a1fa5516fbb34243fbdd2f4f28ca93ca5a85072fdf46b01f5f47",
         "src/open_qwen36/manifest_test.cpp": "32e09f4706ced5436e09714ed403e69bd538347ba6a82bb75fc183582c3fcf97"
       }
+    },
+    {
+      "id": "bonsai-t2-block",
+      "origin": "open-kernels: Ternary Bonsai's t2 block prefill route (OPEN-GEMM-T2) on the GGUF view: feat/qwen35-27b #161's Hadamard / bfp16 activation tiles and split_rows in block_host, gemm_run's rotated x and token-major y, block-major only",
+      "files": {
+        "src/open_qwen36/block_host.cpp": "77bc5f90897a2d3a8af4b431a6449c3ef5a47899476b0e96940796740262e055",
+        "src/open_qwen36/block_host.hpp": "8d455317c8cc078e3c701e97ac160d7a3f83662c0e04a9a8299945cbcddbaacb",
+        "src/open_qwen36/block_host_test.cpp": "43fc3a2604b62f2591da89786df7622ae8c1c06d73e89b9c2f210aefdc2b74ec",
+        "src/open_qwen36/core.cpp": "a398a0487ee00f5e4aba31da90384b41463a7e9df2f3c04f89ba2b113f0b136e",
+        "src/open_qwen36/core.hpp": "401e00c8fea4f99389979a9bfdc34c90ad245eda4bf1924b1576fb1f85558fed",
+        "src/open_qwen36/manifest.cpp": "f4c2342f0f7b3d317f90cba2b704053221a4715f85e25441841bb3a3e94f8471",
+        "src/open_qwen36/manifest.hpp": "ad707261b2c882bb52a5a416536835a83f78c512ea83591851e156ed9b962d3c"
+      }
     }
   ]
 }

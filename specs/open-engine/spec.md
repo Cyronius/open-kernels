@@ -1364,8 +1364,11 @@ tokens against PrismML llama.cpp on the same GGUF)
 - The GGUF view packs every projection and the head with `q35_t2`: the exact q4_1 chunk of the codes
   (`q = code`, `d = s`, `m = -s`), then its 2176 B t2 chunk (OPEN-QUANT-T2). A non-ternary chunk is refused.
 - `ssm_out`'s columns keep their grouped value-head order (`gdn_v_grouped`).
-- Until the engine carries the t2 GEMM (OPEN-GEMM-T2) and the verify image's `stateslot` patch, the view
-  drops `gemm_block` and the export runs with `OPEN_LAYER_VERIFY=0`: decode and step prefill only.
+- The view keeps the t2 block route (OPEN-GEMM-T2): each GEMM weight is a `pack` buffer of `q35_t2` ops, and
+  `Core::gemm_run` takes the Hadamard transform and the signs from `GgufFile` (`prism_block`,
+  `prism_og_signs`). `QWEN35_PRISM_BLOCK=0` at export drops `gemm_block` (step prefill only). In this repo
+  the host copies the token-major y's parts out (`host::split_rows`) instead of reading them at y's row
+  stride, and a linear layer's state buffer may run past S (the t2 DeltaNet's DMA tail).
 
 The rules, as the retired q4nx-build wrote them into its container (a `qwen35` GGUF carrying
 `prism.hadamard.*` metadata and PQ2_0 (type 142) tensors into an exact-ternary q4_1 container):
