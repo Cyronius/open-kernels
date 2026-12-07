@@ -2777,6 +2777,7 @@ void Core::step_verify(const int* ids, int* argmax, bool want_logits) {
                                  " pass the context capacity " + std::to_string(cfg_.max_ctx));
     const auto t0 = std::chrono::steady_clock::now();
     timing_ = StepTiming{};
+    if (tap_ring_.on()) tap_ring_.begin(pos_, R);
     xrt::bo& vx = buffer("vxres", 0);
     for (size_t r = 0; r < R; ++r) {
         if (ids[r] < 0 || static_cast<size_t>(ids[r]) >= w_->vocab)
@@ -2838,7 +2839,13 @@ void Core::step_verify(const int* ids, int* argmax, bool want_logits) {
             read_back(vx, R * hid * 4, 0);
             layer_dump_->emplace_back(vx.map<float*>(), vx.map<float*>() + R * hid);
         }
+        if (tap_ring_.on() && tap_on(l)) {
+            read_back(vx, R * hid * 4, 0);
+            for (size_t r = 0; r < R; ++r)
+                tap_ring_.put(static_cast<size_t>(tap_index_[l]), pos_ + static_cast<long>(r), vx.map<const float*>() + r * hid);
+        }
     }
+    if (tap_ring_.on()) tap_ring_.end(pos_, R, true);
     verify_logits_.resize(R);
     const auto th = std::chrono::steady_clock::now();
     if (!w_->verify_tail.empty()) {
@@ -2914,6 +2921,7 @@ int Core::mtp_step(int token, const float* h, int pos, bool want) {
 
 void Core::verify_commit(size_t n) {
     if (n < 1 || n > verify_rows()) throw std::runtime_error("open_qwen36: verify_commit of " + std::to_string(n) + " rows");
+    tap_ring_.drop(n);
     // slot n holds the state after row n - 1 and becomes slot 0: the view moves, and copies back only at the ring's end
     const size_t slots = verify_rows_ + 1, nb = state_base_ + n;
     const bool wrap = nb + slots > kStateRing;
@@ -3231,7 +3239,10 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
     //
     // Deepstack (Qwen3-VL) reads xres back between layers, which needs the layer's last
     // dispatch to have landed; the pipeline is off for that path rather than special-cased.
-    const bool pipe = submit_ahead_ > 0 && !layer_nan_ && !deepstack && !layer_dump_;
+    // taps read xres back after their layers, so they take the serial path (OPEN-DECODE-TAPS)
+    const bool taps = tap_ring_.on();
+    if (taps) tap_ring_.begin(pos_, 1);
+    const bool pipe = submit_ahead_ > 0 && !layer_nan_ && !deepstack && !layer_dump_ && !taps;
     // OFLM_OPEN_PROFILE: one row per layer of this token, for at most OFLM_OPEN_PROFILE_STEPS
     // steps. A prompt is stepped and a decode loop is stepped, and the second is thousands of
     // records long, so the budget is what keeps a profile of a request's first tokens small
@@ -3279,6 +3290,10 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
             if (layer_dump_) {
                 read_back(xres, w_->hidden * 4, 0);
                 layer_dump_->emplace_back(xres.map<float*>(), xres.map<float*>() + w_->hidden);
+            }
+            if (taps && tap_on(l)) {
+                read_back(xres, w_->hidden * 4, 0);
+                tap_ring_.put(static_cast<size_t>(tap_index_[l]), pos_, xres.map<const float*>());
             }
             profile_layer(types_[l]->name.c_str(), l);
             continue;
@@ -3423,6 +3438,7 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
         softcap_logits();
         timing_.lmhead_ms = ms_since(t1);
     }
+    if (taps) tap_ring_.end(pos_, 1, false);
     ++pos_;
     if (!mpos && mrope_on_) ++mrope_pos_;      // a text token after an image: (c, c, c), then c + 1
     timing_.total_ms = ms_since(t0);
@@ -7792,4 +7808,19 @@ void Core::gp_layer(int l, std::vector<float>& x, size_t N, size_t pos0) {
     timing_.part0_ms += wait_ms;
 }
 
+
+// ---- DFlash 2 drafter hook (OPEN-DECODE-TAPS)
+void Core::set_taps(const std::vector<int>& layers, size_t window) {
+    if (!weights_loaded_) throw std::runtime_error("open_qwen36: set_taps before load_weights");
+    std::vector<int> index(static_cast<size_t>(nl_), -1);
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (layers[i] < 0 || layers[i] >= nl_)
+            throw std::runtime_error("open_qwen36: tap layer " + std::to_string(layers[i]) + " is outside the model");
+        if (index[layers[i]] >= 0) throw std::runtime_error("open_qwen36: tap layer listed twice");
+        index[layers[i]] = static_cast<int>(i);
+    }
+    tap_layers_ = layers;
+    tap_index_ = std::move(index);
+    tap_ring_.configure(layers.size(), weights().hidden, layers.empty() ? 0 : window);
+}
 }  // namespace open_qwen36

@@ -47,6 +47,7 @@
 #include "open_qwen36/manifest.hpp"
 #include "open_qwen36/pools.hpp"
 #include "open_qwen36/q4nx_file.hpp"
+#include "open_qwen36/tap_ring.hpp"
 #include "open_qwen36/weight_file.hpp"
 #include "stream_patch.hpp"
 
@@ -398,6 +399,16 @@ public:
 
     const WeightFile& file() const { return *file_; }
 
+    // ---- DFlash 2 drafter hook (OPEN-DECODE-TAPS): the drafter borrows the device, the head pool and the taps.
+    xrt::device& device() { return *dev_; }
+    xrt::bo& global_bo(const std::string& name) { return globals_.at(name); }
+    /// Keep the residual after each of `layers` (0-based) for the last `window` positions; empty = off.
+    void set_taps(const std::vector<int>& layers, size_t window = 2048);
+    size_t tap_width() const { return tap_ring_.width(); }
+    /// Position `pos`'s taps (f32, valid until the next pass), or nullptr.
+    const float* tap_row(long pos) const { return tap_ring_.row(pos); }
+    void clear_taps() { tap_ring_.clear(); }
+
 private:
     struct Kern {
         std::string name;
@@ -456,6 +467,10 @@ private:
     xrt::bo lora_none_;                         ///< what the verify stream's unused LoRA argument binds to
     size_t noise_high_ = 0;                     ///< the LoRA's uno_noise_high; 0 = the whole vocab
     std::map<std::string, xrt::bo> globals_;              ///< the manifest's globals (xres, ptab, lmpool, gact, ...)
+    // ---- taps (OPEN-DECODE-TAPS); the routes call tap_layer() after each layer's residual is on the host
+    std::vector<int> tap_layers_, tap_index_;
+    TapRing tap_ring_;
+    bool tap_on(int l) const { return !tap_index_.empty() && tap_index_[l] >= 0; }
     bool weights_loaded_ = false;
     int pos_ = 0;
     /// Dispatch bookkeeping, for the intermittent dx timeout. A failure needs to say

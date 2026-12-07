@@ -50,6 +50,7 @@
 #include <immintrin.h>
 
 #include "open_qwen36/core.hpp"
+#include "open_qwen36/dflash2.hpp"
 #include "open_qwen36/omp_policy.hpp"
 #include "open_qwen36/spec_lookup.hpp"
 #include "open_qwen36/vision/prompt.hpp"
@@ -159,6 +160,9 @@ struct Args {
     std::string bench_kernel;       // --bench-kernel NAME:REPS[:LAYER]: one kernel, over and over
     int verify_check = 0;           // --verify-check N: N verify passes against plain steps (OPEN-VERIFY-ROWS-QWEN36MOE)
     int mtp_accept = 0;             // --mtp-accept N: N greedy plain steps, each scored against the MTP layer's draft
+    int spec_dflash2 = 0;           // --spec-dflash2 N: N greedy tokens plain, then by DFlash 2 drafts + verify passes
+    int draft_bench = 0;            // --draft-bench N: time N DFlash 2 block passes on synthetic taps
+    std::string draft, draft_kernels, target_gguf;   // --draft <gguf>, --draft-kernels <dir>, --target-gguf <gguf>
     int spec_mtp = 0;               // --spec-mtp N: N greedy tokens plain, then by MTP draft + verify pass; compared and timed
     std::string pmode = "performance";   // --pmode: the NPU power mode to set first ("none" leaves it)
     std::string decode_route;        // Stage 2.7: --decode-route {npu,host,auto} (default: the env's initial route)
@@ -284,6 +288,11 @@ Args parse(int argc, char** argv) {
         else if (k == "--verify-check") a.verify_check = std::atoi(val().c_str());
         else if (k == "--mtp-accept") a.mtp_accept = std::atoi(val().c_str());
         else if (k == "--spec-mtp") a.spec_mtp = std::atoi(val().c_str());
+        else if (k == "--spec-dflash2") a.spec_dflash2 = std::atoi(val().c_str());
+        else if (k == "--draft-bench") a.draft_bench = std::atoi(val().c_str());
+        else if (k == "--draft") a.draft = val();
+        else if (k == "--draft-kernels") a.draft_kernels = val();
+        else if (k == "--target-gguf") a.target_gguf = val();
         else if (k == "--pmode") a.pmode = val();
         // The server has a host gap right here that the CLI does not: between the last
         // prefill dispatch and the first decode one it samples, detokenises and writes
@@ -841,6 +850,86 @@ open_qwen36::vision::RgbImage read_ppm(const std::string& path) {
     return im;
 }
 
+// --draft-bench / --spec-dflash2: the DFlash 2 drafter (OPEN-DRAFT-DFLASH2) on the target's device.
+int run_dflash2(Core& core, const Args& a) {
+    using Ms = std::chrono::duration<double, std::milli>;
+    if (a.draft.empty() || a.draft_kernels.empty() || a.target_gguf.empty()) {
+        std::fprintf(stderr, "dflash2: needs --draft <gguf> --draft-kernels <dir> --target-gguf <gguf>\n");
+        return 2;
+    }
+    open_qwen36::dflash2::Proposer prop(core, a.draft, a.draft_kernels, a.target_gguf, a.cfg.verbose);
+    auto& d = prop.drafter();
+    if (a.draft_bench) {
+        std::vector<float> taps(64 * d.config().tap_width());
+        std::mt19937 rng(1);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (auto& v : taps) v = nd(rng);
+        d.restart(0);
+        auto ti = std::chrono::steady_clock::now();
+        d.inject(taps.data(), 64);
+        const double inject_ms = Ms(std::chrono::steady_clock::now() - ti).count() / 64;
+        double best = 1e30, sum = 0;
+        for (int i = 0; i < a.draft_bench; ++i) {
+            d.truncate(64);
+            d.draft(1000 + i, 7);
+            best = std::min(best, d.last_pass().total_ms);
+            sum += d.last_pass().total_ms;
+        }
+        const auto& t = d.last_pass();
+        std::printf("dflash2 pass: mean %.1f ms, min %.1f ms (gemv %.1f, head %.1f, attn %.1f, select %.1f, host %.1f), "
+                    "inject %.2f ms a row\n", sum / a.draft_bench, best, t.gemv_ms, t.head_ms, t.attn_ms, t.select_ms,
+                    t.host_ms, inject_ms);
+        return 0;
+    }
+    const size_t V = core.verify_rows();
+    if (V < 2) { std::fprintf(stderr, "--spec-dflash2: needs OFLM_OPEN_VERIFY=1 and a verify pass\n"); return 2; }
+    const size_t P = a.ids.size(), nv = core.real_vocab(), N = static_cast<size_t>(a.spec_dflash2);
+    for (size_t i = 0; i < P; ++i) core.step(a.ids[i], i + 1 == P);
+    const int seed0 = argmax_bf16(core.logits(), nv);
+    const auto snap = core.checkpoint();
+    std::vector<int> plain{seed0};
+    auto tp = std::chrono::steady_clock::now();
+    while (plain.size() < N) {
+        core.step(plain.back(), true);
+        plain.push_back(argmax_bf16(core.logits(), nv));
+    }
+    const double plain_ms = Ms(std::chrono::steady_clock::now() - tp).count() / (N - 1);
+    core.restore(snap);
+    std::vector<int> hist(a.ids.begin(), a.ids.end()), spec{seed0};
+    size_t cycles = 0, accepted = 0;
+    double draft_ms = 0, verify_ms = 0;
+    auto ts = std::chrono::steady_clock::now();
+    while (spec.size() < N) {
+        const int s = spec.back();
+        auto t1 = std::chrono::steady_clock::now();
+        std::vector<int> dr = prop.propose(hist, s, V - 1);
+        auto t2 = std::chrono::steady_clock::now();
+        std::vector<int> rows{s};
+        rows.insert(rows.end(), dr.begin(), dr.end());
+        rows.resize(V, rows.back());
+        std::vector<int> am(V);
+        core.step_verify(rows.data(), am.data(), false);
+        auto t3 = std::chrono::steady_clock::now();
+        size_t n = 1;
+        while (n < 1 + dr.size() && am[n - 1] == rows[n]) ++n;
+        core.verify_commit(n);
+        hist.push_back(s);
+        for (size_t i = 1; i < n; ++i) { spec.push_back(rows[i]); hist.push_back(rows[i]); }
+        spec.push_back(am[n - 1]);
+        accepted += n;
+        ++cycles;
+        draft_ms += Ms(t2 - t1).count();
+        verify_ms += Ms(t3 - t2).count();
+    }
+    const double spec_ms = Ms(std::chrono::steady_clock::now() - ts).count() / (spec.size() - 1);
+    spec.resize(N);
+    std::printf("plain %.1f ms/token; DFlash 2 + verify %.1f ms/token (%.2fx), %zu cycles, %.2f tokens a cycle\n",
+                plain_ms, spec_ms, plain_ms / spec_ms, cycles, static_cast<double>(accepted) / cycles);
+    std::printf("  per cycle: draft %.1f, verify %.1f ms\n", draft_ms / cycles, verify_ms / cycles);
+    std::printf("%s\n", spec == plain ? "SPEC IDENTICAL" : "SPEC DIFFERS");
+    return spec == plain ? 0 : 1;
+}
+
 // --image: the prompt's image placeholders (one image_token_id each, as the tokenizer gives them) become each
 // image's tokens; the vision tower runs on the host, the prompt on the block route (or one step a row with
 // --image-seq), then greedy decode. --dump-logits writes the prompt's last-position logits.
@@ -946,6 +1035,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (!a.images.empty()) return run_images(core, a);
+        if (a.draft_bench || a.spec_dflash2) return run_dflash2(core, a);
         if (a.spec_mtp) {
             if (!core.mtp_ready() || core.verify_rows() != 2) {
                 std::fprintf(stderr, "--spec-mtp: needs OFLM_OPEN_MTP=1, OFLM_OPEN_VERIFY=1 and a 2-row verify pass\n");

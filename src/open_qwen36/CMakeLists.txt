@@ -35,7 +35,7 @@ set(_inc
 )
 
 add_executable(open_qwen36_cli cli.cpp core.cpp block_host.cpp pools.cpp manifest.cpp q4nx_file.cpp gguf_file.cpp omp_policy.cpp
-               vision/vit.cpp vision/prompt.cpp)
+               vision/vit.cpp vision/prompt.cpp dflash2.cpp dflash2_host.cpp dflash2_pack.cpp)
 target_include_directories(open_qwen36_cli PRIVATE "${XRT_INCLUDE_DIR}" ${_inc})
 target_link_directories(open_qwen36_cli PRIVATE "${XRT_LIB_DIR}")
 target_link_libraries(open_qwen36_cli PRIVATE xrt_coreutil)
@@ -44,6 +44,14 @@ if(MSVC)
     target_link_options(open_qwen36_cli PRIVATE /DELAYLOAD:VCOMP140.DLL)
     target_link_libraries(open_qwen36_cli PRIVATE delayimp)
 endif()
+
+# DFlash 2 drafter host stages, taps and GGUF packing (no XRT)
+add_executable(dflash2_test dflash2_test.cpp dflash2_host.cpp)
+add_executable(taps_test taps_test.cpp)
+add_executable(dflash2_pack_test dflash2_pack_test.cpp dflash2_pack.cpp gguf_file.cpp)
+foreach(t dflash2_test taps_test dflash2_pack_test)
+    target_include_directories(${t} PRIVATE ${_inc})
+endforeach()
 
 add_executable(manifest_test manifest_test.cpp manifest.cpp gguf_file.cpp q4nx_file.cpp)
 add_executable(pools_test pools_test.cpp pools.cpp manifest.cpp q4nx_file.cpp gguf_file.cpp)
@@ -117,7 +125,7 @@ target_include_directories(spec_lookup_test PRIVATE ${_inc})
 # Windows build.cmd already enable them; the standalone CMake build must too.
 # The Inkling model checks use the same CPU projections as the external runtime.
 foreach(t open_qwen36_cli block_host_test attn_window_test inkling2_host_check inkling2_verify_check
-          inkling2_dspark_check inkling2_npu_check)
+          inkling2_dspark_check inkling2_npu_check dflash2_test dflash2_pack_test)
     target_link_libraries(${t} PRIVATE OpenMP::OpenMP_CXX)
     if(MSVC)
         target_compile_options(${t} PRIVATE /arch:AVX2)
