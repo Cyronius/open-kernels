@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 
 from . import gguf as GGUF
 from .catalogue import LIMITS, OpRangeError, check_buffer_args, require
-from .attnknobs import knobs as attn_knobs, probe_env as _attn_probe_env, qwen35_ax_kvslice, qwen35_dux_kvslice
+from .attnknobs import knobs as attn_knobs, probe_env as _attn_probe_env, qwen35_ax_kvslice, qwen35_dux_kvslice, dux_acores
 from .spec import FULL, LINEAR, QUANT_FORMATS, ModelSpec
 
 
@@ -1201,7 +1201,7 @@ def attn(spec: ModelSpec) -> Attn | None:
     qw, kvw, hd = spec.attn_q_width, spec.attn_kv_width, spec.head_dim
     e_a = kvw * 2                                 # one cache-row half, attn.h's fifo element
     hpe, hpo = e_a // (hd * 4), e_a // (hd * 2)   # f32 heads per q/k/v/gate element; bf16 heads per og element
-    A = attn_knobs(spec, spec.num_heads, hpo)
+    A = dux_acores(spec, attn_knobs(spec, spec.num_heads, hpo))
     paired = paired_attention(spec)
     if paired:
         if not A.VEXP or A.RB != 1 or A.BLOCK or A.NHL != 4:

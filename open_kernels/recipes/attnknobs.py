@@ -12,7 +12,7 @@ and the probe build cannot be shipped as a real one.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .catalogue import OpRangeError
 from .spec import ModelSpec
@@ -246,6 +246,21 @@ def qwen35_dux_kvslice(spec: ModelSpec, a: AttnKnobs, paired: bool = False) -> i
     ok = spec.num_kv_heads % 2 == 0 and all((c * a.NHL // grp) // kvs == ((c + 1) * a.NHL - 1) // grp // kvs == c // half
                                             for c in range(a.ACORES))
     return a.RB if ok and a.ACORES * a.NHL == spec.num_heads else 0
+
+
+# dux.py with 12 attention cores of 2 heads (rows 3 and 5, og in two memtile joins): at 32K the 6-core walk is
+# compute-bound per core. DUX_ACORES=6 at export gives the 6 x 4 split back.
+DUX_ACORES12_SHAPES: tuple[tuple[int, ...], ...] = ((5120, 17408, 24, 4, 256),)
+
+
+def dux_acores(spec: ModelSpec, a: AttnKnobs) -> AttnKnobs:
+    """The knobs with dux.py's attention core count applied (DUX_ACORES: 6 or 12)."""
+    shape = (spec.hidden, spec.intermediate, spec.num_heads, spec.num_kv_heads, spec.head_dim)
+    t2 = bool(spec.quant_map) and all(f == "t2" for f in spec.quant_map.values())
+    want = int(os.environ.get("DUX_ACORES", "12" if shape in DUX_ACORES12_SHAPES else "0"))
+    if want != 12 or not t2 or spec.family != "qwen35" or spec.num_experts or a.ACORES != 6 or a.RB < 2:
+        return a
+    return replace(a, ACORES=12, NHL=spec.num_heads // 12)
 
 
 # The L-row pass (designs/dxl) joins by its own measurement: ROWS PASS and Uno identical on its kernels.

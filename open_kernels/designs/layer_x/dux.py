@@ -200,7 +200,7 @@ if A.RB > 1:
     # whole blocks, the new row in a block of its own, no single-row kernel), with PR #115's room
     # makers -- the scalar fp ops as integer routines and the score phase as one reduction tree,
     # both bit-identical to what they replace; recipes/attnknobs.py gives this image RB 4
-    ATTN_FLAGS += ["-DATTN_BLOCK_WIN=1", "-DATTN_INTFP=1", "-DATTN_TREE=1"]
+    ATTN_FLAGS += ["-DATTN_BLOCK_WIN=1", "-DATTN_INTFP=1", f"-DATTN_TREE={int(A.NHL == 4)}"]   # the tree is 4 heads a core
 for _k, _v in probe_env().items():
     if _k not in ("ATTN_RB", "ATTN_FAST"):
         ATTN_FLAGS.append(f"-D{_k}={_v}")
@@ -215,18 +215,40 @@ if KVSL:
     ATTN_FLAGS = [f for f in ATTN_FLAGS if f != "-DATTN_BLOCK_WIN=1"] + \
         [f"-DATTN_KVS={KVS}", "-DATTN_KVB_ALIGN=1", "-DATTN_KVS_BLOCK_ONLY=1"]
     E_W = RB * 2 * KVS * HD * 2                  # one element: RB rows of [K slice | V slice]
+    # 12 cores of 2 heads: the joint-tree G5 scorer with bf16 q and p (attn.h ATTN_HI_ONLY); DUX_G5=0 / DUX_HI=0 drop them
+    if NHL == 2 and os.environ.get("DUX_G5", "1") == "1":
+        ATTN_FLAGS += ["-DATTN_G5=1", "-DATTN_G5_JT=1", "-DATTN_KVH_MUL=1", "-DATTN_EXP32=1"]
+        ATTN_FLAGS += (["-DATTN_HI_ONLY=1", "-DATTN_EXPA=3"] if os.environ.get("DUX_HI", "1") == "1"
+                       else ["-DATTN_EXPA=0"])
     KW_COLS = (4, 6)
 N_OG = NHL // A.HPO                              # og elements one attention core emits
-if ACORES < 2 or N_OG != 1:
+GE = NHL // A.HPE                                # gate elements one attention core reads
+# OG12: 12 cores of half an og element each; every core's og goes through one of two joins and aout carries
+# only the new cache row (a half element down aout would not match its 2 KB element)
+OG12 = ACORES == 12
+if OG12:
+    assert KVSL and NHL * 2 == A.HPO and GE == 1, (NHL, A.HPO, A.HPE)
+    OG_GROUPS = (tuple(range(0, 6)), tuple(range(6, 12)))
+    OGJ_TILES = (Tile(3, 1), Tile(5, 1))
+    OGJ_COLS = (3, 6)
+elif ACORES < 2 or N_OG != 1:
     sys.exit(f"dux.py: the og join assumes several attention cores of one og element each (ACORES={ACORES}, "
              f"N_OG={N_OG})")
+else:
+    OG_GROUPS = (tuple(range(1, ACORES)),)
+    OGJ_TILES = (Tile(3, 1),)
+    OGJ_COLS = (3,)
+
+
+def attn_tile(c: int):
+    """Attention core c: row 3 for the first six, row 5 for the rest (OG12)."""
+    return Tile(2 + c % 6, 3 if c < 6 else 5)
 OG_BYTES = NHL * HD * 2                          # one core's og element
 # The attention cores walk the cached window BEFORE taking the new token's k and v (which only
 # the new row and the cache write need), so the window streams while the main cores are still
 # on gate | k | v. Same operations in the same order on the softmax state (cached rows, then the
 # new row), so the same bytes out. DUX_WINDOW_FIRST=0 at export builds ax.py's order.
 WINDOW_FIRST = os.environ.get("DUX_WINDOW_FIRST", "1") != "0"
-OGJ_TILE = Tile(3, 1)                            # the memtile joining attention cores 1..5's og
 
 PART = int(os.environ.get("DUX_PART", 0))        # 0 = the linear stream (lx), 1 = the full stream (ax), 2 = lm
 if PART not in (0, 1, 2):
@@ -292,7 +314,8 @@ def dux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
     fml = np.ndarray[(2 * A.MLS,), np.dtype[np.float32]]
     foacc = np.ndarray[(NHL * HD,), np.dtype[np.float32]]
     pb_ty = np.ndarray[(8 if RB > 1 else 4,), np.dtype[np.int32]]
-    ogj_ty = np.ndarray[((ACORES - 1) * KVW,), np.dtype[bfloat16]]
+    og_ty = np.ndarray[(NHL * HD,), np.dtype[bfloat16]]
+    ogj_tys = [np.ndarray[(len(g) * NHL * HD,), np.dtype[bfloat16]] for g in OG_GROUPS]
 
     inc = include_dirs() + [str(GEMV), str(GLUE), str(POST), str(ATTN), str(X.LN), str(X.LINL), str(X.RT),
                             str(HERE.parent / "moe_experts")]
@@ -329,7 +352,7 @@ def dux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
     f_init = af("attn_init", [foacc, fml])
     # RB > 1 here is attn.h ATTN_BLOCK_WIN: no single-row kernel; the new row is a block of its own
     f_step = af("attn_step", [u8_1k, u8_1k, fq, foacc, fml, pb_ty] + h0_arg) if RB == 1 else None
-    f_fin = af("attn_fin", [foacc, fml, u8_1k, u8_1k, b512, np.int32])
+    f_fin = af("attn_fin", [foacc, fml, u8_1k, u8_1k, og_ty, np.int32])
     if KVSL:                                                   # the slice walk: whole elements, the padded tail, the new row
         kw_ty = np.ndarray[(E_W,), np.dtype[np.uint8]]
         f_stepw = af("attn_stepw", [kw_ty, fq, foacc, fml, pb_ty] + h0_arg)
@@ -355,10 +378,13 @@ def dux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
     of_ain = ObjectFifo(u8_1k, name="ain", depth=2 if KVSL else max(4, 2 * RB + 2))   # KVSL: L1 room for kw
     of_kw = [ObjectFifo(kw_ty, name=f"kw{g}", depth=2) for g in range(2)] if KVSL else []
     of_aout = ObjectFifo(b512, name="aout", depth=1 if KVSL else 2)
-    of_ogj = ObjectFifo(ogj_ty, name="ogj", depth=2)
-    og_subs = of_ogj.prod().join([c * KVW for c in range(ACORES - 1)], tile=OGJ_TILE,   # offsets in ELEMENTS (bf16)
-                                 depths=[1 if KVSL else 2] * (ACORES - 1), obj_types=[b512] * (ACORES - 1),
-                                 names=[f"og{c}" for c in range(1, ACORES)])
+    of_ogjs = [ObjectFifo(ty, name="ogj" if j == 0 else f"ogj{j}", depth=2) for j, ty in enumerate(ogj_tys)]
+    og_sub = {}                                                # attention core -> its og join input
+    for j, grp in enumerate(OG_GROUPS):
+        subs = of_ogjs[j].prod().join([k * NHL * HD for k in range(len(grp))], tile=OGJ_TILES[j],   # offsets in bf16
+                                      depths=[1 if KVSL else 2] * len(grp), obj_types=[og_ty] * len(grp),
+                                      names=[f"og{c}" for c in grp])
+        og_sub.update(zip(grp, subs))
 
     # The per-core parameter words. Zeros in the image: the counts belong to the stream.
     rtp = [Buffer(rtp_ty, name=f"rtp{c}", initial_value=np.zeros(4, dtype=np.int32), use_write_rtp=True)
@@ -539,6 +565,19 @@ def dux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
             new_kv()
             window()
         fsn(kout, vout, qs, oacc, ml, h0)
+        if GE == 1:                                    # OG12: one gate element, this core's two heads
+            for _ in range(c):
+                ain.acquire(1)
+                ain.release(1)
+            g = ain.acquire(1)
+            o = ogout.acquire(1)
+            ff(oacc, ml, g, g, o, 0)
+            ogout.release(1)
+            ain.release(1)
+            for _ in range(ACORES - 1 - c):
+                ain.acquire(1)
+                ain.release(1)
+            return
         for _ in range(c * N_OG):
             ain.acquire(2)
             ain.release(2)
@@ -558,6 +597,11 @@ def dux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
                       ftw):
             _attn(ain, aout, aout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb, fm, fq_, fk, fv, fi, ftw, fsn, ff, fsw,
                   0, kw)
+
+        def attn_body12(ain, kw, aout, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb, fm, fq_, fk, fv, fi, fsn,
+                        ff, fsw, ftw):
+            _attn(ain, aout, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb, fm, fq_, fk, fv, fi, ftw, fsn, ff,
+                  fsw, 0, kw)
 
         def make_attn_body(c):
             def body(ain, kw, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb, fm, fq_, fk, fv, fi, fsn, ff, fsw,
@@ -637,11 +681,15 @@ def dux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
             [f_meta, f_q, f_k, f_v, f_init, f_step, f_stepn, f_fin])
     kwa = (lambda c: [of_kw[c // (ACORES // 2)].cons()]) if KVSL else (lambda c: [])
     astack = 0x1400 if KVSL else 0x1800                        # KVSL: L1 room for the two kw buffers
-    workers.append(Worker(attn_body, fn_args=[of_ain.cons()] + kwa(0) + [of_aout.prod()] + abufs(0) + afns,
-                          tile=Tile(2, 3), stack_size=astack))
+    if OG12:
+        workers.append(Worker(attn_body12, fn_args=[of_ain.cons()] + kwa(0) + [of_aout.prod(), og_sub[0].prod()]
+                              + abufs(0) + afns, tile=attn_tile(0), stack_size=astack))
+    else:
+        workers.append(Worker(attn_body, fn_args=[of_ain.cons()] + kwa(0) + [of_aout.prod()] + abufs(0) + afns,
+                              tile=attn_tile(0), stack_size=astack))
     for c in range(1, ACORES):
-        workers.append(Worker(make_attn_body(c), fn_args=[of_ain.cons()] + kwa(c) + [og_subs[c - 1].prod()] + abufs(c) + afns,
-                              tile=Tile(2 + c, 3), stack_size=astack))
+        workers.append(Worker(make_attn_body(c), fn_args=[of_ain.cons()] + kwa(c) + [og_sub[c].prod()] + abufs(c) + afns,
+                              tile=attn_tile(c), stack_size=astack))
 
     bt = X.bt
     YB = X.BAND_ROWS * 4
@@ -822,8 +870,10 @@ def dux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
             py.drain(y_conss[c], a_act, bt(ACT_T, *y_regions(c)[3]))
         pa_out, pa_in = Pipeline(3), Pipeline(3)
         pa_out.drain(aout_c, a_kv, bt(STATE_T, KV_ROW, KV_ROW))           # the new row [k' | v'] (attnpos)
-        pa_out.drain(aout_c, a_act, bt(ACT_T, AA_OG, OG_BYTES))           # attention core 0's og
-        pa_out.drain(ogj_c, a_act, bt(ACT_T, AA_OG + OG_BYTES, (ACORES - 1) * OG_BYTES))   # cores 1..: joined
+        if not OG12:
+            pa_out.drain(aout_c, a_act, bt(ACT_T, AA_OG, OG_BYTES))       # attention core 0's og
+        for j, grp in enumerate(OG_GROUPS):                               # the rest: joined, in head order
+            pa_out.drain(ogj_c[j], a_act, bt(ACT_T, AA_OG + grp[0] * OG_BYTES, len(grp) * OG_BYTES))
         pa_in.fill(ain_p, a_consts, bt(CONSTS_T, CA_META, A.E_A))         # [qn | kn]
         pa_in.fill(ain_p, a_ptab, bt(PTAB_BYTES, PTAB_ROW, PTAB_ROW))     # the position record (attnpos)
         pk = Pipeline(3)
@@ -893,11 +943,14 @@ def dux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
 
     def sequence(a_pool, c_xres, a_consts, a_state, a_act, a_ptab, lni, lno, w_prods, x_prod, y_conss,
                  side_p, gact_p, gout_c, *rest):
+        nj = len(OG_GROUPS)
         if KVSL:                                          # post's elements come down glue's stream; the window on kw
-            pout_c, ain_p, aout_c, ogj_c, *rest = rest
+            pout_c, ain_p, aout_c, *rest = rest
+            ogj_c, rest = rest[:nj], rest[nj:]
             pin_p, kw_ps, hp = side_p, rest[:2], tuple(rest[2:])
         else:
-            pin_p, pout_c, ain_p, aout_c, ogj_c, *hp = rest
+            pin_p, pout_c, ain_p, aout_c, *rest = rest
+            ogj_c, hp = rest[:nj], rest[nj:]
             kw_ps = ()
         if part == 2:
             lm_sequence(a_pool, c_xres, a_consts, a_state, a_act, lni, lno, w_prods, x_prod, y_conss)
@@ -916,7 +969,8 @@ def dux(pool: In, xres: InOut, consts: In, state: InOut, act: InOut, ptab: In, *
                             of_side.prod(tile=Tile(2, 0)), of_gact.prod(tile=Tile(3, 0)), of_gout.cons(tile=Tile(2, 0))]
                  + ([] if KVSL else [of_pin.prod(tile=Tile(4, 0))])
                  + [of_pout.cons(tile=Tile(1, 0)),
-                    of_ain.prod(tile=Tile(5, 0)), of_aout.cons(tile=Tile(4, 0)), of_ogj.cons(tile=Tile(3, 0))]
+                    of_ain.prod(tile=Tile(5, 0)), of_aout.cons(tile=Tile(4, 0))]
+                 + [o.cons(tile=Tile(OGJ_COLS[j], 0)) for j, o in enumerate(of_ogjs)]
                  + [k.prod(tile=Tile(KW_COLS[g], 0)) for g, k in enumerate(of_kw)]
                  + ([of_hpi.prod(tile=Tile(7, 0)), of_hpo.cons(tile=Tile(7, 0))] if HPREP else []))
     return Program(iron.get_current_device(), rt, workers=workers).resolve_program()
@@ -932,5 +986,5 @@ _src = b"".join(sorted(f.read_bytes() for f in HERE.glob("*.cc")) + sorted(f.rea
                    (GEMV / "gemv_q4.h").read_bytes(), (GEMV / "gemv_tab.h").read_bytes(), (GEMV / "wht.h").read_bytes(), (GEMV / "wht_int.h").read_bytes(),
                    (GEMV / "gemv_t2.h").read_bytes(), (HERE.parent.parent / "include" / "vecmath.h").read_bytes(),
                    (HERE.parent.parent / "include" / "scalar_fp.h").read_bytes(),
-                   SPEC.spec_hash().encode(), b"window_first=%d" % WINDOW_FIRST, b"kvsl=%d" % KVSL, b"tail=%d" % TAIL, b"hprep=%d" % HPREP, b"hptab=1"])
+                   SPEC.spec_hash().encode(), b"window_first=%d" % WINDOW_FIRST, b"kvsl=%d" % KVSL, b"tail=%d" % TAIL, b"hprep=%d" % HPREP, b"hptab=1", b"acores=%d" % ACORES])
 SPECIALIZE = {"part": PART, "srchash": int(hashlib.sha1(_src).hexdigest()[:8], 16)}

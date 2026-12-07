@@ -395,7 +395,7 @@ def merged_image(spec: ModelSpec) -> bool:
     R = recipe(spec)
     D, A = R.linear, R.attn
     return (bool(R.ln_split) and (D.OUT_PC, D.OUT_K, D.OG_ELEMS) == (A.O_PC, A.O_K, A.OG_ELEMS)
-            and D.XN_SIDE_ELEMS == R.ffn.XN_ELEMS and A.ACORES > 1 and A.NHL == A.HPO)
+            and D.XN_SIDE_ELEMS == R.ffn.XN_ELEMS and A.ACORES > 1 and (A.NHL == A.HPO or A.ACORES == 12))
 
 
 def tail_in_layer(spec: ModelSpec) -> bool:
@@ -436,7 +436,7 @@ def probe_env() -> dict[str, str]:
     e = dict(_attn_probe_env())
     for k in ("OPEN_LAYER_ONE_CTX", "OPEN_LAYER_TAIL", "OPEN_LAYER_VERIFY", "QWEN35_GGUF_BLOCK", "QWEN35_GGUF_FLASH",
               "QWEN35_GGUF_FLASH_MAX_CTX", "QWEN35_GGUF_BF16", "QWEN35_GGUF_VERIFY", "QWEN35_GGUF_AX_BLOCK4",
-              "QWEN35_AX_KVSLICE", "QWEN35_AX_G5", "QWEN35_AX_ACORES8", "DUX_KVSLICE", "QWEN35_T2_AB"):
+              "QWEN35_AX_KVSLICE", "QWEN35_AX_G5", "QWEN35_AX_ACORES8", "DUX_KVSLICE", "DUX_ACORES", "DUX_G5", "DUX_HI", "QWEN35_T2_AB"):
         if os.environ.get(k) is not None:
             e[k] = os.environ[k]
     return e

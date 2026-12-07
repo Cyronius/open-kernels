@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -112,8 +113,10 @@ AB_WIDE = D.AB_LANES > 32
 HALF_OUTER = D.GLUE_HALF_OUTER
 GLUE_FLAGS = {} if NHEAD == 32 else {"compile_flags": [f"-DDNGLUE_NHEAD={NHEAD}"]}
 
-# ---- the attention cores (ax.py / dux.py, unchanged)
+# ---- the attention cores (ax.py / dux.py's 6-core split)
 from recipes.attnknobs import probe_env  # noqa: E402
+if A.ACORES == 12:                                  # dux.py's 12 x 2 is decode-only: verify keeps 6 cores of 4 heads
+    A = replace(A, ACORES=6, NHL=A.NH // 6)
 ATTN_FLAGS = [f"-DATTN_NH={NH}", f"-DATTN_KVH={KVH}", f"-DATTN_HD={HD}", f"-DATTN_ROT={A.ROT}", "-DATTN_GATE=1",
               f"-DATTN_VEXP={A.VEXP}", f"-DATTN_NHL={A.NHL}"]
 if A.RB > 1:
