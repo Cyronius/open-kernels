@@ -230,7 +230,7 @@ static inline void qk_t(const bfloat16 *__restrict qh, const bfloat16 *__restric
         const vb kk0 = part ? d0.hi : d0.lo, kk1 = part ? d1.hi : d1.lo;
         const bfloat16 *__restrict ph = qh + (half * 32 + part * 16) * TQ;
         const bfloat16 *__restrict pl = ql + (half * 32 + part * 16) * TQ;
-#pragma clang loop unroll_count(4)
+#pragma clang loop unroll_count(8)
         for (int d = 0; d < 16; d++) {
           const vb q = aie::load_v<32>(ph + d * TQ), qlo = aie::load_v<32>(pl + d * TQ);
           const vb b0 = bc16(kk0, d), b1 = bc16(kk1, d);

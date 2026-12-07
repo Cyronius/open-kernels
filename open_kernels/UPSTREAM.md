@@ -3,14 +3,17 @@
 open-kernels (https://github.com/Cyronius/open-kernels) is the canonical home of `open_kernels/`, `src/open_qwen36/`,
 `npu_offload/`, `viz/` and `specs/open-engine/`. It was split from phlegm on 2026-11-15, at phlegm `c9ec357`, with
 full history; phlegm now mounts it as a submodule at `open-kernels/`. Earlier entries below say "phlegm" for this tree.
-openflowlm-next (https://github.com/Atomic-Germ/openflowlm-next) receives the work as pull requests. Both trees use
-the same paths, so a sync is a plain diff of these directories and the matching `src/open_qwen36/` reader changes.
+openflowlm-next (https://github.com/Atomic-Germ/openflowlm-next) receives the work by a port from a periodic release
+of this repo. Both trees use the same paths, so a sync is a plain diff of these directories and the matching
+`src/open_qwen36/` reader changes. OFLM's maintainer also develops kernels in OFLM; compare its trunk before a port.
 
 ## Rules
 
 - Keep the manifest contract compatible. A change to the manifest schema, its `manifest_version`, or a recipe function's
   signature goes upstream together with the matching change to openflowlm-next's `src/open_qwen36` reader.
-- Open one upstream PR per finished feature. Do not hold work for a large batch.
+- Port finished work to openflowlm-next from a periodic release, and record the release and OFLM ref below.
+- Kernel work that starts in OFLM-owned code moves here first. `npu_offload/gemm_rtp/` (from NpuEmbeddings) and the
+  BERT encoder from OFLM's `src/open_npue` are developed here from 2026-11-28; they are no longer synced copies.
 - Bring other contributors' commits in with `git cherry-pick -x`, so that their authorship stays.
 - When review changes one of our PRs upstream, pull the merged version back in.
 

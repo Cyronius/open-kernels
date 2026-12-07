@@ -1687,14 +1687,30 @@ images), NPU power mode Default (setting it needs root there), on a box shared w
 | Bar item | State | Evidence |
 |---|---|---|
 | Block prefill | Done. The layer-major block route (T = 256) is the default in the CLI, `phlegm run` and `serve` | speed table |
-| Near optimal | Done (2026-11-26). Decode streams 2.9 GB a step: floor about 56 ms at 52 GB/s; measured 73.0 ms a step (13.7 tok/s), dispatch minima 68.5 ms, after OPEN-DECODE-ONE-CONTEXT-Q8 (the 20 lx / ax context switches a step gone: 94.0 -> 78.9 ms) and OPEN-DECODE-STREAM-UX's knobs (-> 73.5 ms), bit-identical. Prefill 2.99 ms a token at 8k (334 tok/s) after `attn_fa256`, OPEN-MOE-PIPE, OPEN-DN-FUSED and OPEN-MOE-DQBUF (the experts at 16 tokens a visit: 1.17x). What is left is spread over the streams' rates (38-43 GB/s against 52) and named under "What is left" | measure units, "What is left" |
+| Near optimal | Done (2026-11-26). Decode streams 2.9 GB a step: floor about 56 ms at 52 GB/s; measured 73.0 ms a step (13.7 tok/s), dispatch minima 68.5 ms, after OPEN-DECODE-ONE-CONTEXT-Q8 (the 20 lx / ax context switches a step gone: 94.0 -> 78.9 ms) and OPEN-DECODE-STREAM-UX's knobs (-> 73.5 ms), bit-identical. Prefill 2.99 ms a token at 8k (334 tok/s) after `attn_fa256`, OPEN-MOE-PIPE, OPEN-DN-FUSED and OPEN-MOE-DQBUF (the experts at 16 tokens a visit: 1.17x). What is left is spread over the streams' rates (38-43 GB/s against 52) and named under "What is left". 2026-11-27: OPEN-DECODE-STREAM-UG and OPEN-LMHEAD-Q6 exported, 71.3 ms a step (1.27x the floor), tokens unchanged by the first and KL unchanged by the second | measure units, "What is left" |
 | Real context | Done. Needles pass at 4k, 8k (x3), 32k (10/50/90 %), 131,072 (50 %) and 262,000 (50 %), on `attn_block` (2026-11-25) and again on `attn_fa256` (2026-11-26): 262,000-token prefill 2,457 s against 14,706 s. Through `phlegm serve` on Strix Halo (MTP on, `--max-ctx 263168`, a 262,005-token chat prompt): PASS, 2,163 s end to end | speed table, [qwen36moe-attn-fa256.md](plans/qwen36moe-attn-fa256.md) |
 | All on the NPU | Done with named host stages (tables below): in prefill the DeltaNet conv and delta rule (0.77 ms a token at 4k), the layer tails and routers, the MoE gather / scatter (now under the NPU's passes); in decode the router read and the q8 shared expert (overlapped); the vision tower (3.7-4.0 s for 3,200 patches) | host stages, "What is left" |
 | Drafter | Done: the MTP head (`blk.40`) drafts one token and a two-row verify pass checks it (OPEN-VERIFY-ROWS-QWEN36MOE, OPEN-SPEC-MTP-QWEN36MOE), on one context since 2026-11-26 (`vux`, verify 142.5 -> 121.8 ms); output byte-identical to `off`, also after an image. Strix Point (split decode): `phlegm serve --speculative mtp` 1.24-1.40x. Strix Halo with one-context decode (plain 73 ms): 1.05x on code, and phlegm's cost-aware policy (SERVER-SPEC-COST) falls back to plain steps where drafting does not pay (prose 0.97x). Prompt lookup runs on the same pass (1.06x / 0.98x). The verify pass costs 1.67 plain steps: glue, DeltaNet and post run once a row, and two rows stream twice the experts | plan phase 5, OPEN-DECODE-ONE-CONTEXT-Q8 |
 | `phlegm run` / `serve` | Done: plain, streamed, reasoning on and off, a tool-call round trip, images (`phlegm run --image`, `serve` image parts), MTP speculation, needles through `serve` at 32,768 (PASS, 189 s) and 262,005 tokens (PASS, 2,163 s) | plan log, OPEN-VISION-BLOCK |
-| Quantized | Done. Unsloth UD-Q4_K_S: Q4_K experts keep their codes, Q8_0 projections and the shared expert stay q8; the 3 Q6_K `ffn_down_exps` go to q4_1, the Q6_K head to `lm_head_q8`. Sequential gate KL 0.0230 (median 0.0084, same top 93.0 %) against the 0.019 llama.cpp backend spread. Strix Halo, 2026-11-26 (another text, OPEN-DN-FUSED): block-route KL 0.0241 against llama.cpp Vulkan and 0.0278 against llama.cpp CPU, inside llama.cpp's own CPU-vs-Vulkan 0.0269 | OPEN-SHARED-HOST-Q8, OPEN-DN-FUSED |
-| Benchmarks | Done for the kernel side: `phlegm bench --development` on Strix Point (a measure unit) and on Strix Halo (Linux, Default power mode, a shared box), 512 to 4k (below), with CLI runs to 262k; the docs page and README row are OFLM's | bench tables |
+| Quantized | Done. Unsloth UD-Q4_K_S: Q4_K experts keep their codes, Q8_0 projections and the shared expert stay q8; the 3 Q6_K `ffn_down_exps` go to q4_1; the Q6_K head ran as `lm_head_q8` until 2026-11-27 and now streams its own Q6_K codes (OPEN-LMHEAD-Q6: KL 0.02402 against the q8 head's 0.02408). Sequential gate KL 0.0230 (median 0.0084, same top 93.0 %) against the 0.019 llama.cpp backend spread. Strix Halo, 2026-11-26 (another text, OPEN-DN-FUSED): block-route KL 0.0241 against llama.cpp Vulkan and 0.0278 against llama.cpp CPU, inside llama.cpp's own CPU-vs-Vulkan 0.0269 | OPEN-SHARED-HOST-Q8, OPEN-DN-FUSED |
+| Benchmarks | Done for the kernel side: `phlegm bench --development` on Strix Point (a measure unit) and on Strix Halo (Linux, Default power mode, a shared box), 512 to 4k (below; latest 2026-11-27, the shipped set: prefill 223 / 277 / 313 / 332, decode 13.5 / 13.1 / 12.5 / 11.4 tok/s), with CLI runs to 262k; the docs page and README row are OFLM's | bench tables |
 | Features | Reasoning, tool calling, the MTP head (drafter row) and vision pass. Vision: the mmproj tower on the host CPU (named below), image prompts on the block route at M-RoPE positions, `phlegm serve` image parts, answers equal to llama.cpp's on the test image (OPEN-VISION-BLOCK, SERVER-IMAGE-INPUT). Left out: video input (phlegm takes no video) | this table |
+
+**Closed 2026-11-28: the bar is met.** Every row above is measured. Two rows pass on their evidence but are the
+weakest, and are the next work on this model, not bar gaps:
+
+1. Drafter: MTP's one-token drafts are taken about 90 % of the time, but the two-row verify pass costs 1.67 plain
+   steps, so on Strix Halo's one-context decode MTP nets 1.05x on code and phlegm falls back to plain steps on prose.
+   A verify pass of three or four rows near the price of two would lift MTP and any other drafter (MemDraft too,
+   with a Qwen3.6-trained table).
+2. Long context is not re-profiled on the shipped set: the 131k / 262k rows of the speed table are Strix Point runs
+   from before one-context decode and `attn_fa256`, and at 131k the host stages (DeltaNet conv and delta rule, the
+   layer tails, routers) took 1,066 s of prefill against the NPU's 910 s. The near-optimal audit covers short-context
+   decode.
+
+Caveats on the evidence: the Strix Halo numbers are NPU power mode Default on a shared box; `phlegm bench` stops at
+4k and longer contexts are CLI and `phlegm serve` needle runs; the lost routed dispatch (below) is recovered, not
+gone.
 
 Reliability: about one routed MoE dispatch in 30,000 to 300,000 is lost by the driver or firmware (OPEN-ROUTE-ALT).
 The engine runs the layer again on a new hardware context (OPEN-ROUTE-REDO); 8 real losses in one gate run were
@@ -1765,6 +1781,11 @@ With OPEN-MOE-DQBUF as well (2026-11-26 15:44, measure unit; NOISY only for kswa
 Prefill at 8k, ms a token: linear layers 2.14 (experts 0.97, GEMMs 0.43, DeltaNet host 0.27, tails 0.09), full layers
 0.85 (experts 0.32, GEMMs 0.35, attention 0.03).
 
+With OPEN-DECODE-STREAM-UG as well (2026-11-26 20:32, measure unit, CLEAN; `bench/phlegm_bench_measure_wug.json`):
+prefill 220.8 / 275.4 / 309.9 / 328.6 tok/s and decode 13.38 / 12.92 / 12.09 / 10.78 tok/s at 512 / 1k / 2k / 4k. The
+prefill route is unchanged by it and moved 1.5-3 % between the two runs, so this bench does not resolve the step's
+2 % (the alternating step-trace A/B in OPEN-DECODE-STREAM-UG does).
+
 **Where the time goes.** Decode step at position 52 (110 ms): the first dispatch of each layer (`lx0` / `ax0`:
 norms, q8 projections, DeltaNet or attention, router) 68 ms; the wait on the routed MoE (`lx1` / `ax1`) 8 ms with
 the shared expert overlapped; lm_head 12.5 ms. The q8 projections are the largest stream (decision 2 of the plan:
@@ -1781,13 +1802,62 @@ measure unit, `OFLM_OPEN_STEP_TRACE=1`, 63 steps; bytes from the manifest's stre
 |---|---|---|---|---|---|
 | `lx0` (q8 projections, conv, DeltaNet, router) | 30 | 1.126 | 48.6 | 43 GB/s | the stream's issue rate and its waits on the conv glue and DeltaNet; the main core has 128 B of program memory free |
 | `ax0` (q8 projections, attention, router) | 10 | 0.868 | 33.7 | 39 GB/s | as `lx0`; past 32k the attention walk dominates (compute-bound, 0.37 us a row a full layer) |
-| `lx1` / `ax1` (8 routed experts) | 40 | 0.407 | 15.3 | 38 GB/s | per expert the hidden makes a DDR round trip between up / gate and down (early down fills already queue the down weights behind it) |
-| `lm` (q8 head) | 1 | 10.21 | 516 | 51 GB/s | at its floor |
+| `lx1` / `ax1` (8 routed experts) | 40 | 0.372 | 15.3 | 41 GB/s | per expert the hidden makes a DDR round trip between up / gate and down; the down and the next up / gate fills now stream through it (OPEN-DECODE-STREAM-UG, 0.407 before) |
+| `lm` (q8 head) | 1 | 10.21 | 516 | 51 GB/s | at its floor; the Q6 head (OPEN-LMHEAD-Q6, 2026-11-27) streams 421 MB in 8.9-9.1 ms a step |
 | `ln` + the two context changes of the tail | 1 | 0.20 | | | `lx0` after `lm` costs 2.75 ms against 1.15 in place: about 1.6 ms a step |
 | host | | 0.1 | | | router read and patch; the q8 shared expert overlaps the MoE dispatch |
 
-Sum of minima 69.2 ms, step 73.5 ms, against a 56 ms stream floor at 52 GB/s (1.24x / 1.31x). Before today the step
+Sum of minima 69.2 ms, step 73.5 ms, against a 56 ms stream floor at 52 GB/s (1.24x / 1.31x). A build with the main cores' GEMV and DeltaNet
+arithmetic compiled out and every DMA kept (`LX_NULL_GEMV=1 LX_NULL_DN=1`, timing only, 2026-11-26, two alternating
+rounds) steps in 73.1 / 73.4 ms against 74.5 / 74.3 (`lx0` 1.11 against 1.13 ms): the arithmetic is hidden, and what
+is left above the floor is the data movement -- the streams' issue order and waits, the hidden's round trips, the
+tail's two context changes -- not the cores. The tail's switches, measured: `lm` in place (`--bench-kernel lm`) 9.62 ms against
+10.12-10.21 in the step, `ln` 0.074 against 0.18-0.20, and `lx0` after `lm` 2.73 against 1.13: about 2.2 ms a step.
+The head cannot join the layer image: every shim tile's two input channels already carry the layer image's streams
+(eight weight fifos plus x, the norm helper, the glue, post, attention and the router's second channel), and the
+main cores have 128 B of program memory left. With OPEN-DECODE-STREAM-UG the step is 72.4-72.8 ms (CLEAN, 2026-11-26). Issuing each DeltaNet round as soon as its glue tile's
+records are in DDR (glue value tile h holds exactly round h's eight records), with the next tile queued, instead of
+after the whole glue: `lx0` 1.125-1.131 against 1.125-1.130 ms, step 72.7-72.9 against 72.7-72.8 (CLEAN, three
+alternating rounds, tokens identical) -- the glue's tail is not on `lx0`'s critical path; not kept. Transfers a dispatch issues (BD writes in the instruction
+streams of `kernels-fa262k`): `lx0` 234, `lx1` / `ax1` 233, `ax0` 107, `lm` 17. At ~0.7 us an issue that is a 0.16 ms
+floor for `lx0` against 1.125 ms, and `lx1` issues as many transfers for a third of the bytes in 0.372 ms: the issue
+rate alone does not bound either; what is left is waits between dependent stages (the hidden's round trip, the
+glue / DeltaNet / post hand-offs through DDR), which only an on-chip hand-off (memtile join and broadcast) removes, and
+the main cores' two input channels are both taken. A 24-deep weight ring (`UX_WRING=24`) steps in 73.9 / 73.7 ms against
+74.1 / 74.2 (noise; `lx0` 1.115 either way): the ring's depth is not what holds the linear front at 43 GB/s. Before today the step
 was 94 ms (split images: 20 context switches a step at about 1.2 ms each).
+
+The tail with the Q6 head (2026-11-27, from the step traces above; inferred, not built): `ln` 0.18-0.20 ms in a step
+against 0.074 in place, the Q6 head 8.9-9.0 against 7.54 (its 16-core context is bigger to enter than `ln`'s), `lx0`
+after the head about 1.6 ms over its in-place time: about 3.1 ms a step of context entry, the largest single named
+remainder after the linear front. Two levers are left, both small: (1) the final norm as a first stream on the head's
+image (a free tile in rows 4-5), which removes the `ln` context and one host round trip (about 0.1-0.2 ms); (2) an
+empty fifth instruction stream on the layer image, queued right behind the head, so the switch back to the layer
+context overlaps the host's logit read, sampling and embedding (at most that host time, about 0.3-0.5 ms on a quiet
+box). A bit-exact host final norm is not one of them: `ln_fn` sums hi/lo bf16 products on the accumulator and uses
+`srsqrt`, so a host copy would part from the NPU's `hn` in the last bits and need the KL gate for 0.2 ms. The 1.4 /
+1.6 ms entries themselves only go away with the head inside the layer image, which the shim budget above rules out.
+Probe for lever (2), 2026-11-27 (a temporary env sleep before each step, 0 against 3 ms, two alternating rounds on
+a loaded box, tokens identical): `lx0` after the head 3.18-3.33 ms mean either way against 1.38-1.41 for the other
+29: an idle NPU does not switch back by itself; the switch is paid when the next layer-context dispatch arrives, so
+only a dispatch queued behind the head (the empty stream) can move it under the host's time.
+Lever (2) measured, 2026-11-27: a hand-made empty instruction stream (`lxsw`, a transaction header with no ops) on
+the layer context, started right after the head and waited at the next step's entry (a probe kernel set and an
+env-gated engine change, both removed): `lx0` after the head drops to the plain 1.14-1.40 ms, but the host now
+blocks on `lxsw` instead, and the step stays where it was (70.1 against 70.2 ms on the quietest round, 87.8 against
+88.1 on a loaded one; three alternating rounds, tokens identical). The host's time between the head and the next
+step is too short to hide a 1.5-2 ms switch: lever (2) is rejected; lever (1) is measured next.
+Lever (1)'s ceiling measured the same day: the final norm on the host instead of the `ln` dispatch (an env-gated
+probe, removed: read `xres`, `rmsnorm_rows` with the GGUF's `output_norm`, write `hn` as bf16), so the step goes
+from the layer context straight to the head's: tail 15.3-15.7 ms either way, step 109.2 / 109.5 / 111.0 against
+108.1 / 109.5 / 110.0 (three alternating rounds on a loaded box; all 48 tokens the same). Without the `ln` context
+the head's entry costs what the two did: folding the norm into the head image would buy nothing. Rejected; the
+tail's 3 ms is the two big contexts' entries and only the head inside the layer image removes it.
+What one DDR hand-off costs, measured 2026-11-27 (plan `qwen36moe-decode-onchip.md`, question 3): `lx0` with its
+`xn` and `og` fills issued without waiting for the drains in front of them (timing only) runs 1.106-1.109 ms against
+1.120-1.126, the step 70.9-71.0 against 71.3-71.4 (one `--measure` unit, three alternating rounds): about 7 us a
+wait. Every hand-off on chip would come to roughly 2-4 ms a step at that price (inferred); the memtile schedule that
+would do it is not pursued.
 
 Prefill (Strix Halo measure unit, 8k, after OPEN-MOE-DQBUF: 2.99 ms a token; the older split below is a busy-box 4k run at 5.6 ms a token): the token-batched
 experts 2.1 ms (core-bound at 8 tokens a visit; lever: the native `mmul<4, 8, 8>` and one unpacked weight for both
@@ -3076,13 +3146,257 @@ Machine: HX PRO 370, NPU performance mode, mlir-aie 1.4.2, Windows. Timings are 
 
 | Bar item | State | Evidence |
 |---|---|---|
-| Block prefill | Done. Both GEMM routes with `attn_fa` on every window up to 131,072 | OPEN-PREFILL-ATTN-FA, long windows |
-| Near optimal | Decode at its weight-stream floor at depth 0, within 5 % of the floor at 2k and 9 % of the measured stream at 8k; 19 % over the stream at 32k. Prefill NPU-bound to 8k (GEMMs at the bfp16 rate), attention-bound past it. 2.2-2.9x the old default, 0.89-1.07x Vulkan. What bounds each remainder: "What is left" | the 2026-11-19 speed tables |
-| Real context | Done. 131,072 capacity; runs complete at 120k and 130k. Needle answers match llama.cpp to 64k at every depth on the default route | needle table |
+| Block prefill | Done. Both GEMM routes support the 131,072-token capacity with `attn_fa`. The default uses host attention at windows of 512 or fewer for the measured crossover. | OPEN-PREFILL-ATTN-FA, long windows |
+| Near optimal | Done. Decode measured 1.08x, 1.21x and 1.25x the transfer and dispatch floor at synthetic positions 8,192, 32,768 and 129,024, with 391.45 ms median real-cache decode near capacity. NPU attention accounted for 83% of the profiled 32k prefill. The isolated attention kernel improved 3.3% with byte-identical output. The remaining costs are quantified below. | Scoped decode comparison, isolated and integrated prefill profiles, full-capacity profile and "What is left" |
+| Real context | Done. The selected bundle processed exactly 131,072 real tokens in one resident engine, completed eight near-limit decode steps, and rejected capacity plus one. Prior needle answers matched llama.cpp to 64k at every tested depth. | Full-capacity run and needle table |
 | All on the NPU | Done with named host stages. Decode: all on the NPU. Prefill: the host stages in the table below | host stages |
 | Drafter | Done. Prompt lookup ships (OPEN-SPEC-LOOKUP); SPEC IDENTICAL at 2k / 8k / 32k. Uno rejected for the default (OPEN-FAMILY-GRANITE-UNO) | drafter table |
+| Run and serve | Done. Tagged and development Phlegm generated through CLI and loopback HTTP with the selected bundle, IBM GGUF and explicit block prefill. | Final Phlegm serving tests |
 | Quantized | Done. IBM's own Q4_1 GGUF (no Unsloth GGUF exists, checked 2026-11-18); the Q6_K head is requantized to q4_1 at load | OPEN-GGUF-BASE-VIEW |
-| Features | Text-only model; thinking toggle done. Reasoning parse and tool calling are OFLM app code | this requirement |
+| Benchmarks | Done. Tagged Phlegm v0.1.0 reports validated on both the shipped and eight-way attention bundles over 512–4,096 input tokens. | 2026-11-30 Phlegm runs |
+| Features | Done in Phlegm. The text model returned reasoning in a separate field with thinking enabled and completed a structured tool call and tool-result round trip. | Final Phlegm serving tests |
+
+**Explicit block prefill (2026-11-30, Windows NPU).** `phlegm run --prefill-route block` reaches the
+single-block engine entry point. A fused GLU block uses the existing staged schedule with only its real
+tokens. The Phlegm bridge returned all 100,352 logits bit-identically to the automatic layer-major route
+for 37 tokens, a full 256-token block, and a 44-token continuation that reached a 300-token test capacity.
+Evidence in `.plans/granite/check-block-prefill.log` (SHA-256
+`7960870a772aad1ce7cf9bdf0290c0d36cec93aac588de84e3d7a86a44bd4a6f`).
+
+**Attention at the context boundary (2026-11-30, Windows NPU).** The staged route chooses the
+compiled window from the last real token in each block. For an 8,192-token capacity, a prefix of
+8,063 followed by a 129-token continuation now uses the 8,192-row attention stream. The previous
+padding rule requested a larger window and fell back to host attention. In diagnostic runs, the
+tail took 22.59 s before the change and 1.82 s after it. Host time was 22.11 s and 0.23 s respectively.
+The prefix logits matched bit for bit, both tails chose token `10206`, and the bridge rejected
+capacity plus one. The tail logits changed with the switch from host to NPU attention. Evidence in
+`.plans/granite/context-tail-8192.jsonl` and `.plans/granite/context-tail-8192-real-window.jsonl`
+(SHA-256 prefixes `67bbec4c25aa` and `757bcda8a916`).
+
+CPU llama.cpp `883286076` evaluated all 8,192 of the same token IDs and also selected `10206`.
+The NPU and CPU shared nine of their top ten tokens. Across the CPU's top ten, the NPU log
+probabilities differed by 0.308 nats RMS and 0.661 nats at most. The CPU sample is in
+`.plans/granite/context-oracle-8192.json` (SHA-256 prefix `5492d00047cf`).
+
+The rebuilt eight-way attention bundle matched both the 8,063-token prefix and the 129-token
+continuation logits byte for byte with the fixed reference bridge. All 40 layers used NPU
+attention on both requests, and the bridge rejected capacity plus one. The profile is in
+`.plans/granite/context-tail-8192-u8-fixed-bridge.jsonl` (SHA-256 prefix `dacbdded430e`).
+The final continuation took 1,170 ms, including 742 ms of NPU attention and 128 ms in
+recorded host stages. The host attention callback took 31.3 ms for Q packing, RoPE and KV
+writes on the unaligned continuation. The fused device prep needs a 4 KiB-aligned sub-buffer
+with enough space for the padded rows. The other host costs included 35.5 ms for the residual
+and norm tail, 35.9 ms for GEMM tiling, 11.4 ms for GEMM transposes and 12.4 ms for buffer
+synchronization.
+
+**Phlegm development run (2026-11-30).** The IBM Q4_1 GGUF returned `KESTREL-42` for the 37-token vault
+prompt through explicit block prefill in `phlegm run` and `phlegm serve`. The HTTP response is in
+`.plans/granite/serve.response.json` (SHA-256
+`14e064984384bdd9121c90af7a65b3411f25a9810167c46b0538c5b2366bffdd`). The 31-token arithmetic smoke
+returned `61` for 19 plus 23. CPU llama.cpp `883286076` with the same IBM GGUF and rendered prompts gave
+the same answers in both cases, including the arithmetic error.
+`phlegm bench --development` used the automatic layer-major route at a 131,072-token capacity, with
+one warmup and three measured trials of 128 generated tokens per length. Phlegm 0.1.0 `70daae8b1b7d-dirty`,
+Ryzen AI 9 HX PRO 370, Windows Balanced, NPU driver `32.0.20102.3930`, kernel bundle `g131072_v4`.
+
+| Input tokens | 512 | 1024 | 2048 | 4096 |
+|---|---:|---:|---:|---:|
+| Prefill tok/s | 505.82 | 538.01 | 516.59 | 312.22 |
+| Decode tok/s | 18.06 | 18.12 | 17.16 | 10.48 |
+
+`phlegm bench validate` accepted `.plans/granite/phlegm-bench-development.json` (SHA-256
+`37705e35a0a33012544cd2730fd7495ba4f1ebb0aa2ead84cb5364aa58332053`).
+
+The clean tagged Phlegm `v0.1.0` CLI passed the release provenance check, then failed while opening
+`af1024/insts.bin`. It canonicalizes its kernel root to an extended Windows path. Joining a
+forward-slash manifest path produced a mixed-separator path that Windows refused. A standalone
+MSVC check reproduced this for both an instruction stream and a context image and loaded both
+after `std::filesystem::path::make_preferred()`. The engine now normalizes both joined paths.
+
+**Tagged Phlegm baseline (2026-11-30).** The fixed reference bridge completed the isolated
+benchmark using the exact clean `v0.1.0` CLI at `886c0f6cbb86` and the shipped `g131072_v4`
+kernel bundle. The report identifies the local reference engine worktree by source tree SHA-256
+`94befc790e98c7334d34f116dfcd3a6f0c9d10a4bdd570fbc19c2a533c2e7315` and the kernel set
+by SHA-256 `8b9c37b1f9ff7b990ee2e64a5dc0005d1c92c2adc746725e52e9610b11ab5aa7`.
+Ryzen AI 9 HX PRO 370, Windows Balanced, NPU Performance mode, driver `32.0.20102.3930`.
+The automatic fast route used layer-major prefill and NPU decode. Each case used one warmup
+and three trials of 128 generated tokens with capacity 131,072.
+
+| Input tokens | 512 | 1024 | 2048 | 4096 |
+|---:|---:|---:|---:|---:|
+| Prefill tok/s | 596.58 | 751.39 | 704.33 | 579.66 |
+| Decode tok/s | 21.82 | 21.10 | 19.97 | 17.91 |
+| First token ms | 858.23 | 1362.81 | 2907.71 | 7066.25 |
+
+`phlegm bench validate` accepted `.plans/granite/phlegm-bench-v0.1.0-baseline.json`
+(SHA-256 `b45dabb972688ee53c2d078dbb0d1cd339e42ab0dbf11978ac17fb5acbd21ddb`).
+
+**Tagged Phlegm with eight-way attention (2026-11-30).** The same CLI, reference engine and
+benchmark configuration ran the parity-verified `g131072-u8` bundle in a separate isolated
+reservation. Kernel SHA-256 `3c3d42034703601850cc540db4337fa6247e2db53d0a049a46cfc82aa6f161c3`.
+
+| Input tokens | 512 | 1024 | 2048 | 4096 |
+|---:|---:|---:|---:|---:|
+| Prefill tok/s | 541.45 | 740.13 | 730.50 | 612.79 |
+| Decode tok/s | 22.37 | 21.48 | 20.65 | 18.61 |
+| First token ms | 945.61 | 1383.53 | 2803.57 | 6684.16 |
+
+`phlegm bench validate` accepted `.plans/granite/phlegm-bench-v0.1.0-u8.json`
+(SHA-256 `7b1666ad0d331694e6bbed3f4be3c6c2ea1523f381a7fad7bac954ee1c2219e4`).
+Recomputing the report's kernel digest over its manifest and runtime files matched the
+current export for all 74 hashed files. Both serving bridge sidecars matched the current
+`core.cpp` and `core.hpp` bytes.
+
+**Final Phlegm serving tests (2026-11-30).** Both clean `v0.1.0` with its protocol-1 bridge and
+the development CLI with its matching protocol-2 bridge ran the selected kernel bundle at
+131,072 capacity. Both used explicit block prefill. The development run selected prompt lookup.
+The CLI and HTTP text requests returned `KESTREL-42` with thinking disabled. A thinking-enabled
+request returned `cedar` with separate reasoning. HTTP returned a structured `lookup_station_code`
+call for Aster Station and produced `KESTREL-42` after receiving that mock result.
+Logs in `.plans/granite/final-serving-release` and `.plans/granite/final-serving-dev`. In that
+order, thinking response SHA-256 prefixes `8cf42dc60f41` and `18ab7b8f356c`, tool-call response
+prefixes `f8948f94e3da` and `db1b9920f6ff`, and tool-result prefixes `3dd46afd13eb` and
+`fd800b9b5b21`. The protocol-2 bridge binary has SHA-256 prefix `6714c892acc4`.
+
+**Decode scorer probe (2026-11-30).** On the same Windows NPU, an alternated `--bench-step 16`
+sweep at 32,768 used the IBM GGUF with the shipped `g131072_v4` and the `g131072_mm2` probe.
+The 2k control median moved from 50.3 to 49.1 ms. The shipped and probe medians were 160.8 and
+129.0 ms in the first round, then 168.0 and 160.5 ms in the second. The probe's minima were
+122.3 and 123.9 ms against 131.7 and 129.5 ms. Logs in `.plans/granite/decode-paired-32k-20261130-141450`.
+Probe log SHA-256 prefixes `e28753b2112e` and `24d267fc290a` in round order.
+
+Applying the GEMV register-allocation flags to all decode attention functions crashed the Peano
+frontend while compiling `attn_fin_ng.cc` for each of the five Granite decode streams. The probe
+produced no candidate for performance testing. The retry applies those flags only to the scoring
+function `attn_stepw` and retains the existing finalizer flags. All five streams built after
+retrying `dxh` serially. The manifest and shared context images passed the artifact checks.
+In the hot score function, the three-head decode core went from 741 to 732 static instruction
+bundles and from 313 to 329 direct stack references. The eight-head verifier core went from
+798 to 808 bundles and from 139 to 211 direct stack references. Static counts are in
+`.plans/granite/decode-stepw-assembly.json`
+(SHA-256 prefix `7e63ef4c6189`).
+
+**Scoped decode scheduling comparison (2026-11-30).** Two forward/reverse rounds on the
+Windows NPU used `--bench-step 16` at synthetic starting positions with the IBM Q4_1 GGUF.
+The 2,048-position control moved from 49.7 to 49.5 ms, a 0.4% drift. Each cell gives the two
+independent round medians in ms. The null probe retains the streams for the transfer and
+dispatch floor and omits attention arithmetic.
+
+| Start position | Shipped | Null probe | Scorer scheduling candidate |
+|---:|---:|---:|---:|
+| 8,192 | 66.2 / 66.5 | 60.5 / 62.0 | 64.4 / 64.8 |
+| 32,768 | 129.7 / 131.3 | 107.4 / 108.7 | 127.9 / 128.5 |
+| 129,024 | 384.8 / 383.7 | 311.2 / 305.9 | 384.3 / 382.3 |
+
+The shipped step is about 1.08x, 1.21x and 1.25x the empirical floor at these positions. The
+candidate saved roughly 2.6%, 1.8% and 0.2% respectively. At 8,192 real prompt tokens, both
+exports passed all 16 verifier rows bit for bit and produced the same 64 greedy tokens with
+and without prompt lookup. Both produced 3.05 tokens a cycle over 21 cycles and achieved
+1.72x plain decode. The production choice is the shipped decode image given the small step
+improvement, increased verifier stack traffic and equal prompt-lookup speedup. Raw timing in
+`.plans/granite/decode-stepw-floor-20261130-160439`; baseline and candidate lookup log SHA-256
+prefixes `d4939aa66af3` and `b79f07a089f9`.
+
+On an 8,192-token real-text prompt, both bundles passed all 16 verifier rows bit-for-bit against their
+own sequential decode, and each produced `SPEC IDENTICAL` over 32 tokens. The two bundles' greedy
+continuations diverged at token 26. Outside the quiet timing unit, the verifier averaged 134 ms on
+the shipped bundle and 169 ms on the probe. The matrix scorer stays opt-in while its verifier cost and
+independent model-quality gates are open. Input `.plans/granite/granite-8192.ids` (SHA-256 prefix
+`3a8405d7f301`) and probe logs `.plans/granite/gate-g131072_mm2-rows-check.log` and
+`.plans/granite/gate-g131072_mm2-spec.log` (SHA-256 prefixes `f3da5d2f1a1a` and `6ba0b034f3d4`).
+
+**Staged prefill profile (2026-11-30).** `OFLM_OPEN_PROFILE` now records all 40 layers of this route.
+The default `g131072_v4` Windows NPU path ran prefixes of the same prompt through the reference bridge.
+The profiler records host-observed stage intervals. Some counters overlap and cannot be summed.
+
+| Input tokens | Wall time (s) | Attention (s) | Residual and norm tail (s) | GEMM tiling (s) |
+|---:|---:|---:|---:|---:|
+| 512 | 1.060 | 0.280 | 0.171 | 0.104 |
+| 2048 | 3.258 | 0.885 | 0.551 | 0.378 |
+| 8192 | 28.712 | 15.051 | 4.327 | 3.642 |
+
+Evidence in `.plans/granite/prefill-staged.jsonl` (SHA-256
+`54a47855dc89e81107d2b3965a7bb463287ea1747077466d4bb657f7679e263f`).
+
+The 32,768-token run measured 232.06 s wall time, with 192.75 s in NPU attention.
+The host counters recorded 19.92 s, including 10.32 s in the residual and norm tail,
+6.95 s in GEMM tiling and 2.18 s in buffer synchronization. The host attention
+callback spent zero time on this run. The device prep stream handled Q packing,
+RoPE and KV writes. The two 2,048-token controls took 4.37 and 3.08 s, so use this
+run for attribution only. Evidence in
+`.plans/granite/prefill-staged-2048-32768-2048.jsonl` (SHA-256 prefix `4069d44d9603`).
+
+The isolated 32,768-row `attn_fa` harness rebuilt the shipped four-way QK unroll and tested two-way
+and eight-way variants. All three results matched the shipped image byte for byte. Against FP64
+the relative Frobenius error was `1.271e-3`, with worst row cosine `0.999996` and zero NaNs.
+Core (0, 2) used 11,504, 11,696 and 12,320 bytes of program text for the two-, four- and eight-way
+variants respectively. The timing controls moved from 65.05 to 86.53 ms. The harness results establish
+numerical parity, and that timing comparison was discarded. Evidence in
+`.plans/granite/attention-probes/fixture-32768/timings.json` (SHA-256 prefix `e6235d79314e`).
+
+The isolated one-process rerun alternated four- and eight-way unrolling on the same 32,768-row
+fixture. All six rounds passed their controls, with at most 0.41% control drift. The median
+per-round latency ratio was 0.9670 (3.3% lower), and the outputs matched byte for byte. The hi/lo Q
+path now uses eight-way unrolling. All 48 streams, including `afp`, were rebuilt. They share the
+updated context image and their instructions match stock byte for byte. The largest core uses
+12,320 of 16,384 bytes of program memory. Candidate `g131072-u8` manifest SHA-256 prefix
+`3e1343805dc9`, toolchain inventory SHA-256 prefix `1f678b83eab5`.
+The compiler comparison found identical data-address layouts on all 32 workers. The direct
+stack frames are 192 bytes for `af_qk` and 3,520 bytes for `af_sm` in both builds, with
+8,192 bytes reserved per worker. The matching instruction streams preserve the DMA and BD
+sequences. Worker comparison `.plans/granite/prefill-u8-worker-layout.json` (SHA-256 prefix
+`cd32b9b14ea1`).
+Evidence in `.plans/granite/attention-probes/fixture-32768/paired-isolated.json` (SHA-256 prefix
+`053fa1e47787`).
+
+The integrated comparison with the verified Windows bridge matched all logits at 2,048 and
+32,768 tokens. The 32,768-token output SHA-256 prefix was `98a46a26e11c` on both bundles.
+The shipped and candidate runs took 204.64 s and 197.27 s. The 2k controls moved from
+2.95 to 3.33 s (12.8%), which invalidated the comparative timing. The parity receipt
+`.plans/granite/prefill-u8-parity.json` records the manifest, inventory and logit digests.
+
+The warmed repeat matched 32k logits again. The shipped and eight-way runs measured
+206.20 s and 203.23 s wall time, including 171.30 s and 169.04 s in attention.
+The 2k controls drifted 3.0% on the shipped run and 15.3% on the candidate run, so
+use the profiles for attribution. The logs and controls are recorded in
+`.plans/granite/prefill-steady-summary.json`. A fixed-depth decode control repeat and a direct
+32k CPU comparison are follow-up measurements. The existing audit uses the isolated kernel
+timing for the improvement claim and the integrated profiles for stage attribution.
+
+During the resident 131,072-capacity validation, the Windows reference process reported a
+17.57 GiB working set and a 17.62 GiB peak working set at 16:32 local. These are Windows
+process counters. The KV pool is 10 GiB from the model's 40 layers and 2,048 bytes per
+layer per token. Memory sample `.plans/granite/capacity-worker-memory.json` (SHA-256 prefix
+`7fa9bb5a7c05`).
+
+**Full-capacity run (2026-11-30).** The selected eight-way prefill and shipped decode images
+processed the recorded 131,072-token fixture (SHA-256 prefix `5a5f4a9489e8`). A resident Windows
+bridge used 31 requests of 4,096 tokens, a 3,967-token extension, and the final 129-token
+continuation. All 33 requests returned finite logits and used NPU attention in all 40 layers.
+At 32,768 the accumulated prefill produced the same logits as the one-request parity run.
+Before the last continuation, eight forced decode steps starting at position 130,943 took
+390.0–394.6 ms each, with a median of 391.45 ms. The bridge then rewound to the start of
+the continuation, accepted it, and rejected token 131,073. The final greedy ID was 220.
+This held the NPU for correctness and stage attribution. Two requests had timing outliers
+(300.10 s and 1,285.11 s), so the total elapsed time is diagnostic.
+
+| Context after request | Request tokens | Wall ms | NPU attention ms | Recorded host ms |
+|---:|---:|---:|---:|---:|
+| 32,768 | 4,096 | 42,413 | 38,337 | 1,969 |
+| 65,536 | 4,096 | 82,461 | 78,318 | 1,939 |
+| 98,304 | 4,096 | 123,189 | 118,336 | 2,608 |
+| 126,976 | 4,096 | 162,253 | 157,266 | 2,691 |
+| 131,072 | 129 | 10,814 | 10,146 | 294 |
+
+The final unaligned request spent 100 ms in host Q packing, RoPE and KV preparation.
+Evidence summary `.plans/granite/full-context-summary.json` (SHA-256 prefix `b437c9c10c93`),
+raw profile `context-tail-131072-u8.jsonl` (prefix `edaaa0db28d0`), and final logits
+`context-tail-131072-u8.f32` (prefix `170c0ade5a33`).
+
+Windows native checks passed for GGUF packing, prompt lookup (18 cases), block-host
+fixtures, manifest validation and pools. The focused Python suite reported 69 passed.
+Six independent GGUF checks require the patched tensor-dump packer, and five native
+host checks require the Linux x86-64 test environment.
 
 **Speed after the 2026-11-19 work (kernel set `g131072_v4`; one `dibs run --measure` unit, CLEAN before and after,
 control pp512 on the old set 2216 / 2225 ms; prefill at 512 and 2048 the median of 3 alternating runs).** The default
@@ -9683,6 +9997,98 @@ takes 0.36 ms longer with it (with either issue order), so the attention images 
 switches are about 20 ms of the 93 ms step (OPEN-FAMILY-QWEN36MOE-GGUF "What is left"). The MTP cycle is unchanged
 (verify pass 142.3 against 142.6 ms).
 
+### OPEN-DECODE-STREAM-UG: a MoE part's next up | gate fills go out ahead of the wait on the hidden
+**Applies to:** `open_kernels/designs/layer_x/xcommon.py` (`moe_sequence` `early_ug`), `xlayer.py` (`X_WUG`), `ux.py`,
+`vux.py`, `lx.py`, `ax.py`, `vlx.py`, `vax.py`, `open_kernels/recipes/qwen36moe.py` (`probe_env`)
+**Verification:** manual (the NPU and the model)
+
+With the down fills issued early (`X_WORDER`), a routed slot's sequence still stopped on the wait for the slot's hidden
+(each core's rows to DDR, then the whole hidden back to every core) before it issued the next slot's up | gate fills, so
+once slot e's down slice was queued the weight channels idled for the rest of the round trip. With `X_WUG` (default 1,
+with `X_WORDER`) slot e+1's up | gate fills are issued before that wait and slot e+1's hidden drains after it. Each
+channel carries the same bytes in the same order (up | gate, down, up | gate, ...); the throttle's wait in front of slot
+e+1's up | gate is on slot e-1's down, whose hidden was sent a slot earlier, so the stream cannot wait on itself. The
+main-core programs are unchanged; `X_WUG=0` at export builds the images as before.
+
+**Acceptance criteria:**
+- Program memory as before.
+- Against the previous set: prefill and greedy decode logits byte-identical; `--verify-check` PASS; `--spec-mtp` SPEC
+  IDENTICAL.
+- Decode timed against the previous set, alternating.
+
+**Result 2026-11-26 (Strix Halo, Default power mode; `kernels-wug` = the full set exported with `X_WUG=1`).** Gates:
+prefill logits and 31 greedy steps of the 24-token prompt, 56 dump files byte-identical to `kernels-fa262k`;
+`--verify-check 6` PASS (0 of 248,320 logits differ); `--spec-mtp 96` SPEC IDENTICAL. Program memory unchanged (`lx`
+16,256 B of 16,384, `vlx` / `vax` 15,920). Decode, 48 tokens after the 24-token prompt, step-trace minima over three
+alternating rounds (two NOISY measure units: another process at up to 15 cores):
+
+| set | lx1 | ax1 | lx0 | ax0 |
+|---|---|---|---|---|
+| before | 0.410-0.412 | 0.410-0.413 | 1.124-1.130 | 0.866-0.868 |
+| `X_WUG=1` | 0.373-0.377 | 0.373-0.376 | 1.126-1.131 | 0.856-0.874 |
+| `X_WUG=1`, ring 24 | 0.371-0.373 | 0.373-0.375 | 1.114-1.117 | 0.852-0.854 |
+
+The MoE parts are 9 % shorter (40 a step, about 1.5 ms); a 24-deep ring adds nothing measurable, so the ring stays at
+16. The step, timed in a CLEAN measure unit (three alternating rounds, the same 48 tokens): 74.3 / 74.3 / 74.1 ms
+before, 72.8 / 72.8 / 72.4 with `X_WUG` (`lx1` 0.369-0.372 against 0.407-0.410, `ax1` 0.372-0.374 against 0.410):
+1.6 ms a step, 2 %. After a 4,096-token prompt (CLEAN, two alternating rounds, 48 tokens, the same tokens): 93
+ms a step against 94-95 with `X_WUG=0` (`lx1` / `ax1` 0.372-0.374 against 0.409); the phlegm bench's 4k decode
+(10.78 against 11.25 tok/s) is that bench's run-to-run spread, not this change.
+
+### OPEN-LMHEAD-Q6: a GGUF's Q6_K head runs on its own codes
+**Applies to:** `open_kernels/designs/lm_head_q8/lm_head_q8.h` (`LMHEAD_Q6`: `gemv_q6_tile`, `gemv_q6_tile2`),
+`lm_head_q8.py` (`LMHEAD_Q6`, `LMHEAD_SPLIT`), `open_kernels/recipes/qwen36moe.py` (`lmhead_q6_on`, the `lm_head_q6` /
+`lmv6` builds, the GGUF view's `pack.lm_head_q6` and `lm_q6` / `lmv_q6` kernels), `src/open_qwen36/pools.cpp`
+(`q35_lmhead6`), `manifest.cpp` / `.hpp`, `core.cpp`, `gguf_pack_test.cpp`, `manifest_test.cpp`
+**Verification:** `gguf_pack_test` (q35_lmhead6 bit-exact), `test_qwen36moe_gguf.py`; manual (the NPU and the model)
+
+Unsloth's Qwen3.6-35B-A3B GGUF stores the head (`output.weight`, 248,320 x 2,048) as Q6_K. The q8 head requantized
+it per 32-block (8.5 bits a value, 516 MB a decode step, and not the GGUF's values). The kernel set shall also carry a
+head on the Q6_K codes themselves, and the engine shall run it when the GGUF's head tensor is Q6_K:
+- a chunk keeps lm_head_q8's geometry (32 rows x 256 k) at 6,784 B: the rows' super-block scales `d` (f32), the 16
+  sub-block scales (int8), the codes' low nibbles and their top two bits, laid out so a 64-B and a 32-B load rebuild
+  the two signed 64-code halves the q8 tile loads (`q6_block`); the tile scales each 16-k group's integer sum by its
+  sub-block scale and the chunk's result by `d`, both through the q8 tile's hi / lo bf16 split;
+- the dequant costs the core more than the q8 tile (one core a column: 15.5 ms against 10.5), so the head runs two
+  cores a column (`LMHEAD_SPLIT=2`, `QWEN36MOE_LMHEAD_Q6_SPLIT`): the column's stream carries two-band sets in split
+  order (per set, per chunk group, the two bands' call elements), its memtile splits each object over the two cores
+  and joins their results; the pool is packed in that order (`q35_lmhead6`, `groups` = 2, `width` = 2 chunks a call).
+  Four cores a column run as fast in place but their 32-core context costs about 1 ms more to enter a step;
+- the GGUF view names the head `pack.lm_head_q6` with kernels `lm_q6` and `lmv_q6` (the verify pass's two-row head);
+  the engine swaps them in for `lm` / `lmv` and the pool at load when `output.weight` is Q6_K.
+  `OFLM_OPEN_LMHEAD_Q6=0` keeps the q8 head; `QWEN36MOE_LMHEAD_Q6=0` at export leaves the Q6 head out.
+
+**Acceptance criteria:**
+- `q35_lmhead6` reproduces every Q6_K value bit for bit, read back the way the tile reads it.
+- KL against the llama.cpp Vulkan base no worse than the q8 head's (greedy tokens may part from the q8 head's: the
+  q8 head is a requantization, this one the GGUF's values).
+- `--verify-check` PASS (the two-row head bit-identical to the one-row head); `--spec-mtp` SPEC IDENTICAL.
+- Decode timed against the q8 head, alternating.
+
+**Result 2026-11-26 (Strix Halo, Default power mode).** `gguf_pack_test` ok; ctest 10 of 10. KL (8 chunks, 2,040
+positions, against `base_vk_c512`): mean 0.02402 against 0.02408 for the q8 head, median 0.00669 / 0.00660, p95 0.1049
+/ 0.1047, top token 93.43 % / 93.38 %. Greedy tokens of the 24-token prompt: the first 26 the same with either head,
+then they part (48 tokens: two sequences, the same for both Q6 layouts; `OFLM_OPEN_LMHEAD_Q6=0` gives the q8 head's);
+the exported set's logits byte-identical to a hand-assembled one; `--verify-check 6` PASS (0 of 248,320 differ);
+`--spec-mtp 96` SPEC IDENTICAL with either layout; two cores a column's logits byte-identical to four's (56 files). Program memory 4,528 B (`lm_head_q6`) and 4,864 B (`lmv6`).
+
+Timing (head dispatch minimum, ms; in place = `--bench-kernel lm`, in a step = the step trace's `lm` row):
+
+| head | in place | in a decode step |
+|---|---|---|
+| q8 | 9.61-9.67 | 10.17-10.24 |
+| Q6, four cores a column | 7.50-7.52 | 9.99-10.19 |
+| Q6, two cores a column | 7.54 | 8.83-9.14 |
+
+In place the Q6 head reads 421 MB at 56 GB/s. Four cores a column lose the gain in a step (the step stays 72.8-72.9 ms
+against 72.8-73.1, CLEAN, three alternating rounds); two cores a column keep about 1.1-1.3 ms of it (one NOISY unit:
+another process at up to 16 cores for 107 s).
+
+Exported set, 2026-11-27 (`kernels-fa262k` as shipped, `OFLM_OPEN_LMHEAD_Q6` 0 / 1 alternating, three rounds, 48
+tokens of the 24-token prompt; one `--measure` unit, NOISY only for one bash process at one core for 71 s): the step
+71.3 ms with the Q6 head in every round against 72.2-72.4 ms with the q8 head; the `lm` row 8.87-9.05 against
+10.23-10.36. Each head's tokens the same in every round (c5c9f2ad Q6, f0b34bc4 q8).
+
 ### OPEN-DECODE-ONE-CONTEXT-Q8: a q8-projection MoE decode token and its verify pass each run in one hardware context
 **Applies to:** `open_kernels/designs/layer_x/ux.py` (`ALL_Q8`), `vux.py`, `open_kernels/recipes/qwen36moe.py`
 (`merged_image`, `merged_verify`, `STREAM_MEASURED_KERNELS`)
@@ -10793,3 +11199,45 @@ A checkpoint with a supported family recipe can be derived, validated, built and
 - `RC=0, spec ready` reports an existing compatible set or a completed gate, build and registration. Decode with the resulting kernel set through Phlegm.
 - If the recipe rejects the shape, the command names the constraint and saves the generated spec in `open_kernels/recipes/candidates/`.
 - `NOT_AUTOMATED` identifies the operation that needs a manual fixture or design change.
+
+### OPEN-BERT-FUSED: BERT encoders in one NPU dispatch
+
+**Applies to:** open-kernels (`open_kernels/designs/bert_fused`, `npu_offload/bert_fused`,
+`utilities/bert-embeddings`), phlegm
+**Verification:** test for the packer and CPU model; manual for the hardware gates
+
+A BERT embedding GGUF of width 384, 768 or 1024 (heads of 32 or 64, FFN of four times the width, Q8_0)
+runs all its layers in one NPU dispatch: 256 tokens a dispatch at width 384 and 128 at the larger widths,
+and longer inputs to 512 tokens as slots. The host does tokenization, the embedding gather, pooling and the unit norm.
+The width-768 graph also runs gte-multilingual-base for inputs to 2,048 tokens (16 slots) and
+nomic-embed-text-v1.5 for inputs to 512 tokens (its Q8_0 GGUF is the shipped source):
+rotary positions on Q and K from a table the host sends, and a gated FFN (SiLU or GELU gate). Their
+prompts, reduced dimensions and GTE's sparse output work as on the GEMM route, which keeps their longer
+tiers. The pack script accepts a Q8_0, F16 or F32 GGUF for this route. Design, formats and measurements: [bert_fused](../../open_kernels/designs/bert_fused/README.md).
+Evidence: [the BERT audit](bert-embeddings-production-bar.md).
+
+**Acceptance criteria:**
+- Row scales are bf16-exact, codes are int8, and a row's sum of |codes| is under 2^15.
+- Activation codes are two int8 digits of a 16-bit code within half a step of `x / 2^e`.
+- A weight packet holds the byte of `(kb, k, n)` at `kb * 64 + k * 8 + n`, the bias at 3072 and the scale at 3328.
+- Each text occupies whole cores; the spare rows of its last core have their own segment and zero states.
+- A core's rotary table holds, per chunk of 8 frequencies, cos, sin and -sin as bf16 high and low parts
+  `[token][8]`; high plus low is within 2^-15 of the value. A row's position is its index in its text, and
+  spare rows use position 0.
+- A gated FFN group's weight pairs are in the order gate, up, down.
+- In the wide slot graphs a control element holds its slot's segment IDs, and each K/V place holds its
+  eight keys' segment IDs at the byte after its head.
+
+**Verification (manual, NPU):**
+- `check.py --packed PACKED --cases CASES` reports cosine to the publisher vectors of at least 0.995
+  (MiniLM measured 0.99899 minimum, BGE-small 0.99966) and `packed_vs_single_max_abs_difference` of 0.
+  Nomic (`--pooling nomic`) measured 0.99531 from the Q8_0 GGUF and 0.99658 from the F16 GGUF at inputs
+  to 512 tokens; GTE (`--pooling cls`) measured 0.99869. On 8 and 16 slots GTE measured 0.99889 and
+  0.99892; Nomic measured 0.99637 on 8 slots from the F16 GGUF and is not served on 16 slots.
+- Through the worker, for Nomic and GTE: text input with the prompt gives the vectors of the same token
+  IDs bit for bit; a reduced `dimensions` request has cosine of at least 0.995 to the publisher's reduced
+  vector; GTE `return_sparse` has cosine of at least 0.99 to the publisher's sparse vector (measured
+  0.9980 minimum) and is the same alone or in a batch.
+- Through `phlegm serve`: the same cosine gate at 64, 128 and 256 tokens (and 257, 384 and 512 for
+  BGE-small), an identical vector for a repeated short request after a full-context request, and HTTP 400
+  above the model's limit.

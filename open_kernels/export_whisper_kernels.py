@@ -571,6 +571,8 @@ def _run_fa_build(bdir: Path, row_major: bool = False,
         "FA_ROW_MAJOR_OUTPUT": str(int(row_major)),
         "FA_ZERO_PADDED_QUERIES": str(int(zero_padded_queries)),
         "FA_PACKED_QK": str(int(packed_qk)),
+        "FA_RUNTIME_VALID_LEN": "0",
+        "FA_NATIVE_BF16": "0",
     })
     t0 = time.time()
     r = subprocess.run([sys.executable, str(HERE / "build_design.py"), str(FA_DESIGN), str(bdir)],

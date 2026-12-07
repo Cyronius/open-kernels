@@ -102,8 +102,8 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
                   emulate_bf16_mmul_with_bfp16, trace_config, trace_row, trace_col,
                   trace_egress_col=0, pretiled=True, tile_order="k,n", inner_st=True,
                   b_reuse=False, rtp=False, epilogue=None, c_bf16=False,
-                  b_l1_depth=2, fifo_depth=2, poison=False,
-                  tb_max_n_rows=4, tg_depth=1, replay_b_panels=False, tile_ffn_activations=False,
+                  b_l1_depth=2, fifo_depth=2, poison=False, bert_gate=None, gate_pairs=False,
+                  tb_max_n_rows=4, tg_depth=1, attention_sequence=0, replay_b_panels=False, tile_ffn_activations=False,
                   compact_fc1_input=False, qkv_native_weights=False, qkv_packed_qk=False,
                   fc1_native_operands=False, fc1_pack_output=False, fc2_native_operands=False):
     n_aie_rows = 4
@@ -138,6 +138,13 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
         assert c_bf16 and dtype_out == np.float32 and emulate_bf16_mmul_with_bfp16
         assert (M, K, N, m, k, n, n_aie_cols) == (1536, 1344, 3840, 96, 64, 32, 8)
     dtype_c = str_to_dtype("bf16") if c_bf16 else dtype_out
+    if bert_gate is not None and (bert_gate not in ("gelu", "silu") or not c_bf16 or
+                                  not rtp or dtype_in_str != "bf16" or dtype_out_str != "f32" or
+                                  (m, k, n, n_aie_cols) != (64, 64, 48, 8)):
+        raise ValueError("the BERT gate requires the 8-column BF16 RTP GEMM with tiles 64x64x48")
+    if gate_pairs and (bert_gate is None or N % (2 * n * n_aie_cols)):
+        raise ValueError("paired BERT gate streams require two output tiles per column group")
+    C_N = N // 2 if gate_pairs else N
     if c_bf16:
         # NPUE-M13 (tasks/0080): the int8 datapath narrows from int32. Same
         # transport saving, different reason -- under bf16 the GEMM is
@@ -187,7 +194,7 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     # L1 bytes, and a deeper prefetch buys distance at the cost of tile size.
     # Parameterised in tasks/0083 to measure which of those two the datapath
     # actually wants.
-    n_tiles_per_core = (M // m) * (N // n) // n_aie_cores
+    n_tiles_per_core = (M // m) * (C_N // n) // n_aie_cores
     n_shim_mem_A = n_aie_rows if n_aie_cols > n_aie_rows else n_aie_cols
     n_A_tiles_per_shim = n_aie_rows // n_aie_cols if n_aie_cols < 4 else 1
 
@@ -206,7 +213,7 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     B_ty = np.ndarray[(b_elements,), np.dtype[b_dtype]]
     c_words = m * n * 9 // 32 if fc1_pack_output else m * n
     c_transport = np.uint32 if fc1_pack_output else dtype_c
-    C_ty = np.ndarray[(M * N * 9 // 32 if fc1_pack_output else M * N,), np.dtype[c_transport]]
+    C_ty = np.ndarray[(M * N * 9 // 32 if fc1_pack_output else M * C_N,), np.dtype[c_transport]]
     A_l2_ty = np.ndarray[(a_words * n_A_tiles_per_shim,), np.dtype[a_dtype]]
     B_l2_ty = np.ndarray[(k * b_width,), np.dtype[b_dtype]]
     C_l2_ty = np.ndarray[(c_words * n_aie_rows,), np.dtype[c_transport]]
@@ -429,7 +436,19 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     # object the DMA drains, which is what halves the transport.
     narrow_kernel = None
     poison_narrow_kernel = None
-    if c_bf16 or poison:
+    if bert_gate:
+        from aie.iron.kernel import ExternalFunction
+        sys.path.insert(0, str(REPO / "open_kernels"))
+        from ironutil import include_dirs
+
+        narrow_kernel = ExternalFunction(
+            "bert_gated_gemm_epilogue",
+            source_file=str(REPO / "open_kernels" / "designs" / "bert_fused" / "gated_epilogue.cc"),
+            arg_types=[C_acc_ty, C_l1_ty, np.int32],
+            include_dirs=include_dirs(),
+            compile_flags=["-DBW_GATE=1"] if bert_gate == "silu" else [],
+        )
+    elif c_bf16 or poison:
         from aie.iron.kernel import ExternalFunction as _EF
         from aie.iron.kernels._common import _detect_arch as _da, _include_dirs as _id
         from aie.utils import config as _cfg2
@@ -542,7 +561,8 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     # RTP writes over ONE context. The barrier orders the RTP write before the
     # core reads it, exactly as in programming_examples/ml/scale_shift.
     if rtp:
-        rtp_bufs = [[Buffer(np.ndarray[(2,), np.dtype[np.int32]],
+        rtp_size = 3 if bert_gate else 2
+        rtp_bufs = [[Buffer(np.ndarray[(rtp_size,), np.dtype[np.int32]],
                             name=f"rtp_{r}_{c}",
                             # ZEROS, not the real bounds: the initial value
                             # is baked into the static image, and a
@@ -550,7 +570,7 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
                             # bytes that kept two shapes' xclbins from being
                             # identical. The runtime sequence writes the real
                             # bounds before the barrier releases the core.
-                            initial_value=np.zeros(2, dtype=np.int32),
+                            initial_value=np.zeros(rtp_size, dtype=np.int32),
                             use_write_rtp=True)
                      for c in range(n_aie_cols)] for r in range(n_aie_rows)]
         rtp_barriers = [[WorkerRuntimeBarrier()
@@ -607,9 +627,25 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
                         narrow_tile(in_a, in_b, out_c, acc, zero, matmul, narrow, n_k_blocks, m)
                 barrier.release_with_value(1)
 
+            def core_fn_gate(in_a, in_b, out_c, acc, zero, matmul, epilogue, my_rtp, barrier):
+                barrier.wait_for_value(1)
+                for _ in range_(my_rtp[0]):
+                    elem_out = out_c.acquire(1)
+                    for part in range_(my_rtp[2]):
+                        zero(acc)
+                        for _ in range_(my_rtp[1]):
+                            elem_in_a = in_a.acquire(1)
+                            elem_in_b = in_b.acquire(1)
+                            matmul(elem_in_a, elem_in_b, acc)
+                            in_a.release(1)
+                            in_b.release(1)
+                        epilogue(acc, elem_out, part)
+                    out_c.release(1)
+                barrier.release_with_value(1)
+
             def _mk(row, col):
                 return Worker(
-                    core_fn,
+                    core_fn_gate if bert_gate else core_fn,
                     [A_l2l1_fifos[row].cons(), B_l2l1_fifos[col].cons(),
                      C_l1l2_fifos[row][col].prod(), acc_bufs[row][col],
                      zero_kernel, matmul_kernel, narrow_kernel,
@@ -791,12 +827,24 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
     # exceeds the range`, which is what walled off hidden >= 1536 in
     # tasks/0027. With one row block per drain the repeat dimension carries no
     # stride, at the cost of twice as many drain tasks.
-    if m * n_aie_rows * N > 2**20:
+    if m * n_aie_rows * C_N > 2**20:
         tb_n_rows = 1
 
     A_tiles = TensorTiler2D.group_tiler(
         (M, activation_k), (m * n_A_tiles_per_shim, k), (1, activation_k // k),
         pattern_repeat=N // n // n_aie_cols, prune_step=False)
+    if attention_sequence:
+        if (m, k, K, N, n_aie_cols) != (64, 64, 768, 768, 8) or \
+                attention_sequence not in (2048, 4096, 8192) or M % attention_sequence or not bert_gate:
+            raise ValueError("head-major A requires a long BERT attention output projection")
+        # Each head supplies one logical K tile; retain the output-column repeat.
+        A_tiles = []
+        for row in range(0, M, m):
+            batch, token = divmod(row, attention_sequence)
+            offset = (batch * (K // k) * attention_sequence + token) * k
+            A_tiles.append(TensorAccessPattern(
+                (M, K), offset, [N // n // n_aie_cols, K // k, m, k],
+                [0, attention_sequence * k, k, 1]))
 
     # NPUE-M5 change 1: B's access pattern.
     #
@@ -850,8 +898,8 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
         ]
     else:
         C_tiles = TensorTiler2D.step_tiler(
-            (M, N), (m * n_aie_rows, n),
-            tile_group_repeats=(tb_n_rows, N // n // n_aie_cols),
+            (M, C_N), (m * n_aie_rows, n),
+            tile_group_repeats=(tb_n_rows, C_N // n // n_aie_cols),
             tile_group_steps=(1, n_aie_cols), prune_step=False)
     c_index = 0
 
@@ -870,6 +918,8 @@ def _build_design(dev, M, K, N, m, k, n, n_aie_cols, dtype_in_str, dtype_out_str
                 for c in range(n_aie_cols):
                     rtp_bufs[r][c][0] = n_tiles_per_core
                     rtp_bufs[r][c][1] = K // k
+                    if bert_gate:
+                        rtp_bufs[r][c][2] = 2 if gate_pairs else 1
             for r in range(n_aie_rows):
                 for c in range(n_aie_cols):
                     rtp_barriers[r][c].set(1)
@@ -1069,8 +1119,12 @@ def pretiled_array(
     b_l1_depth: CompileTime[int] = 2,
     fifo_depth: CompileTime[int] = 2,
     poison: CompileTime[bool] = False,
+    bert_gate: CompileTime[str | None] = None,
+    gate_pairs: CompileTime[bool] = False,
+    gate_source_hash: CompileTime[int] = 0,
     tb_max_n_rows: CompileTime[int] = 4,
     tg_depth: CompileTime[int] = 1,
+    attention_sequence: CompileTime[int] = 0,
     replay_b_panels: CompileTime[bool] = False,
     tile_ffn_activations: CompileTime[bool] = False,
     compact_fc1_input: CompileTime[bool] = False,
@@ -1087,7 +1141,8 @@ def pretiled_array(
                          pretiled, tile_order, inner_st, b_reuse, rtp=rtp,
                          epilogue=epilogue, c_bf16=c_bf16,
                          b_l1_depth=b_l1_depth, fifo_depth=fifo_depth,
-                         poison=poison, tb_max_n_rows=tb_max_n_rows,
+                         poison=poison, bert_gate=bert_gate, gate_pairs=gate_pairs,
+                         attention_sequence=attention_sequence, tb_max_n_rows=tb_max_n_rows,
                          tg_depth=tg_depth, replay_b_panels=replay_b_panels,
                          tile_ffn_activations=tile_ffn_activations,
                          compact_fc1_input=compact_fc1_input, qkv_native_weights=qkv_native_weights,

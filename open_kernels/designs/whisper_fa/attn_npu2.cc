@@ -10,9 +10,9 @@
 // MIT. See open_kernels/PROVENANCE.md.
 //
 // MODIFIED for Whisper's encoder (NpuEmbeddings tasks/0180 Parts 5 and 7):
-//   - apply_length_mask(): a key-length mask (compile-time valid_len, 1500 of
-//     1536 rows), run unconditionally on the non-causal path. Upstream masks
-//     only causally, so zero-padded keys took softmax mass.
+//   - apply_length_mask(): a key-length mask (1500 of 1536 rows for Whisper,
+//     with an optional runtime length for other encoders). The noncausal path
+//     uses it to prevent zero-padded keys from taking softmax mass.
 //   - FP32_STATE: the online-softmax running sum kept in fp32 (sp and its
 //     cascade-merge copies; zero_fill_sp_f32, widen_bf16_to_f32,
 //     vector_copy_32elems_f32, accum_sp_r_s_f32, whisper_normalize_output), and the
@@ -371,12 +371,13 @@ matmul_vectorized_8x8x8_bf16_bf16(const bfloat16 *__restrict pA,
 #define dk_full dk
 #endif
 
-constexpr double constexpr_sqrt_dk = (dk_full == 64)    ? 8.0
+constexpr double constexpr_sqrt_dk = (dk_full == 32)    ? 5.656854249492381
+                                     : (dk_full == 64)  ? 8.0
                                      : (dk_full == 128) ? 11.313708498984761
                                      : (dk_full == 256) ? 16.0
                                      : (dk_full == 512) ? 22.627416997969522
                                                         : 8.0;
-static_assert(dk_full == 64 || dk_full == 128 || dk_full == 256 ||
+static_assert(dk_full == 32 || dk_full == 64 || dk_full == 128 || dk_full == 256 ||
                   dk_full == 512,
               "Unsupported dk_full value: update constexpr_sqrt_dk");
 
@@ -1122,18 +1123,34 @@ void div_gp_sp(bfloat16 *sp, bfloat16 *gp) {
   }
 }
 
+#if defined(FA_RUNTIME_VALID_LEN) && FA_RUNTIME_VALID_LEN
+void apply_length_mask(bfloat16 *g, int32_t kv_block_idx, int32_t key_length);
+#define WHISPER_LENGTH_PARAM , int32_t key_length
+#define WHISPER_LENGTH_ARG , key_length
+#else
 void apply_length_mask(bfloat16 *g, int32_t kv_block_idx);
+#define WHISPER_LENGTH_PARAM
+#define WHISPER_LENGTH_ARG
+#endif
+
+static inline void whisper_mask_and_max(bfloat16 *g, bfloat16 *row_max,
+                                        int32_t kv_block_idx WHISPER_LENGTH_PARAM) {
+#if !defined(FA_RUNTIME_VALID_LEN) || !FA_RUNTIME_VALID_LEN
+  constexpr int32_t key_length = valid_len;
+#endif
+  if ((kv_block_idx + 1) * lkp > key_length) {
+    apply_length_mask(g, kv_block_idx WHISPER_LENGTH_ARG);
+    max_g_bf16(g, row_max);
+  }
+}
 
 // Update the running maximum and reuse each exponent vector for the rowsum.
 // QK already reduced the BF16 scores. Only the padded key tile needs a
 // second reduction after masking.
 void whisper_softmax_with_max(bfloat16 *g, bfloat16 *up, bfloat16 *sp, bfloat16 *r,
-                             int32_t kv_block_idx) {
+                             int32_t kv_block_idx WHISPER_LENGTH_PARAM) {
   SET_ROUNDING();
-  if ((kv_block_idx + 1) * lkp > valid_len) {
-    apply_length_mask(g, kv_block_idx);
-    max_g_bf16(g, r);
-  }
+  whisper_mask_and_max(g, r, kv_block_idx WHISPER_LENGTH_ARG);
   maximum_up_u_bf16(up, r);
   exp_up_minus_u(up, r, sp);
   vector_copy_32elems(0, r, up);
@@ -1142,12 +1159,9 @@ void whisper_softmax_with_max(bfloat16 *g, bfloat16 *up, bfloat16 *sp, bfloat16 
 }
 
 void whisper_first_softmax(bfloat16 *g, bfloat16 *up, bfloat16 *sp, bfloat16 *r,
-                           int32_t kv_block_idx) {
+                           int32_t kv_block_idx WHISPER_LENGTH_PARAM) {
   SET_ROUNDING();
-  if ((kv_block_idx + 1) * lkp > valid_len) {
-    apply_length_mask(g, kv_block_idx);
-    max_g_bf16(g, r);
-  }
+  whisper_mask_and_max(g, r, kv_block_idx WHISPER_LENGTH_ARG);
   vector_copy_32elems(0, r, up);
   exp_and_sum_g(up, g, sp);
 }
@@ -1201,7 +1215,12 @@ void add_gp_g(bfloat16 *gp, bfloat16 *g) {
 // key. With valid_len >= lk (the unset/no-truncation default) every
 // block is "fully valid" and the function is a no-op, so it is safe to
 // leave wired in for non-Whisper shapes too.
+#if defined(FA_RUNTIME_VALID_LEN) && FA_RUNTIME_VALID_LEN
+void apply_length_mask(bfloat16 *g, int32_t kv_block_idx, int32_t key_length) {
+#else
 void apply_length_mask(bfloat16 *g, int32_t kv_block_idx) {
+  constexpr int32_t key_length = valid_len;
+#endif
   SET_ROUNDING();
   uint16_t neg_inf_u16 = (uint16_t)0xff80;
   bfloat16 neg_inf_val = *(bfloat16 *)&neg_inf_u16;
@@ -1210,7 +1229,7 @@ void apply_length_mask(bfloat16 *g, int32_t kv_block_idx) {
   const int32_t block_start = kv_block_idx * lkp;
 
   // 1. Whole block past the valid length: all -inf.
-  if (block_start >= valid_len) {
+  if (block_start >= key_length) {
     constexpr int VecLen = 32;
     aie::vector<bfloat16, VecLen> neg_inf_vec =
         aie::broadcast<bfloat16, VecLen>(neg_inf_val);
@@ -1223,7 +1242,7 @@ void apply_length_mask(bfloat16 *g, int32_t kv_block_idx) {
   }
 
   // 2. Whole block fully inside the valid length: nothing to mask.
-  if (block_start + lkp <= valid_len) {
+  if (block_start + lkp <= key_length) {
     return;
   }
 
@@ -1233,7 +1252,7 @@ void apply_length_mask(bfloat16 *g, int32_t kv_block_idx) {
   // follow-up could precompute sel_bits per col_blk once, outside the row
   // loop, since it never varies with `row` -- left as a documented
   // opportunity rather than taken, to keep this change small and reviewable.
-  const int32_t local_bound = valid_len - block_start; // 0 < local_bound < lkp
+  const int32_t local_bound = key_length - block_start; // 0 < local_bound < lkp
   aie::vector<bfloat16, BlkDim> mask_vec =
       aie::broadcast<bfloat16, BlkDim>(neg_inf_val);
 
