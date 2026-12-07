@@ -581,9 +581,15 @@ c18f2296...; this branch changes no engine code, so no new Phlegm build was need
   seed 1: 32,224 prompt tokens, all three keys exact, 197.7 s. Result:
   `/tmp/claude-1000/s/632198032703/scratchpad/d12/needle12-2.5-32256.json`. (This run used the first `kernels-dec12`
   export, whose decode image is the same; only its unused verify image was older.)
-- Not measured: DFlash 2 at 32K. The CLI's `--spec-dflash2` prefills one token at a time (~65 min at 32K), so it was
-  stopped. The verify image still walks the window on one broadcast stream at 6 x 4, so speculation at depth is
-  probably slower than plain decode. Bringing the two kv-slice streams and 12 cores to `vux.py` is the follow-up.
+- DFlash 2 at 32K is slower than plain decode. `phlegm serve` on Bonsai 2, a 32,119-token prompt (the recall log)
+  asking for twelve log lines copied out, 128 greedy tokens, streamed: speculation off 29.1 s from the first token to
+  the last (229 ms a token), DFlash 2 37.4 s (0.78x), the same text. The verify image still walks the window on one
+  broadcast stream at 6 x 4 (about the old 19 ms a call), so each verify pass costs more than the tokens it accepts
+  save. Bringing the two kv-slice streams and the 12 cores to `vux.py` is the follow-up. It needs the engine's
+  per-position window patch (`attnposv`) to drive kv-slice fills, so it is an engine change too. Until then
+  speculation at long context should be off. (The CLI's `--spec-dflash2` prefills one token at a time, ~65 min at
+  32K, so the CLI cannot measure this.) Script: `scratchpad/d12/spec_long.{sh,py}`, results `sl-off.json` and
+  `sl-dflash2.json`.
 
 Evidence: `/tmp/claude-1000/s/632198032703/scratchpad/d12/` (`p1*.log` to `p5.log`, `bdec-t-*.log`, `bdec-null12-32000.log`,
 `lg/` decode logits, `cmp.py`, `vcheck-*.log`, `v12_*.txt`, `export*.sh`).
