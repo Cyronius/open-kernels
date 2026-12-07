@@ -93,3 +93,13 @@ they are moved.
   the bf16 `xm` was one such break, fixed), or in a tensor not yet host-checked (alpha / beta, ssm_out, the head).
 - Next: `--layers 1 --dump-act all:` against llama.cpp's layer-0 tensors (`cmp.py` offsets: xn 0, qkv 12288,
   z 53248, out 212992, res 233472, xm 253952, h 266240) to find the first stage that diverges.
+
+### 20:10 update
+
+The mismatch was `pack_norm` copying a GGUF norm's raw bytes, which skipped the hidden-sign fold (the layer-0
+dump showed the norm output as the absolute value of llama.cpp's). Fixed in `87a1736`. Now, CLI greedy on the NPU,
+`--max-ctx 4096`, against PrismML llama.cpp CPU (`--device none`, same GGUF):
+- Bonsai 2, "The capital of France is": 32/32 tokens equal (" Paris.\nThe capital of Germany is Berlin. ...").
+- Bonsai 2, "Write a Python function that returns the nth Fibonacci number.": 32/32 equal (`<think>` ...).
+- Bonsai 2.5, "The capital of France is": " Paris." then `<|im_end|>`, as llama.cpp (which stops there).
+- Decode 4.6-6.8 tok/s (148-216 ms a step) on a busy machine; llama.cpp CPU here: 3.35 tok/s decode.
