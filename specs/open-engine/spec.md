@@ -10729,7 +10729,7 @@ dominates); per-position cost stays above the 20-25 ms the four-token tile would
 History: `plans/archive/bonsai2-speculative.md`.
 
 ### OPEN-DECODE-TAPS: the target's residual at declared layers, kept for the drafter
-**Applies to:** open-kernels (`src/open_qwen36/core.cpp` `set_taps()` / `tap_row()` and the hooks in `step_impl` (serial path), `step_verify`, `verify_commit`, `restore`, `step_gemm_prompt`, `step_gemm_block`; `src/open_qwen36/tap_ring.hpp`; `cli.cpp` `--taps` / `--taps-out`)
+**Applies to:** open-kernels (`src/open_qwen36/core.cpp` `set_taps()` / `tap_row()` and the hooks in `step_impl`, `step_verify`, `verify_commit`, `restore`, `step_gemm_prompt`, `step_gemm_block`; `src/open_qwen36/tap_ring.hpp`; `cli.cpp` `--taps` / `--taps-out`)
 **Verification:** test (the ring, `src/open_qwen36/taps_test.cpp`, ctest `OPEN-DECODE-TAPS`, run by `build.cmd`) + manual (the three routes on the NPU, below)
 **Tests:** `src/open_qwen36/taps_test.cpp`
 
@@ -10749,7 +10749,7 @@ layers 6, 20, 34, 48, 62, which is the same tensor). The residual is the engine'
   place, so a tap is a host copy between two dispatches. A step or verify pass therefore queues no
   dispatch behind a tap layer (the next layer would overwrite the residual) and waits for it, reads the
   residual back and copies it out; with taps off the walk is the one it always was and the kernel set is
-  untouched.
+  untouched. A decode step keeps its pipeline: only the dispatch after a tap layer waits for that layer.
 - **A verify row is a step's.** Row j of `verify(ids, n)` holds, byte for byte, the taps a `step()` at that
   position holds (the pass is bit-identical, OPEN-DECODE-SPECULATIVE-VERIFY). `accept(m)` takes back rows
   m.. of the last verify pass: `tap_row` of those positions is nullptr until a later pass writes them.
