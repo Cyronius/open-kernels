@@ -76,3 +76,20 @@ they are moved.
 - The merged-image ABI (version 7 DIT mapping, `rows` and `verify` keys) must stay intact (UPSTREAM.md
   2026-10-19 / 23 notes).
 - Strix Point numbers from October don't transfer to this Strix Halo machine; measure again.
+
+## Status 2026-12-06 20:00 (Bonsai fork)
+
+- Done: PQ2_0 reader, sign folds, `q35_t2` packer, `rb_win`, recipe GGUF view for hadamard; native tests
+  (`gguf_pack_test`: `q35_t2 PQ2_0 ...`, `PrismML sign folds ...`). Kernels `lx` / `ax` / `lm` (dux, t2,
+  `OPEN_LAYER_VERIFY=0`) built at `~/models/Ternary-Bonsai-2-27B-NPU2/kernels`; Bonsai 2.5 shares them (identical
+  sign vectors) via `~/models/Ternary-Bonsai-2.5-27B-NPU2/open_kernels`.
+- NPU: both models load and decode at 4.7-4.8 tok/s (205 ms a step, part1 ~180 ms, lm head ~10 ms), but the greedy
+  tokens are wrong (Bonsai 2 "The capital of France is" -> 147759, ...; llama.cpp CPU -> " Paris.").
+- Host check against PrismML llama.cpp (`llama-eval-callback`, token "The"): the un-rotated embedding matches
+  exactly (sum 0.609900); the signed norm output matches `attn_norm * signs.5120`; layer 0's qkv computed on the host
+  from the packed t2 pool matches llama.cpp's `attn_qkv` output to bf16-scale rounding (-0.1253 / 2.9701 / -1.1917
+  against -0.1196 / 2.9684 / -1.1894). So the packing and folds hold for qkv; the mismatch is downstream (kernels
+  built from this tree's recipes, which drifted from #161: `xcommon.py` 210 diff lines, `qwen36moe.py` 660;
+  the bf16 `xm` was one such break, fixed), or in a tensor not yet host-checked (alpha / beta, ssm_out, the head).
+- Next: `--layers 1 --dump-act all:` against llama.cpp's layer-0 tensors (`cmp.py` offsets: xn 0, qkv 12288,
+  z 53248, out 212992, res 233472, xm 253952, h 266240) to find the first stage that diverges.

@@ -1731,7 +1731,7 @@ uint64_t op_bytes(const PackOp& op, size_t chunk_bytes) {
     if (op.op == "bfp16_gemm") return op.n_total * op.ksplit * op.in_dim / 8 * BFP16_BLOCK_BYTES;
     if (op.op == "gp_bfp16") return op.n_total * op.in_dim / 8 * BFP16_BLOCK_BYTES;
     if (op.op == "gp_mx4") return op.experts * op.expert_bytes;
-    if (op.op == "q35_t2") return op.nch * op.chunk_bytes;
+    if (op.op == "q35_t2" || op.op == "t2_perm") return op.nch * op.chunk_bytes;
     return op.op == "bf16_gemm" || op.op == "q35_bf16" ? op.nch * 2 * 8192 : op.nch * chunk_bytes;
 }
 

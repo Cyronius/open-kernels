@@ -1157,7 +1157,8 @@ of 16384 B. Decode step minimum 155.8 -> 154.4 ms (same-window A/B, 3 rounds). H
 ### OPEN-QUANT-T2: ternary projections stream as 2-bit codes
 **Applies to:** openflowlm-next (`open_kernels/designs/gemv_q4/gemv_t2.h`, `recipes/qwen36moe.py`,
 `recipes/qwen35.py`, `recipes/catalogue.py`, `designs/layer_x/xcommon.py`, `gen_kernels.py`,
-`src/open_qwen36/pools.cpp`, `manifest.cpp`, `open_kernels/t2_pack.py`)
+`src/open_qwen36/pools.cpp`, `manifest.cpp`, `open_kernels/t2_pack.py`; open-kernels `src/open_qwen36/pools.cpp` `q35_t2` / `t2_chunk`,
+`manifest.cpp` `rb_win`)
 **Verification:** test (recipe geometry, pack plan, packing against PrismML's decode) and manual
 (the kernel and the whole model on the NPU)
 **Tests:** `tests/test_ternary_hadamard.py`, `src/open_qwen36/pools_test.cpp` (`t2_stride_tests`, `t2_head_tests`)
@@ -1343,15 +1344,31 @@ same toolchain, have byte-identical insts.bin and xclbins that differ only in th
   tokens, the GEMM stage 3.78-3.86 -> 3.39-3.44 s, the host's transform-and-tile stage 434-440 ->
   493-503 ms; decode unchanged at 177 ms/token.
 
-### OPEN-CONVERT-PRISM-TERNARY: q4nx-build converts PrismML's ternary GGUF
-**Applies to:** openflowlm-next (`utilities/q4nx-build/q4nx/prism.py`, `models/qwen35.py`,
-`safetensors_stream.py`)
-**Verification:** test (the head's bands and the output_norm fold) and manual (the converter's
-validation against the GGUF reference)
-**Tests:** `tests/test_ternary_hadamard.py`
+### OPEN-CONVERT-PRISM-TERNARY: the engine reads PrismML's ternary GGUF
+**Applies to:** open-kernels (`src/gguf/gguf_file.cpp` `prism_setup` / `embed_row`, `src/open_qwen36/pools.cpp`
+`q35_t2`, `open_kernels/recipes/load.py` `prism_gguf_config`, `recipes/qwen35.py` `gguf_view`); historically
+openflowlm-next (`utilities/q4nx-build/q4nx/prism.py`, `models/qwen35.py`, `safetensors_stream.py`)
+**Verification:** test (PQ2_0 to t2 chunks, the sign folds and the un-rotated embedding) and manual (greedy
+tokens against PrismML llama.cpp on the same GGUF)
+**Tests:** `src/open_qwen36/gguf_pack_test.cpp` (`q35_t2 PQ2_0 ...`, `PrismML sign folds ...`); historically
+`tests/test_ternary_hadamard.py` in openflowlm-next
 
-q4nx-build shall read a `qwen35` GGUF carrying `prism.hadamard.*` metadata and PQ2_0 (type 142)
-tensors, and write an exact-ternary q4_1 container:
+**Since 2026-12-06 q4nx is retired for this family.** A model directory holding PrismML's `model.gguf`
+(`qwen35`, `prism.hadamard.*`, PQ2_0 projections) and no `model.q4nx` loads the GGUF directly:
+- The recipe reads the GGUF header (`prism_gguf_config`) and derives `prism_hadamard` itself: the
+  attention-output-width signs become `og_signs`, `lm_head` is `"rotated"`, the embedding `"unrotated"`.
+- `GgufFile::prism_setup()` applies the rules below at read time: the hidden signs scale
+  `attn_norm` / `post_attention_norm` / `output_norm` and alpha / beta's columns, the ffn signs flip
+  `ffn_up`'s rows (code to 2 - code), and the PQ2_0 embedding row comes back as s_hidden * H(row) / 32
+  per 1024 block.
+- The GGUF view packs every projection and the head with `q35_t2`: the exact q4_1 chunk of the codes
+  (`q = code`, `d = s`, `m = -s`), then its 2176 B t2 chunk (OPEN-QUANT-T2). A non-ternary chunk is refused.
+- `ssm_out`'s columns keep their grouped value-head order (`gdn_v_grouped`).
+- Until the engine carries the t2 GEMM (OPEN-GEMM-T2) and the verify image's `stateslot` patch, the view
+  drops `gemm_block` and the export runs with `OPEN_LAYER_VERIFY=0`: decode and step prefill only.
+
+The rules, as the retired q4nx-build wrote them into its container (a `qwen35` GGUF carrying
+`prism.hadamard.*` metadata and PQ2_0 (type 142) tensors into an exact-ternary q4_1 container):
 - **Projections:** each one is written as q4_1 with `q = code`, `d = s`, `m = -s` (ssm_out
   included, at q4_1 rather than q8).
 - **Sign folds:** the 5120-wide signs fold into `attn_norm` / `post_attention_norm` / `output_norm`

@@ -35,6 +35,7 @@ of this repo. Both trees use the same paths, so a sync is a plain diff of these 
 | 2026-11-18 | PR #237 GPT-OSS 20B (draft): its Strix Point result (OPEN-PREFILL-GPTOSS) and the Windows `small` -> `is_small` rename. Its kernel side was already here; the in-tree engine takes the GPT-OSS runtime from `gptoss-runtime.patch` + `gptoss-prefill-runtime.patch` (`engine-changes.json` `gptoss-runtime`) | `ca1196cafdb98aea881931c6bd64ed7ad623bb7b` |
 | 2026-11-22 | Main through #234 (#228, #230, #231, #232, #234, #239), Phase 1 padded-tail fix, Phase 2 Python tools and recipes, Phase 3 native engine and ViT GGUF reader | `d7c145f55028c34321ccc78a4db35c026f2bc4dc` |
 | 2026-11-22 | #245 onboarding and operation gates, including the bias fixture and GGUF block-route guard | `8410c965315c6f38754c8adea446cd989faa3b53` |
+| 2026-12-06 | `feat/qwen35-27b` #161 engine half for Ternary Bonsai 2, ported by hand onto the GGUF route: the t2 chunk (`t2_chunk`, as the new `q35_t2` pack op), `rb_win` on attnpos kernels; q4nx-build's PrismML rules (`prism.py`) re-implemented in `GgufFile::prism_setup`. Not taken: the q4_1 container reading, `block_host`'s t2 GEMM, the verify image's `stateslot` patch | `28e09691` |
 
 ## Not pulled in yet
 

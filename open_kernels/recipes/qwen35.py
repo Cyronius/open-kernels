@@ -491,7 +491,8 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
                                              "tail": [{"op": "run", "kernel": f"vlm{n}",
                                                        "args": ["lmpool", "vxres", "normw", "vlogits", "vlmact", "ptab"]}]}
                                     for n in range(2, w)}}
-    r = gemm_route(spec)
+    # PrismML GGUF: no t2 block route in the engine yet (OPEN-GEMM-T2), so its kernels are neither listed nor built
+    r = None if spec.hadamard and os.environ.get("QWEN35_PRISM_BLOCK") != "1" else gemm_route(spec)
     if r:
         for k in ("contexts", "kernels", "globals"):
             out[k].update(r[k])
