@@ -105,3 +105,10 @@ they are moved.
   still has a bug. Next: compare the drafter's logits with OFLM's reference for one cycle. Check the tap
   layer offset (5/19/33/47/61 against llama.cpp's 6/20/...), the fc input order, and whether the target's `lm` kernel and
   `gemv_t2n` apply the same rotation to the head input.
+- Acceptance A/B, 20:39 (code prompt, 64 tokens; baseline 1.24 tokens a cycle). The three cheap suspects are ruled out:
+  - taps at llama.cpp's ids 6/20/34/48/62 with no -1 shift: 1.29, within noise of the baseline. The shift is kept.
+  - taps concatenated in reverse order into fc: 1.07.
+  - no target-sign fold on the head input (out_norm only): 1.00. The fold stays.
+  All runs gave SPEC IDENTICAL. Next suspects: the drafter's own GEMV weights (pack checked only on attn_k /
+  conv_proj, not fc / kv / qkv on the NPU with real weights), the conv2 / mask-token path, and the
+  selector lattice. Diff one drafter pass against OFLM's or the training repo's reference logits for the same taps.
