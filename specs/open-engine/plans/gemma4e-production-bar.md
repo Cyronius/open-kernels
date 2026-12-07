@@ -374,6 +374,48 @@ Open:
   16 rows of slack; a snapshot restore that moves `pos` back leaves no stale record inside the window (only rows
   past `pos`, which the scorer masks).
 
+### 8-bit cache follow-up: prefill, quality, block split, long needles (2026-12-07, branch `gemma4e-kvbfp-impl`)
+
+**Prefill past 4,096 on the NPU again.** The block route keeps a bf16 copy of each 8-bit global cache while a
+prompt runs, rounded to the values the cache holds, and runs `fa_wide` over it; the copy is freed when the
+prompt's last block is in (`core.cpp`, `kv_shadow_`). E2B 32K prefill 285 -> 128 s (the bf16-cache set: 125 s),
+E2B 8K 33.3 -> 29.5 s, E4B 8K 53.1 -> 51.7 s. Prefill logits against the bf16-cache set at 32K: cosine
+0.9963-0.9998 (the host path was 0.9937-0.9990). A first version did not flush the rows it copied when the copy
+grew: 8K prefill logits changed from run to run (cosine 0.94). Fixed in de5dab6; two runs now match bit for bit.
+The copy costs memory during a prompt only: the E4B 131K serve peaked at 23.3 GB RSS.
+
+**Quality** (`--logit-stats`, the second half of 2K / 8K / 32K windows of one essay file, 1,023 / 4,095 /
+16,383 scored positions; llama.cpp `llama-perplexity --device none` on the same tokens for reference):
+
+| model | window | llama.cpp PPL | bf16 cache PPL | 8-bit cache PPL | top-1 agree | top-8 KL |
+|---|---|---|---|---|---|---|
+| E2B | 2K | 29.79 | 29.72 | 29.84 | 98.2 % | 0.0004 |
+| E2B | 8K | 32.74 | 32.72 | 32.84 | 97.3 % | 0.0014 |
+| E2B | 32K | 28.64 | 28.88 | 28.96 | 97.7 % | 0.0012 |
+| E4B | 2K | 20.67 | 20.54 | 20.51 | 99.1 % | 0.0005 |
+| E4B | 8K | 21.83 | 21.60 | 21.57 | 97.7 % | 0.0014 |
+| E4B | 32K | 16.75 | 16.69 | 16.68 | 98.1 % | 0.0011 |
+
+The 8-bit cache costs E2B about 0.3-0.4 % perplexity and E4B nothing measurable; top-1 agreement with the bf16
+cache is 97-99 %.
+
+**Block split of the E2B walk (`G4E_KVB_SPLIT=1`, off by default).** Each of a global kind's four cores scores
+all eight heads on every fourth block; the partial states merge core to core and core 0 writes every head.
+It built (program memory 15.4 of 16 KB) and gives the same tokens on the short prompt and at 32K, but decode
+did not move: 60.0 ms at 32K, the same as the head split, on a measured run (NOISY: a browser). The walk is
+bound by its window stream, one MM2S channel at about 12 GB/s (34 MB a layer at 32K in about 2.8 ms), not by the
+cores. gx.py has no free MM2S channel: 8 weight streams, `lni`, `x`, four `ain` and the two global window
+streams use all 16. A second stream a global kind needs a channel freed: the own and shared global kinds on
+one slot (the shared kind's `ain` and cores go free), packet-switched flows, or `x` riding the weight streams.
+Each is a gx.py restructure. E2B stays at **1.76x** the floor at 32K; E4B at 1.48x. (Both ratios use the
+bf16-cache floor; against the 8-bit cache's own bytes the 32K floor would be lower.)
+
+**Needles** (`phlegm serve --prefill-route auto`, `context_recall.py`, Gemma 4 template, seed 1):
+- E2B 32K on `open_kernels_q40bfp`: exact ("silver,green,violet", 32,736 prompt tokens), 136 s (was 310.6 s on
+  the host-attention prefill); `needle-E2B-32768.json` sha256 of the request f776e77deec16724.
+- E4B 131K on `open_kernels_q40bfp`: exact (131,040 prompt tokens), 959 s, bridge peak RSS 23.3 GB; request
+  sha256 341a377ad98d7463.
+
 ## Spec impact
 
 New requirements (names provisional):
