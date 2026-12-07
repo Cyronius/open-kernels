@@ -146,3 +146,27 @@ rows were wrong.
 
 llama.cpp CPU oracle on its own code prompt: 2.88 (n-max 3, so not directly comparable to the port's 7-token drafts).
 Speed is still below plain decode only because drafts are checked by serial steps; the next item is the verify image.
+### 20:10 update
+
+The mismatch was `pack_norm` copying a GGUF norm's raw bytes, which skipped the hidden-sign fold (the layer-0
+dump showed the norm output as the absolute value of llama.cpp's). Fixed in `87a1736`. Now, CLI greedy on the NPU,
+`--max-ctx 4096`, against PrismML llama.cpp CPU (`--device none`, same GGUF):
+- Bonsai 2, "The capital of France is": 32/32 tokens equal (" Paris.\nThe capital of Germany is Berlin. ...").
+- Bonsai 2, "Write a Python function that returns the nth Fibonacci number.": 32/32 equal (`<think>` ...).
+- Bonsai 2.5, "The capital of France is": " Paris." then `<|im_end|>`, as llama.cpp (which stops there).
+- Decode 4.6-6.8 tok/s (148-216 ms a step) on a busy machine; llama.cpp CPU here: 3.35 tok/s decode.
+
+### Phlegm (open, 20:30)
+
+- chat_template.jinja written beside both models from the GGUF's tokenizer.chat_template.
+- Bridge built with Phlegm's own benchmarks/reference/build.py --reference-root ~/code/open-kernels-bonsai (/usr/bin/c++; the conda compiler fails to link libuuid) at ~/models/Ternary-Bonsai-2-27B-NPU2/bridge2.
+- phlegm run refuses it ("engine_tree_sha256 differs from this Phlegm build"): Phlegm itself must be rebuilt against this engine tree, from the worktree ~/code/phlegm-bonsai (detached at phlegm HEAD, open-kernels symlinked to this worktree) with its own CARGO_TARGET_DIR and the phlegm-cli/npu feature. Not done: the shared build slot was held past 20:45.
+
+### 20:55 update: Phlegm
+
+Phlegm built from `~/code/phlegm-bonsai` (its `open-kernels` is this tree), sequential prefill, context 4096:
+- `phlegm run`: Bonsai 2 and Bonsai 2.5 both answer "The capital of France is Paris."
+- `phlegm serve` on Bonsai 2.5: reasoning split into `reasoning_content` (17 x 23 = 391), a `get_weather {"city":"Paris"}`
+  tool call and a correct answer from the tool result. Captures: `~/models/Ternary-Bonsai-2-27B-NPU2/serve-2.5/`.
+- Open: t2 block prefill, the verify image (needed by lookup, MTP and DFlash 2), the DFlash 2 acceptance bug
+  (about 1.25 tokens a cycle, see the bonsai-dflash2 branch), benches, long context.
