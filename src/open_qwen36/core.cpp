@@ -3239,10 +3239,17 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
     //
     // Deepstack (Qwen3-VL) reads xres back between layers, which needs the layer's last
     // dispatch to have landed; the pipeline is off for that path rather than special-cased.
-    // taps read xres back after their layers, so they take the serial path (OPEN-DECODE-TAPS)
     const bool taps = tap_ring_.on();
     if (taps) tap_ring_.begin(pos_, 1);
-    const bool pipe = submit_ahead_ > 0 && !layer_nan_ && !deepstack && !layer_dump_ && !taps;
+    const bool pipe = submit_ahead_ > 0 && !layer_nan_ && !deepstack && !layer_dump_;
+    // a tap layer whose last dispatch is still in flight; its residual is copied once it lands
+    int tap_pending = -1;
+    auto tap_flush = [&] {
+        if (tap_pending < 0) return;
+        read_back(xres, w_->hidden * 4, 0);
+        tap_ring_.put(static_cast<size_t>(tap_index_[tap_pending]), pos_, xres.map<const float*>());
+        tap_pending = -1;
+    };
     // OFLM_OPEN_PROFILE: one row per layer of this token, for at most OFLM_OPEN_PROFILE_STEPS
     // steps. A prompt is stepped and a decode loop is stepped, and the second is thousands of
     // records long, so the budget is what keeps a profile of a request's first tokens small
@@ -3265,6 +3272,7 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
                 timing_.part1_ms += blocked;
                 timing_.dispatch_ms += elapsed;
             }
+            tap_flush();
             if (lost_layer_ >= 0) redo_layer(lost_layer_, true);
             if (recover_lost_) snapshot_xres(l);
             int nrun = 0;
@@ -3308,6 +3316,7 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
             timing_.part1_ms += blocked;
             timing_.dispatch_ms += elapsed;
             if (lost_layer_ >= 0) redo_layer(lost_layer_, true);
+            tap_flush();
         }
         if (!head.active()) {
             if (recover_lost_) snapshot_xres(l);
@@ -3377,8 +3386,12 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
                 tail_in = Inflight{};
             }
         }
-        // (3) and the next layer's first dispatch, queued behind it
-        if (l + 1 < nl_) {
+        if (taps && tap_on(l)) {
+            tap_pending = l;
+            if (!tail_in.active()) tap_flush();
+        }
+        // (3) and the next layer's first dispatch, queued behind it (not past a tap: it would overwrite xres)
+        if (l + 1 < nl_ && tap_pending < 0) {
             const std::vector<Step>& next = types_[l + 1]->program;
             const bool next_ok = !next.empty() && next.front().op == "run" && next.back().op == "run";
             if (next_ok && (!tail_in.active() || submit_ahead_ >= 2 ||
@@ -3397,7 +3410,7 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
     // The tail's norm reads the same xres, from its own hardware context, so only level 2
     // queues it behind the last layer.
     Inflight tail0;
-    if (want_logits && submit_ahead_ >= 2 && tail_in.active() && !w_->tail.empty() &&
+    if (want_logits && tap_pending < 0 && submit_ahead_ >= 2 && tail_in.active() && !w_->tail.empty() &&
         w_->tail.front().op == "run") {
         tail0 = start_run(kerns_.at(w_->tail.front().kernel), w_->tail.front().args, 0);
         timing_.dispatch_ms += tail0.submit_ms;
@@ -3407,6 +3420,7 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
         timing_.part1_ms += blocked;
         timing_.dispatch_ms += elapsed;
     }
+    tap_flush();
     // the last layer's row, now that everything it dispatched has completed
     if (profile_pending_ >= 0) {
         profile_layer(types_[profile_pending_]->name.c_str(), profile_pending_);
