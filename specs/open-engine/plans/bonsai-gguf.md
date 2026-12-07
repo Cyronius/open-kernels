@@ -244,5 +244,13 @@ attention-output signs, the GEMM weights are `pack` buffers of `q35_t2` ops (a s
 - Stage-major for the t2 route (next commit): `gemm_phase` tiles x rotated and hands token rows to the staged
   stages. Same 24 greedy tokens at 300 / 2,100 / 8,000; prefill 2,100 tokens 12.1 s (174 tok/s, 1.40x the
   block-major 16.9 s), 8,000 tokens 49.3 s (162 tok/s, against 67.9 s).
+- `phlegm bench --development` again after stage-major (Phlegm rebuilt on fea0e06), `--prefill-route auto`
+  (layer-major, the route `phlegm run` / `serve` pick), speculative off, 64 output tokens, one run, busy machine:
+  Bonsai 2 prefill 179 / 189 / 191 / 182 tok/s, decode 6.54 / 6.34 / 5.98 / 5.45 tok/s at 512 / 1,024 / 2,048 / 4,096;
+  Bonsai 2.5 178 / 190 / 188 / 178 and 6.54 / 6.34 / 6.03 / 5.46. (The first bench above used `--prefill-route
+  block`, the per-256-token `step_gemm_block` route.) Results: `~/models/Ternary-Bonsai-{2,2.5}-27B-NPU2/bench-*-layer-major.json`.
+- DFlash 2 on the block route, `phlegm run`, 128 greedy tokens, decode from wall(128) - wall(1): code 150 -> 90
+  ms/token (1.67x) on Bonsai 2 and 150 -> 87 (1.72x) on 2.5, 3.1-3.3 tokens a cycle; chat 114 -> 99 and 109 -> 99
+  (the answers end at 93-97 tokens, so these understate the per-token cost of both).
 - Left: in-place strided reads (OFLM's #201 numbers say about 14% more), the
   attention products past 4,096, the duplicate weight copy.
