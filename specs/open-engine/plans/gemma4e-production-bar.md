@@ -45,6 +45,28 @@ Not on OFLM #240's target list yet. Adding it there is an OFLM decision.
 - Text `use_bidirectional_attention` is null for E2B / E4B, so the decoder mask stays causal over media
   tokens. Confirm in `modeling_gemma4.py`, with the per-layer input that media positions take.
 
+## Production bar (2026-12-06, Linux Strix Halo, development build)
+
+Machine: Ryzen AI MAX+ 395 (Strix Halo), Linux 7.2.15-4-omarchy, in-tree `amdxdna`, mlir-aie 1.4.2, Peano
+21.0.0.2026080301. Engine: this branch (`gemma4e-production-bar`, #238 imported onto `origin/main` 22bf861).
+Phlegm: `origin/main` 9dee5e6 with this branch as its `open-kernels`, release build, in-tree bridge (no
+`bridges/index.json` entry: `gemma4e` is not the 26B's `gemma4`). Weights: Google's QAT Q4_0 GGUFs
+(`gemma-4-E{4,2}B_q4_0-it.gguf`). Kernel sets exported here at `--max-ctx 131072`:
+`~/models/gemma-4-E{4,2}B-it-NPU2/open_kernels`. The machine was shared (other sessions building and using
+the GPU) and runs were single, not `arbiter run --measure`.
+
+| Gate | E4B | E2B | Open |
+|---|---|---|---|
+| Block prefill | 256-token block route, block-major schedule; attention on the host up to 4,096 tokens, `fa_wide` on the NPU past it | same | NPU block attention below 4,096 tokens |
+| Greedy parity | 32 of 32 greedy ids equal llama.cpp CPU (same GGUF, `--device none`) on a 27-token code prompt; "The capital of France is Paris." on the chat prompt | 32 of 32 on the same prompt | -- |
+| Near optimal | Decode 101 ms a token (CLI, 9.9 tok/s): layers 74-87 ms for 2.22 GB of Q4_0 blocks (about 28 GB/s), Q8 head 14-15 ms for about 0.71 GB (about 49 GB/s), host embedding and per-layer inputs 3-5 ms. Prefill about 105 tok/s | Decode 65-70 ms (15.4 tok/s): layers 48 ms for 1.05 GB (about 22 GB/s), head 13 ms. Prefill 160-185 tok/s | The layer image streams at about 28 / 22 GB/s while the head kernel reaches 49 GB/s on the same machine: about 1.7x left in the layer image (per-layer dispatch, the per-layer-input stage). Not profiled further today |
+| Real context | 32K needle at 50% depth through `phlegm serve --max-ctx 40960`: `ZIRCON-4729` exact from 31,711 prompt tokens, 360 s for the request (`fa_wide` past 4,096) | not run | 131,072 (the model's context): not run today |
+| All on NPU | Text decode on the NPU except the token and per-layer embedding lookups (3-5 ms a token). Prefill attention up to 4,096 tokens on the host | same | vision, video and audio towers: no NPU tower exists; left out |
+| Drafter | Prompt lookup through `phlegm run --speculative lookup`: output identical to `off`, and slower (19.9 s against 17.4 s wall on a copy prompt), because the set has no L-row verify pass: Phlegm verifies a non-recurrent model's drafts as plain decode steps | same route | An L-row pass for `gx.py` (OPEN-DECODE-ROWS) is what would make lookup pay |
+| Quantized GGUF | Google QAT Q4_0 (the engine's native Q4_0 law, QAT-trained for it); Unsloth comparison not measured today | same | KL against Unsloth Q4_0 / BF16 |
+| Phlegm run / serve | `run` answers; `serve`: plain, reasoning split into `reasoning_content`, a tool call and the tool-result round trip, streaming | same four checks pass | thinking defaults on in the template, so short `max_tokens` replies end inside reasoning |
+| Bench (`phlegm bench --development`, 1 warmup + 1 run, 64 output tokens) | prefill 109 / 100 / 106 / 106 tok/s, decode 8.8 / 8.3 / 8.3 / 7.7 tok/s at 512 / 1K / 2K / 4K | prefill 164 / 185 / 173 / 161, decode 15.0 / 16.3 / 13.8 / 11.2 | full 3-run bench on a quiet machine |
+
 ## Spec impact
 
 New requirements (names provisional):
