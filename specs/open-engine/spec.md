@@ -1294,6 +1294,9 @@ same toolchain, have byte-identical insts.bin and xclbins that differ only in th
   GQP_XBFP=1, GQP_IDQ=1` and `_t2kyxi` build directories, its `gemm_block`s carry `y_tn: true`, `x_tile_k: 128`
   and `x_bfp: true`, and its `gemm_x_k{K}` globals hold K x T x 9 / 8 bytes. A q4_1 spec's GEMM
   builds carry exactly `GQP_N, GQP_K, GQP_T`, with no `y_tn` and the default 64-k tiles.
+- With `QWEN35_GGUF_FLASH=1` (and `QWEN35_GGUF_FLASH_MAX_CTX`), a PrismML t2 set's GGUF view also carries
+  `attn_fa` (`attn_fa256`, every tier to the max) next to `attn_block`, so a window past 4,096 rows stays
+  on the NPU; `QWEN35_PRISM_BLOCK=0` still drops the route (`tests/test_verify_image.py`).
 - A t2 route's GEMM weights are `from: pack` runs of `t2_perm` ops at their `chunk_bytes` stride
   (the engine accepts `t2_perm` in a packed weight, one op kind per weight, and sizes it by that
   stride).

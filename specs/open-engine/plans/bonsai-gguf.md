@@ -254,3 +254,43 @@ attention-output signs, the GEMM weights are `pack` buffers of `q35_t2` ops (a s
   (the answers end at 93-97 tokens, so these understate the per-token cost of both).
 - Left: in-place strided reads (OFLM's #201 numbers say about 14% more), the
   attention products past 4,096, the duplicate weight copy.
+
+### 2026-12-07 update: attention past 4,096 on the NPU, context to 262,144, decode profile
+
+Branch `bonsai-long-ctx`. Kernel set `~/models/Ternary-Bonsai-2-27B-NPU2/kernels-long` (Bonsai 2.5 uses it as is):
+the `kernels-block` recipe plus `QWEN35_GGUF_FLASH=1 QWEN35_GGUF_FLASH_MAX_CTX=262144`, `--max-ctx 262144`.
+`gguf_flash_view` now accepts a PrismML t2 spec (q, k and v leave the GEMM un-rotated, so `attn_fa256` reads the
+cache as for any Qwen3.5), so the full-attention `gemm_block` carries `attn_fa` (27 streams, 256 .. 4,096 every
+256, then 8K .. 262,144; AF_HEADS 24, AF_KV_HEADS 4; fullest core 11,696 of 16,384 B). No engine change: the
+t2 route's layer-major / stage-major stages already pick `attn_fa256` when a tier fits.
+
+- Before: past 4,096 rows the block attention ran `attention_npu`'s chunked loop (the products on the NPU,
+  the softmax, rescale and merge on the host): 5.8 s of host attention in an 8,000-token prefill.
+- Gate, CLI, 24 greedy tokens after a block prefill: identical to the `kernels-block` run at 2,100 and 8,000 tokens.
+- Host stages now (CLI, busy machine): 8,000 tokens 52.9 s, attention host part 0.86 s (Q packing and the output
+  gate); 32,000 tokens 197.5 s (162 tok/s), attention host part 2.3 s. The rest of the host time is the DeltaNet
+  recurrence (conv 17.4 s and delta rule 14.1 s at 32K), as on every Qwen3.5 set; it is not attention.
+- `phlegm bench --development` (Phlegm `bonsai-dflash2-phlegm` 3e711bb, which carries qwen35's 262,144 bridge cap,
+  open-kernels this branch, `--prefill-route auto`, speculative off, 64 output tokens, one run, busy machine):
+  Bonsai 2 prefill 185 / 198 / 205 / 204 tok/s, decode 6.55 / 6.35 / 5.99 / 5.46 tok/s at 512 / 1,024 / 2,048 /
+  4,096 (was 179 / 189 / 191 / 182: `attn_fa256` also replaces the products below 4,096). Bonsai 2.5: 185 / 156 /
+  140 / 199 and 6.55 / 6.21 / 5.78 / 5.46 (the 1K / 2K runs were noisy). Results:
+  `~/models/Ternary-Bonsai-{2,2.5}-27B-NPU2/bench-*-fa256.json`. Phlegm bench measures 512 .. 4,096 only; the CLI
+  points above are the longer ones.
+- Recall, Bonsai 2.5, `phlegm serve --timeout 5400`, `context_recall.py` (three keys at 10 / 50 / 90 %):
+  32,736 prompt tokens exact in 205 s (413 s on `kernels-block`); 130,528 exact in 1,387 s; 261,600 (the model's
+  262,144 context, `--max-ctx 262144`) exact in 4,322 s. Results: `~/models/Ternary-Bonsai-2.5-27B-NPU2/needle-2.5-*.json`.
+
+**Decode against the floor** (CLI `--bench-decode 4 --bench-step 10`, submit-ahead median, busy machine):
+
+| position | step | dispatches | streamed | floor at 52 GB/s | ratio |
+|---|---|---|---|---|---|
+| 2 | 148.1 ms | 152.4 ms (48 lx 2.33 ms, 16 ax 1.98 ms, head 6.04 ms) | 6,905 MB | 133 ms | 1.11x |
+| 32,000 | 420.2 ms | 426.7 ms (ax 19.0 ms a call) | 8,904 MB | 171 ms | 2.45x |
+
+The `lx` calls stream at 44 GB/s and the head at 52 GB/s, so short-context decode sits at the stream rate.
+At depth the 16 `ax` calls are the gap: 220 MB a call (125 MB of window) at 11.3 GB/s. qwen35-decode-floor
+(809d854, f04f260) closed the same gap on the 4B / 9B with per-core windows on 8 attention cores and the G5
+scorer, but its 8-core image asserts 16 query heads (two a core); Bonsai has 24 (six a kv head), and that
+branch found the 4-core sliced window alone compute-bound. Porting it to 24 heads (three a core on 8 cores) is
+the open decode item; no cheap win was left on the short-context step.

@@ -583,8 +583,10 @@ def gguf_block_view(spec: ModelSpec) -> bool:
 
 
 def gguf_flash_view(spec: ModelSpec) -> bool:
-    return (os.environ.get("QWEN35_GGUF_FLASH") == "1" and not spec.hadamard and spec.num_kv_heads in (2, 4)
-            and (gguf_block_view(spec) or Q8_ROLES <= spec.q8_roles))
+    # PrismML t2: q, k and v leave the GEMM un-rotated, so attn_fa256 reads the cache as for any Qwen3.5
+    prism = spec.hadamard and M.is_t2(spec) and os.environ.get("QWEN35_PRISM_BLOCK") != "0"
+    return (os.environ.get("QWEN35_GGUF_FLASH") == "1" and (prism or not spec.hadamard) and spec.num_kv_heads in (2, 4)
+            and (prism or gguf_block_view(spec) or Q8_ROLES <= spec.q8_roles))
 
 
 def gguf_bf16_view(spec: ModelSpec) -> bool:
