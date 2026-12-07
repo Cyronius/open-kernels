@@ -56,6 +56,7 @@ through the other's.
   (2, 4)       glue              linear only; MOVED from lx.py's Tile(2, 3), which is attention
                                  core 0; rows 4 and 5 are empty in both designs
   (2..7, 3)    attention         full only; parked on `ain` through a linear layer
+  (2..7, 5)    attention 6..11   full only, 12 cores of 2 heads (OG12, the Bonsai default; DUX_ACORES=6: none)
   (7, 4)       h prep            both types (HPREP, t2 only): the down projection's second K piece
                                  through H/32; parked on `hpi` through the tail
 
@@ -67,6 +68,10 @@ draining its own og element). So attention cores 1..5's og elements are JOINED i
 one element (`ogj`, one 10 KB drain to act[AA_OG + one core's og]); core 0 keeps `aout` for the
 new cache row and its own og exactly as in ax.py. A join needs one element from every input per
 joined element -- each attention core emits exactly N_OG = 1 og element per layer.
+With 12 attention cores (OG12) each og is half an element, which would not match aout's element, so
+all 12 go through two joins (cores 0..5 in Tile(3, 1) to `ogj` on (3, 0), 6..11 in Tile(5, 1) to `ogj1`
+on (6, 0)) and aout carries only the cache row. With KVSL the fills are all 16 (pin rides `side`, the
+two window streams take (4, 0) and (6, 0)), so a third or fourth window stream needs a fill traded away.
 
 Args are the attention layer's six (pool, xres, consts, state, act, ptab) for both parts -- one
 image, one kernel signature. The linear stream never touches ptab; `state` is the DeltaNet state

@@ -504,3 +504,86 @@ Verdict: numerical drift at a near-tie; no fix needed. The parity gates that mat
 speculation off on every kernel set, and block equals sequential prefill at 300/2,100/8,000 tokens.
 Evidence: `/tmp/claude-1000/s/632198032703/scratchpad/div/chat.json`, `pd2/k1_2_p2_*.txt`, `pd2/k2_2_p2_off.txt`,
 `pd2/out_2_p2_off.txt`.
+
+### 2026-12-07: 12 attention cores of 2 heads in the decode image (kernel set `kernels-dec12`)
+
+Branch `bonsai-decode-12core`, cut `--no-track` from `bonsai-deltanet-npu` at 227a3f5. The change is
+decode-image-only (`dux.py`, recipe knobs, `vux.py` pinned to its old split); no engine change, so the
+manifest and `engine-changes.json` are untouched. Merge point: rebase onto `bonsai-deltanet-npu` (only
+`dux.py` / `vux.py` / `recipes/attnknobs.py` / `recipes/qwen35.py` / `recipes/qwen36moe.py` change here).
+
+What changed in `dux.py` (part 1, the full-attention layer):
+- `recipes/attnknobs.dux_acores`: 24 query heads over 12 cores (`NHL` 2) instead of 6 x 4. The new cores sit
+  on row 5 (`(2..7, 5)`), which was empty. `DUX_ACORES=6` at export gives the old split back.
+- og: with 2 heads a core is half an og element, which would not match `aout`'s 2 KB element. All 12 cores
+  now drain through two memtile joins: cores 0-5 in `Tile(3, 1)` to `ogj` on shim column 3, cores 6-11 in
+  `Tile(5, 1)` to `ogj1` on column 6 (column 6's spare drain). `aout` carries only the new cache row. Drains
+  go from 14 to 15 of 16; fills stay at 16 of 16.
+- Each kv-slice window stream (columns 4 and 6) now feeds 6 cores instead of 3. Each core reads 1 gate element.
+- Scorer: the joint-tree G5 block scorer (`ATTN_G5`, `ATTN_G5_JT`, `ATTN_KVH_MUL`, `ATTN_EXP32`) with bf16 q and
+  p (`ATTN_HI_ONLY=1`, `ATTN_EXPA=3`), as on Gemma 4 E's global layers. `DUX_G5=0` / `DUX_HI=0` drop them.
+  `ATTN_TREE` is now set only at 4 heads a core.
+- Every stream rebuilt (parts 0, 1 and 2 are one image); each build passes the linker's program-memory and L1
+  checks. The verify image `vux.py` keeps 6 x 4 (see below).
+
+Steps, `ax` a call at 32,001 (`--bench-decode 4 --bench-step 10`, same CLI):
+
+| attention | `ax` a call | step (submit-ahead median) |
+|---|---|---|
+| 6 x 4, tree scorer (`kernels-long3`) | 10.84 ms | 290.7 ms |
+| 12 x 2, plain block scorer | 11.87 ms | 307.2 ms |
+| 12 x 2, G5 joint tree, f32 q / p | 8.06 ms | 246.5 ms |
+| 12 x 2, G5 joint tree, bf16 q / p (`kernels-dec12`) | 6.80 ms | 226.7 ms |
+| 12 x 2, `ATTN_NULL=1` (streams only) | 6.67 ms | 224.0 ms |
+
+The plain block scorer gets slower on 12 cores: its exponential covers 8 lanes a row at 2 heads as at 4 (attn.h
+`kNL`), so halving the heads does not halve its work. The joint tree does. With bf16 q / p the walk is within
+2 % of the null build, so it is bound by its two window streams again (~10 GB/s each) and more cores would not help.
+
+**Decode against the floor** (`kernels-long3` and `kernels-dec12` interleaved in one session, busy machine;
+floor = bytes streamed at 52 GB/s):
+
+| position | `kernels-long3` | `kernels-dec12` | `ax` a call | streamed | floor | ratio (long3 -> dec12) |
+|---|---|---|---|---|---|---|
+| 2 | 148.6 ms | 148.2 ms | 2.03 -> 1.99 ms | 6,905 MB | 133 ms | 1.12x -> 1.11x |
+| 8,001 | 182.7 ms | 166.8 ms | 4.13 -> 3.13 ms | 7,404 MB | 142 ms | 1.29x -> 1.17x |
+| 32,001 | 290.7 ms | 226.6 ms | 10.81 -> 6.80 ms | 8,904 MB | 171 ms | 1.70x -> 1.33x |
+
+Target was 1.3x at 32K; this is 1.33x. What is left at 32K: 16 `ax` calls of 6.8 ms against ~4.2 ms at 52 GB/s
+(~42 ms a token), all in the window walk. Two ways down, neither built:
+1. More window bandwidth. The fills are 16 of 16, so a third and fourth stream need two fills traded away
+   (`hpi`, which costs `DUX_HPREP`'s FFN gain, and `gact` folded into `side`). The main cores' 8 weight fills
+   are idle during the walk, but the main cores have no program memory for attention kernels.
+2. Fewer window bytes: an 8-bit or bfp16 KV cache (the Gemma 4 E bfp16 cache port is the model). At bfp16 the
+   window is ~56 % of its bf16 bytes, so the walk would be ~3.8 ms a call.
+
+Gates (`kernels-dec12`; CLI `--gemm-block --max-tokens 24`, prompts `lc/p{2100,8000,32000}.ids`):
+- 24 greedy tokens after 2,100 / 8,000 / 32,000 prompt tokens: identical to `kernels-long3` at all three.
+- Decode logits against `kernels-long3` (24 positions each): cosine >= 0.999993 / 0.999997 / 0.999996, max
+  |diff| 0.048 / 0.032 / 0.041, argmax equal at all 72 positions, top-5 sets equal.
+
+The verify image (`vux.py`) needed a change too. It keeps 6 cores of 4 heads and its broadcast window (it walks one
+window for all its query rows), but its scorer must do the same arithmetic as decode, or DFlash 2 stops matching
+speculation off. With f32 verify against bf16 decode, `--verify-check 4` (chat prompt) found 14 of 18 rows different
+(max |d| 0.035), and `phlegm run` with DFlash 2 picked " Earth's" at the documented near-tie (Bonsai 2, chat prompt)
+while speculation off picked " atmosphere". So `vux.py` now takes `ATTN_HI_ONLY=1 ATTN_EXPA=3 ATTN_EXP32=1` whenever
+decode does (12 cores, `DUX_G5` and `DUX_HI` not 0). Result: VERIFY CHECK PASS, all 18 rows and post-commit steps
+bit-identical to `kernels-dec12` decode. The generated attention sources now carry a hash of the flags, so the object
+cache cannot reuse an object built with other flags.
+
+Phlegm (the `phlegm-bonsai` release binaries from 14:09 copied to `scratchpad/d12/bin`, sha256 4003f28c... and
+c18f2296...; this branch changes no engine code, so no new Phlegm build was needed):
+- DFlash 2 + verify, `phlegm run`, 128 greedy tokens, two prompts on Bonsai 2 and 2.5: output byte-identical to
+  speculation off on all four. Wall times 30.7 -> 23.1 s (code) and 25.3 -> 23.0 s (chat) on Bonsai 2. The code
+  prompt and Bonsai 2.5's chat prompt match `kernels-long3` byte for byte. Bonsai 2's chat prompt flips the near-tie
+  above back to " atmosphere", as `kernels-long` and `kernels-long2` do.
+- Recall, Bonsai 2.5, `phlegm serve --timeout 5400 --prefill-route auto --speculative off`, `context_recall.py`,
+  seed 1: 32,224 prompt tokens, all three keys exact, 197.7 s. Result:
+  `/tmp/claude-1000/s/632198032703/scratchpad/d12/needle12-2.5-32256.json`. (This run used the first `kernels-dec12`
+  export, whose decode image is the same; only its unused verify image was older.)
+- Not measured: DFlash 2 at 32K. The CLI's `--spec-dflash2` prefills one token at a time (~65 min at 32K), so it was
+  stopped. The verify image still walks the window on one broadcast stream at 6 x 4, so speculation at depth is
+  probably slower than plain decode. Bringing the two kv-slice streams and 12 cores to `vux.py` is the follow-up.
+
+Evidence: `/tmp/claude-1000/s/632198032703/scratchpad/d12/` (`p1*.log` to `p5.log`, `bdec-t-*.log`, `bdec-null12-32000.log`,
+`lg/` decode logits, `cmp.py`, `vcheck-*.log`, `v12_*.txt`, `export*.sh`).
