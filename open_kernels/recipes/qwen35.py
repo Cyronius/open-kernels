@@ -392,7 +392,7 @@ def probe_env() -> dict[str, str]:
     e = dict(_attn_probe_env())
     for k in ("OPEN_LAYER_ONE_CTX", "OPEN_LAYER_TAIL", "OPEN_LAYER_VERIFY", "QWEN35_GGUF_BLOCK", "QWEN35_GGUF_FLASH",
               "QWEN35_GGUF_FLASH_MAX_CTX", "QWEN35_GGUF_BF16", "QWEN35_GGUF_VERIFY", "QWEN35_GGUF_AX_BLOCK4",
-              "QWEN35_AX_KVSLICE", "QWEN35_AX_G5", "QWEN35_AX_ACORES8"):
+              "QWEN35_AX_KVSLICE", "QWEN35_AX_G5", "QWEN35_AX_ACORES8", "DUX_KVSLICE"):
         if os.environ.get(k) is not None:
             e[k] = os.environ[k]
     return e
@@ -449,7 +449,7 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
         out["contexts"].setdefault(full_ctx, f"{ax_set}/final.xclbin")
         out["kernels"]["ax"] = {"context": full_ctx, "insts": f"{ax_set}/insts.bin", "patch": "attnpos", "build": ax_set}
         A = recipe(spec).attn
-        if merged and A.RB > 1:
+        if merged and A.RB > 1 and not A.KVSLICE:
             # attn.h ATTN_BLOCK_WIN (dux.py): the host streams the window as whole blocks of RB
             # rows, padded past `pos`; a kernel and a driver that disagree deadlock the fifo
             out["kernels"]["ax"]["rb_win"] = A.RB

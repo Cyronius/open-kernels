@@ -83,3 +83,15 @@ def test_bonsai_t2_flash_view_carries_attn_fa256_to_native_context(monkeypatch):
     monkeypatch.setenv("QWEN35_PRISM_BLOCK", "0")
     m = manifest(_bonsai(), key="k", max_ctx=262144)
     assert "gemm_block" not in m["gguf"]["layer_types"]["full_attention"]
+
+
+# Traces: OPEN-ATTN-KVSLICE
+def test_bonsai_t2_decode_ax_streams_two_window_slices(monkeypatch):
+    monkeypatch.delenv("DUX_KVSLICE", raising=False)
+    m = manifest(_bonsai(), key="k")
+    assert m["kernels"]["ax"]["kvslice"] == 4 and "rb_win" not in m["kernels"]["ax"]
+    # the verify image keeps the broadcast window in whole blocks
+    assert m["kernels"]["vax"]["rb_win"] == 4 and "kvslice" not in m["kernels"]["vax"]
+    monkeypatch.setenv("DUX_KVSLICE", "0")
+    off = manifest(_bonsai(), key="k")
+    assert off["kernels"]["ax"]["rb_win"] == 4 and "kvslice" not in off["kernels"]["ax"]
