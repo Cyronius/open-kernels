@@ -141,17 +141,26 @@ def test_dense_qwen_gguf_block_ax_and_verifier_share_padding(monkeypatch, size):
         spec = replace(spec, quant=dict.fromkeys(Q35.Q8_ROLES, "q8"))
     monkeypatch.setenv("QWEN35_GGUF_BLOCK", "1")
     monkeypatch.setenv("QWEN35_GGUF_VERIFY", "1")
-    for name in ("QWEN35_GGUF_AX_BLOCK4", "ATTN_RB", "OPEN_LAYER_ONE_CTX"):
+    for name in ("QWEN35_GGUF_AX_BLOCK4", "ATTN_RB", "OPEN_LAYER_ONE_CTX", "QWEN35_AX_KVSLICE"):
         monkeypatch.delenv(name, raising=False)
     control = manifest(spec)["gguf"]
     monkeypatch.setenv("QWEN35_GGUF_AX_BLOCK4", "1")
     probe = manifest(spec)["gguf"]
     assert Q35.probe_env()["QWEN35_GGUF_AX_BLOCK4"] == "1"
+    # the 4B / 9B decode layer reads per-core windows (QWEN35_AX_KVSLICE_MEASURED); the verifier keeps the padded walk
+    sliced = size in ("4b", "9b")
     for name in ("ax", "dv_ax"):
         assert control["kernels"][name].get("rb") is None
-        assert probe["kernels"][name]["rb"] == 4
+        assert control["kernels"][name].get("kvslice") is None
+        if name == "ax" and sliced:
+            assert probe["kernels"][name].get("rb") is None
+            assert probe["kernels"][name]["kvslice"] == 4
+        else:
+            assert probe["kernels"][name]["rb"] == 4
         assert probe["kernels"][name]["patch"] == "attnpos"
     assert probe["layer_types"] == control["layer_types"]
+    monkeypatch.setenv("QWEN35_AX_KVSLICE", "0")
+    assert manifest(spec)["gguf"]["kernels"]["ax"]["rb"] == 4
 
 
 def cfg(name: str) -> dict:
