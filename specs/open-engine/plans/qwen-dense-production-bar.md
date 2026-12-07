@@ -2446,6 +2446,49 @@ prefill's activations rather than weights and KV is not broken down. The 4B's 71
 638 s mixes the piece split with a busier machine; a quiet A/B is not run. Evidence:
 `/tmp/claude-1000/s/632198032703/scratchpad/q35/needle-{q4b-prog,q9b}-*.json`, `peak-*.kb`.
 
+## Linux update, 2026-12-07: the verify set and the decode-at-depth set combined
+
+Branch `qwen35-combined` (open-kernels: `qwen35-verify-adaptive` + `qwen35-decode-floor` + `qwen35-longctx-9b`;
+Phlegm `qwen35-combined`: `qwen35-verify-adaptive` + `bridge-long-prompt`). Kernel sets
+`~/models/qwen35-npu/kernels-{4b,9b}-combined`: the 2+4-row verify set with the per-core-window, 8-core ax.
+Same machine and stack, shared machine, NPU power mode `default`.
+
+**Two fixes found while combining.**
+- The KVSLICE ax was not bit-identical to the broadcast route (max |dlogit| 0.32 after a 2,100-token
+  prefill), so its decode no longer matched the verify image: `--verify-check` failed on both models
+  (verify rows and the step after a commit differed by up to 0.07). The cause is the block grouping of the
+  last rows: the KVSLICE walk ran the tail element and the new row as two blocks, the broadcast walk (and
+  the verify image) as one, with the new row in the last slot. `ATTN_KVS_FUSE` (`QWEN35_AX_KVFUSE`, on)
+  groups them as the broadcast walk does (`attn_tailw_new`; with no tail the new row's block takes the same
+  layout). G5 and 8 cores never changed a bit; the grouping was the whole difference.
+- `f04f260` added the G5 scorer's shared-K flags only when `QWEN35_AX_ACORES8=0`, so a default 8-core build
+  had no G5: 161 ms at 32,512 instead of 134 ms on the 4B. The flags now default on with 8 cores. The
+  `qwen35-decode-floor` branch still has this bug; its committed `kernels-*-ax8` sets were built before it.
+
+**Gates (both models, combined sets).**
+- `--verify-check 8` at 2 and 4 rows: PASS, every row and the step after every commit bit-identical to serial decode.
+- 32 greedy tokens after 300- and 2,100-token block prefills: identical to the shipped broadcast set, every
+  logit bit-identical (min cos 1.000000, max |dlogit| 0).
+- Decode replay, ms a step (position 0 / 8,192 / 32,512): 4B 84.2 / 96.8 / 134.5; 9B 129.5 / 142.2 / 179.6,
+  the `ax8` numbers.
+- `phlegm run`, 128 greedy tokens, ms a token, off vs lookup (registry default), output identical on all
+  eight pairs:
+
+| prompt | 4B off | 4B lookup | 9B off | 9B lookup |
+|---|---|---|---|---|
+| code | 84 | 84 | 130 | 128 |
+| code copy | 85 | 59 | 131 | 91 |
+| chat | 84 | 84 | 129 | 129 |
+| copy text | 85 | 42 | 131 | 68 |
+
+- `phlegm serve` smoke, streamed, `reasoning_effort: none`: both models stream the copy and end with `[DONE]`.
+- Recall through `phlegm serve` at the default timeout (progress lines), lookup on: 9B 32,736 tokens exact in
+  192 s; 4B 130,528 tokens exact in 634 s.
+
+`~/models/qwen35-npu/{run,serve_smoke,serve_timing}.sh` default to the combined sets and the
+`~/code/phlegm-qwen35-v4` build (`KDIR`, `PHLEGM_TREE` override). Evidence:
+`/tmp/claude-1000/s/632198032703/scratchpad/qc/` and `.../qf/g/comb3`.
+
 ## Validation order
 
 1. Read each GGUF tensor inventory before exporting. Use the 0.6B as the first dense
