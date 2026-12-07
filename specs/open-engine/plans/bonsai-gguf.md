@@ -219,3 +219,27 @@ tokens the engine has run as the drafter's context, pads short drafts to the 4-r
 - The drafter's load prints a flood of `[XRT] WARNING: Reverting to host copy of buffers` lines (harmless, noisy).
 - Open: Phlegm's model registry entry and default (`speculative: auto` once the drafter ships in the model dir),
   serve-side speculation stats, the block prefill route (taps are recorded on the sequential route only, untested).
+
+### 23:40 update: the t2 block prefill route
+
+Commit 94ad0ca. The export keeps `gemm_route` for the PrismML GGUF (`QWEN35_PRISM_BLOCK=0` drops it): five t2 GEMM
+streams (`GQP_WFMT=t2`, `GQP_KT=128`, `GQP_YT=1`, `GQP_XBFP=1`, `GQP_IDQ=1`) and the `ag_*` attention products, kernel
+set `~/models/Ternary-Bonsai-2-27B-NPU2/kernels-block` (it carries the verify images too; Bonsai 2.5 uses it as is).
+Engine: #161's `hadamard_tile_x(_bfp)` / `split_rows` in `block_host`, `gemm_run` rotates x with `GgufFile`'s block and
+attention-output signs, the GEMM weights are `pack` buffers of `q35_t2` ops (a second copy of the projections, about
+7 GB), and the route runs block-major (the staged phases do not know the rotated, token-major GEMM).
+- Gate, greedy 24 tokens after the prompt, CLI: block == step prefill token for token at 300 and 2,100 tokens.
+  2,100 tokens prefill in 16.9 s against 314 s (18.5x). 8,000 tokens: 67.9 s (118 tok/s; past 4,096 the attention
+  runs on the host, 22.9 s of it).
+- `phlegm run` (auto route, kernels-block): identical text off vs dflash2; DFlash 2 after block prefill accepts 46 of
+  47 drafts on the code prompt (taps are recorded on the block route).
+- `phlegm bench --development` (Phlegm `bonsai-dflash2-phlegm` 8a499ad + this engine, Strix Halo, Linux, busy
+  machine, speculative off, 64 output tokens, one run): Bonsai 2 prefill 133 / 140 / 137 / 129 tok/s and decode
+  6.53 / 6.36 / 5.99 / 5.46 tok/s at 512 / 1,024 / 2,048 / 4,096.
+  Bonsai 2.5: prefill 118 / 139 / 136 / 131 tok/s, decode 6.39 / 6.36 / 6.02 / 5.39 tok/s. Results:
+  `~/models/Ternary-Bonsai-{2,2.5}-27B-NPU2/bench-*.json` (not checked in).
+- Long context: Bonsai 2.5, `phlegm serve` on the block route, `context_recall.py` (qwen-dense's probe, seed 1):
+  all three keys exact from 32,736 prompt tokens in 413 s (`~/models/Ternary-Bonsai-2.5-27B-NPU2/needle-2.5-32768.json`).
+  131k not run: the kernel set's context is 32,768, and past 4,096 the block attention runs on the host.
+- Left: stage-major for the t2 route and in-place strided reads (OFLM's #201 numbers say about 14% more), the
+  attention products past 4,096, the duplicate weight copy.
