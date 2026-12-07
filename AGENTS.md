@@ -62,7 +62,8 @@ show each of these items with measurements:
 - Benchmarks are recorded: `oflm bench` or `phlegm bench` results (prefill and decode against
   context length, with the machine and stack named) on the model's page in
   `docs/docs/benchmarks/`, and a row in the README's "Recommended models"
-  table.
+  table. A development build counts for the bar (`phlegm bench --development`,
+  or `oflm bench` from a branch); say which build ran.
 - Most of the model's own features are exposed: its vision and audio towers,
   MTP heads (as the drafter), reasoning and tool calling, and for image models
   every supported resolution and image editing. Name each feature left out
@@ -70,15 +71,21 @@ show each of these items with measurements:
 
 If an item is not done, the PR stays a draft and lists the item.
 
-Fix known release-blocking memory, performance, and correctness issues before
-running the production benchmark matrix. Use focused diagnostics to isolate and
-verify each fix. Record production benchmarks once the model is usable and the
-runtime configuration is settled, so the results apply to the build we ship.
+Reaching the bar is not a release. Release steps (benchmarks on a tagged Phlegm
+or OFLM build, published release notes) happen when a release is cut, and are
+not open items of the bar.
 
 Track each top-tier model's progress (OFLM #240) in `RECOMMENDED_MODELS.md`.
 
 ## Research and optimization
 
+- Before starting or resuming a model port or planning its performance work, read the relevant project notes in
+  `specs/open-engine/notes/`. Start with [the Inkling 2 Mini port notes](specs/open-engine/notes/inkling2-mini-port.md)
+  for new GGUF layouts, recurrent or looped state, long context, and Phlegm verification.
+- Update the project notes when a measurement, failed approach, or tooling issue changes how a future port
+  should proceed. Link to the detailed evidence in the model spec or plan.
+- For Inkling block-prefill measurements, use the tracked [Phlegm profiler](benchmarks/reference/inkling2-prefill/README.md)
+  and the [`phlegm-prefill-profile` skill](skills/phlegm-prefill-profile/SKILL.md).
 - Read relevant recommendations in `~/code/xdna2-notes/recommendations/` before proposing kernel optimizations.
   Follow their finding IDs to evidence, stack versions and open questions. If that checkout is absent, record the gap.
 - Start with R-0001 (budgets), R-0003/R-0008 (contexts and dispatch), R-0004 (reference), R-0006 (measurement),

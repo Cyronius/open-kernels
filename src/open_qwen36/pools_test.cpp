@@ -22,6 +22,7 @@
 #include "open_qwen36/manifest.hpp"
 #include "open_qwen36/pools.hpp"
 #include "open_qwen36/q4nx_file.hpp"
+#include "open_qwen36/weight_file.hpp"
 
 using open_qwen36::pools::q8_half_tile;
 using open_qwen36::pools::q4k_to_q4_1_chunks;
@@ -781,8 +782,107 @@ void ptab_switch_tests() {
 
 }  // namespace
 
+// Integer sums of Inkling grouped prefill: the packed activation and weight records, run through the
+// arithmetic of block_expert.cc apply_int and unpacked, against the FP64 product of the values the records hold.
+void inkling_int_sums_tests() {
+    using namespace open_qwen36;
+    using namespace open_qwen36::pools::inkling2_block;
+    const size_t n = tile_n * array_cols, k = 4 * tile_k, chunks_k = k / tile_k, groups = n / tile_n, rows = 13;
+    uint32_t state = 0x1234ABCDu;
+    const auto next = [&] { return state = state * 1664525u + 1013904223u; };
+    const auto unit = [&] { return static_cast<float>(next() >> 8) / 8388608.0f - 1.0f; };   // [-1, 1)
+    // Q8_0 rows: [fp16 scale][32 int8] per 32 weights, scales over 2^6 and of both signs.
+    std::vector<uint8_t> src(n * chunks_k * 34);
+    std::vector<double> weights(n * k);
+    for (size_t o = 0; o < n; ++o)
+        for (size_t b = 0; b < chunks_k; ++b) {
+            auto* block = src.data() + (o * chunks_k + b) * 34;
+            const float value = std::ldexp(0.75f + 0.25f * unit(), -9 - static_cast<int>(next() % 6));
+            const uint16_t half = f32_to_fp16(next() % 5 ? value : -value);
+            std::memcpy(block, &half, sizeof(half));
+            const double scale = bf16_to_f32(f32_to_bf16(fp16_to_f32(half)));   // what the core reads
+            for (size_t i = 0; i < tile_k; ++i) {
+                const auto code = static_cast<int8_t>(static_cast<int>(next() % 255) - 127);
+                block[2 + i] = static_cast<uint8_t>(code);
+                weights[o * k + b * tile_k + i] = scale * code;
+            }
+        }
+    std::vector<uint8_t> packed(weight_bytes(false, n, k));
+    pack_weights(src.data(), false, n, k, packed.data());
+    const int weight_shift = scale_shift(src.data(), false, n, k);
+    std::vector<int> row_shifts(tile_m);
+    for (int scenario = 0; scenario < 2; ++scenario) {
+        const char* tag = scenario ? " [one large K tile]" : " [large inputs in every K tile]";
+        // Rows over 2^36 in size; the rows past `rows` are padding. Scenario 0 has a 30x input every 17
+        // columns (every K tile has one, so int16 codes bound the error). Scenario 1 has one K tile 1000x the
+        // others: the boost of the other tiles and the gain of the pair keep the error at the same level.
+        std::vector<float> x(tile_m * k);
+        for (size_t r = 0; r < rows; ++r)
+            for (size_t i = 0; i < k; ++i)
+                x[r * k + i] = std::ldexp(unit(), static_cast<int>(r) * 3 - 12) *
+                           (scenario ? (i / tile_k == 1 ? 1000.0f : 1.0f) : (i % 17 ? 1.0f : 30.0f));
+        std::vector<uint8_t> a(input_bytes(tile_m, k));
+        std::vector<int> weight_shifts(array_cols, weight_shift);
+        pack_input_rows(x.data(), rows, tile_m, k, weight_shift, a.data(), row_shifts.data());
+
+        constexpr size_t core_rows = 4;
+        const size_t per_column = groups / array_cols, per_core = groups / core_rows;
+        std::vector<int32_t> sums(array_cols * groups * tile_m * tile_n, 0);
+        const auto* words = reinterpret_cast<const int16_t*>(a.data());
+        bool fits = true;
+        for (size_t group = 0; group < groups; ++group) {
+            const size_t stripe = (group % array_cols) * per_column + group / array_cols;
+            int32_t* y = sums.data() + ((stripe % per_core) * core_rows + stripe / per_core) * tile_m * tile_n;
+            for (size_t kb = 0; kb < chunks_k; ++kb) {
+                const auto* tile = packed.data() + (stripe * chunks_k + kb) * tile_n * 34;
+                const auto* codes = words + kb * tile_m * (tile_k + 8);
+                for (size_t j = 0; j < tile_n; ++j) {
+                    uint16_t scale;
+                    std::memcpy(&scale, tile + 2 * j, sizeof(scale));
+                    const long m = std::lrint(std::ldexp(static_cast<double>(bf16_to_f32(scale)), codes[0]));
+                    fits = fits && m >= -32768 && m <= 32767;
+                    for (size_t r = 0; r < tile_m; ++r) {
+                        long long dot = 0;
+                        for (size_t i = 0; i < tile_k; ++i)
+                            dot += static_cast<long long>(
+                                       codes[tile_m * 8 + (r / 4) * 4 * tile_k + (i / 8) * 32 + (r % 4) * 8 + i % 8]) *
+                                   static_cast<int8_t>(tile[2 * tile_n + ((j / 8) * tile_k + i) * 8 + j % 8]);
+                        const int down = codes[8 + r / 2];
+                        const long long part = (dot * m + (1ll << (down - 1))) >> down;
+                        auto& sum = y[(r / 4) * 4 * tile_n + (j / 8) * 32 + (r % 4) * 8 + j % 8];
+                        fits = fits && down >= 6 && std::llabs(sum + part) < (1ll << 31);
+                        sum += static_cast<int32_t>(part);
+                    }
+                }
+            }
+        }
+        check(fits, std::string("inkling int sums: every scale fits int16 and every sum int32") + tag);
+        std::vector<float> got(array_cols * tile_m * n);
+        const size_t counts[array_cols] = {rows};
+        unpack_grouped_sums(reinterpret_cast<const float*>(sums.data()), counts, array_cols, core_rows, n,
+                            row_shifts.data(), weight_shifts.data(), got.data());
+        double worst = 0;
+        for (size_t r = 0; r < rows; ++r) {
+            std::vector<double> want(n);
+            double norm = 0;
+            for (size_t o = 0; o < n; ++o) {
+                for (size_t i = 0; i < k; ++i) want[o] += static_cast<double>(x[r * k + i]) * weights[o * k + i];
+                norm += want[o] * want[o];
+            }
+            norm = std::sqrt(norm / n);
+            for (size_t o = 0; o < n; ++o) worst = std::max(worst, std::fabs(got[r * n + o] - want[o]) / norm);
+        }
+        check(worst < 1e-3, "inkling int sums: within 1e-3 of a row's RMS of the FP64 product (worst " +
+                                std::to_string(worst) + ")" + tag);
+    }
+    bool padded = true;
+    for (size_t r = rows; r < tile_m; ++r) padded = padded && row_shifts[r] == 0;
+    check(padded, "inkling int sums: unused rows have zero codes and no shift");
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // a crash must not swallow the results so far
+    inkling_int_sums_tests();
     // ---- requant_q4_1 on 12 shared chunks
     const size_t NCH = 12;
     std::vector<uint8_t> src = q8_vector(NCH);

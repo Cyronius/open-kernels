@@ -1014,7 +1014,7 @@ xrt::hw_context& Core::context(const std::string& name) {
     auto it = ctxs_.find(name);
     if (it != ctxs_.end()) return *it->second;
     fs::path p = fs::path(cfg_.kernel_dir) / w_->contexts.at(name);
-    // Windows verbatim paths require native separators even in manifest-relative paths.
+    // Manifest paths use forward slashes, which extended Windows paths do not accept.
     p.make_preferred();
     if (!fs::exists(p)) throw std::runtime_error("open_qwen36: missing kernel " + p.string());
     xrt::xclbin xcl(p.string());
@@ -4361,9 +4361,13 @@ void Core::step_gemm_block(const std::vector<int>& ids, size_t t_real, bool want
                                  " tokens, but this kernel set's gemm-route block size is " +
                                  std::to_string(gemm_block_t_) + " (0 = no gemm_block program loaded)");
     if (t_real == 0 || t_real > T) throw std::runtime_error("open_qwen36: step_gemm_block: t_real must be in (0, T]");
-    if (types_[0]->gemm_block.program.size() == 4)
-        throw std::runtime_error("open_qwen36: step_gemm_block: the glu route (OPEN-PREFILL-BFP16-FFN) runs only on the "
-                                 "layer-major schedule (step_gemm_prompt)");
+    if (std::any_of(types_.begin(), types_.end(), [](const LayerType* type) {
+            return type->gemm_block.program.size() == 4;
+        })) {
+        // A caller requesting one block can use the staged GLU route with just its real rows.
+        step_gemm_prompt_fa(std::vector<int>(ids.begin(), ids.begin() + t_real), want_logits);
+        return;
+    }
     const size_t rows = gemm_block_pads_cache() ? T : t_real;
     if (static_cast<size_t>(pos_) + rows > cfg_.max_ctx)
         throw std::runtime_error("open_qwen36: gemm-block [" + std::to_string(pos_) + ", " +
@@ -5259,10 +5263,13 @@ void Core::layer_fa_staged(int l, std::vector<double>& xres, size_t B, size_t T,
     const double* inv_freq = w_->rope_inv_freq.data();
     xrt::bo& st = state_[l];
     const size_t row = lt.state_row, row_elems = row / 2;
-    // OPEN-PREFILL-ATTN-FA: the last block's window (rounded to a stream) must fit the widest stream and the cache
+    // Round each block's real end to a stream. Padded queries never contribute to real outputs.
     const AttnFa& fa = gb.attn_fa;
-    const size_t fa_lmax = (pos0 + TOT + 255) / 256 * 256;
-    const auto widest = fa.kernels.lower_bound(fa_lmax);
+    auto af_window = [&](size_t b) {
+        const size_t real_end = pos0 + std::min(N, (b + 1) * T);
+        return (real_end + 255) / 256 * 256;
+    };
+    const auto widest = fa.kernels.lower_bound(af_window(B - 1));
     // a short window pays the two context switches a layer more than the host attention costs (512 rows: 746 / 705 ms)
     const bool npu_attn = attn_fa_on_ && fa.present() && T == 256 && hd == fa.hd && B <= af_blocks_ &&
                           widest != fa.kernels.end() && widest->first * row <= st.size() && pos0 + N > fa_min_rows_;
@@ -5271,7 +5278,6 @@ void Core::layer_fa_staged(int l, std::vector<double>& xres, size_t B, size_t T,
         af_q[b] = &globals_.at("af_q#" + std::to_string(b));
         af_o[b] = &globals_.at("af_o#" + std::to_string(b));
     }
-    auto af_window = [&](size_t b) { return (pos0 + b * T + T + 255) / 256 * 256; };
     auto af_kernel = [&](size_t b) -> const std::string& { return fa.kernels.lower_bound(af_window(b))->second; };
     auto af_args = [&](size_t b) {
         std::vector<std::string> a{"af_q#" + std::to_string(b), "state", "af_o#" + std::to_string(b)};
@@ -5675,7 +5681,7 @@ void Core::step_gemm_prompt_fa(const std::vector<int>& ids, bool want_logits) {
     xn_ready_ = -1;
     ensure_af_blocks(B);
     prep_setup(B, T, N, pos0);
-    profile_begin("gemm-prompt", N, B);
+    profile_begin("attn-fa-prefill", N, B);
     for (int l = 0; l < nl_; ++l) {
         profile_switch(l);
         layer_fa_staged(l, xres, B, T, N, pos0);
