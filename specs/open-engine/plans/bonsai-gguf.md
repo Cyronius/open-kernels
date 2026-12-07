@@ -241,5 +241,8 @@ attention-output signs, the GEMM weights are `pack` buffers of `q35_t2` ops (a s
 - Long context: Bonsai 2.5, `phlegm serve` on the block route, `context_recall.py` (qwen-dense's probe, seed 1):
   all three keys exact from 32,736 prompt tokens in 413 s (`~/models/Ternary-Bonsai-2.5-27B-NPU2/needle-2.5-32768.json`).
   131k not run: the kernel set's context is 32,768, and past 4,096 the block attention runs on the host.
-- Left: stage-major for the t2 route and in-place strided reads (OFLM's #201 numbers say about 14% more), the
+- Stage-major for the t2 route (next commit): `gemm_phase` tiles x rotated and hands token rows to the staged
+  stages. Same 24 greedy tokens at 300 / 2,100 / 8,000; prefill 2,100 tokens 12.1 s (174 tok/s, 1.40x the
+  block-major 16.9 s), 8,000 tokens 49.3 s (162 tok/s, against 67.9 s).
+- Left: in-place strided reads (OFLM's #201 numbers say about 14% more), the
   attention products past 4,096, the duplicate weight copy.

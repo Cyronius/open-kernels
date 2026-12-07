@@ -5240,8 +5240,7 @@ void Core::step_gemm_prompt(const std::vector<int>& ids, bool want_logits) {
         if (embeds_ && (*embeds_)[r]) std::memcpy(xres.data() + t * hid, (*embeds_)[r], hid * 4);
         else file_->bf16_row(w_->embed_tensor, static_cast<size_t>(ids[r]), hid, xres.data() + t * hid);
     }
-    // OPEN-GEMM-T2's token-major GEMM runs block-major only (the staged phases tile x their own way)
-    const bool stage_major = stage_major_on_ && !types_[0]->gemm_block.y_tn;
+    const bool stage_major = stage_major_on_;
     if (!stage_major || man_.has_moe || man_.family != "qwen35") moe_stage_resize(TOT);
     timing_.setup_ms += ms_since(tsetup);
     timing_.part1_ms += ms_since(tsetup);
@@ -6304,7 +6303,8 @@ void Core::gemm_phase(int l, const Step& s, size_t B, size_t T, size_t K, size_t
                                  " do not tile for the bfp16 GEMM");
     const size_t rows = s.split ? 2 * N : (bfp ? s.n_pad : N);
     const bool split3 = s.a_from == "split3";
-    const size_t x_bytes = bfp ? T * (split3 ? 3 * K : K) / 8 * BFP16_BLOCK_BYTES : K * T * 2;
+    const GemmBlockProgram& gbp = types_[l]->gemm_block;
+    const size_t x_bytes = bfp ? T * (split3 ? 3 * K : K) / 8 * BFP16_BLOCK_BYTES : gbp.x_bfp ? K * T * 9 / 8 : K * T * 2;
     Step twin = s;
     twin.args[1] += "#1";
     twin.args[2] += "#1";
@@ -6335,7 +6335,12 @@ void Core::gemm_phase(int l, const Step& s, size_t B, size_t T, size_t K, size_t
         auto t0 = std::chrono::steady_clock::now();
         if (split3) host::bfp16_pack_a_split3(x, T, K, bt, xb.map<uint8_t*>());
         else if (bfp) host::bfp16_pack_a(x, T, K, bt, xb.map<uint8_t*>());
-        else host::tile_x(x, T, K, xb.map<uint16_t*>());
+        else if (had_block_) {
+            // OPEN-HADAMARD / OPEN-GEMM-T2: gemm_run's rotated tiling
+            const float* sg = K == had_og_.size() ? had_og_.data() : nullptr;
+            if (gbp.x_bfp) host::hadamard_tile_x_bfp(x, T, K, had_block_, sg, xb.map<uint8_t*>());
+            else host::hadamard_tile_x(x, T, K, had_block_, sg, xb.map<uint16_t*>(), gbp.x_tile_k);
+        } else host::tile_x(x, T, K, xb.map<uint16_t*>(), gbp.x_tile_k);
         timing_.part1_ms += ms_since(t0);
         timing_.gemm_tile_ms += ms_since(t0);
         gs.pack += ms_since(t0);
@@ -6376,7 +6381,7 @@ void Core::gemm_phase(int l, const Step& s, size_t B, size_t T, size_t K, size_t
         // the phase's last GEMM is done: the NPU is free for another context while the host finishes
         else if (before_last_post) before_last_post();
         const float* y = yb.map<const float*>();
-        bool rows_out = false;
+        bool rows_out = gbp.y_tn;   // OPEN-GEMM-T2: the GEMM wrote [T, N] token rows
         if (bfp && !raw) {
             // the c-tiled [T, n_pad] result back to the [N, T] the stages after the GEMM read
             ts = std::chrono::steady_clock::now();
@@ -6494,8 +6499,12 @@ void Core::staged_tail(int l, size_t b, size_t T, size_t N, const float* y, floa
     const bool in_place = man_.family == "qwen35" && gb.has_dense_ffn();
     float* res = in_place ? xres : moe_.res.data() + row0 * hid;
     auto tt = std::chrono::steady_clock::now();
-    float* out = BlockScratch::fit(gout_, T * hid);
-    host::transpose(y, hid, T, out);
+    const float* out = y;
+    if (!y_rows_) {
+        float* tr = BlockScratch::fit(gout_, T * hid);
+        host::transpose(y, hid, T, tr);
+        out = tr;
+    }
     timing_.part1_ms += ms_since(tt);
     timing_.gemm_tr_ms += ms_since(tt);
     auto t1 = std::chrono::steady_clock::now();
@@ -6540,8 +6549,12 @@ void Core::ffn_staged(int l, const std::vector<Step>& prog, size_t ff, float* xr
                    },
                    [&](size_t b, const float* y) {
                        auto tt = std::chrono::steady_clock::now();
-                       float* ug = BlockScratch::fit(sg_ug_, T * 2 * ff);
-                       host::transpose(y, 2 * ff, T, ug);
+                       const float* ug = y;
+                       if (!y_rows_) {
+                           float* tr = BlockScratch::fit(sg_ug_, T * 2 * ff);
+                           host::transpose(y, 2 * ff, T, tr);
+                           ug = tr;
+                       }
                        timing_.part1_ms += ms_since(tt);
                        timing_.gemm_tr_ms += ms_since(tt);
                        auto t0 = std::chrono::steady_clock::now();
@@ -6561,8 +6574,12 @@ void Core::ffn_staged(int l, const std::vector<Step>& prog, size_t ff, float* xr
                        const size_t row0 = (base + b) * T, t_real = std::min(T, N - row0);
                        float* res = (in_place ? xres : moe_.res.data()) + row0 * hid;
                        auto tt = std::chrono::steady_clock::now();
-                       float* y = BlockScratch::fit(sg_y_, T * hid);
-                       host::transpose(yd, hid, T, y);
+                       const float* y = yd;
+                       if (!y_rows_) {
+                           float* tr = BlockScratch::fit(sg_y_, T * hid);
+                           host::transpose(yd, hid, T, tr);
+                           y = tr;
+                       }
                        timing_.part1_ms += ms_since(tt);
                        timing_.gemm_tr_ms += ms_since(tt);
                        auto t1 = std::chrono::steady_clock::now();
@@ -6638,7 +6655,8 @@ void Core::layer_linear_staged(int l, float* xres, size_t B, size_t T, size_t N)
                        float* z = BlockScratch::fit(bs_.part[1], T * vw);
                        auto tt = std::chrono::steady_clock::now();
                        const host::TransposePart parts[2] = {{qkv, 0, nch}, {z, nch, vw}};
-                       host::transpose_parts(yq, T, parts, 2);
+                       if (y_rows_) host::split_rows(yq, T, nch + vw, parts, 2);
+                       else host::transpose_parts(yq, T, parts, 2);
                        timing_.part1_ms += ms_since(tt);
                        timing_.gemm_tr_ms += ms_since(tt);
                        g.t_real = std::min(T, N - b * T);
@@ -6720,7 +6738,8 @@ void Core::layer_full_staged(int l, float* xres, size_t B, size_t T, size_t N, s
                        auto tt = std::chrono::steady_clock::now();
                        const host::TransposePart parts[4] = {
                            {q, 0, qw}, {k, qw, kvw}, {v, qw + kvw, kvw}, {gate, qw + 2 * kvw, qw}};
-                       host::transpose_parts(yf, T, parts, 4);
+                       if (y_rows_) host::split_rows(yf, T, nf, parts, 4);
+                       else host::transpose_parts(yf, T, parts, 4);
                        timing_.part1_ms += ms_since(tt);
                        timing_.gemm_tr_ms += ms_since(tt);
                        const host::AttnGeom g = geom(b);
