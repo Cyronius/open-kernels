@@ -1,0 +1,78 @@
+# Plan: Ternary Bonsai 2 / 2.5 from PrismML's GGUF, engine side brought home
+
+Written 2026-12-06. Part D of `.plans/production-bar-sprint-2026-12-06.md`. Decision (user, 2026-12-06):
+q4nx is retired for Bonsai; both models load PQ2_0 GGUF directly.
+
+## Why the support is not here
+
+open-kernels took OFLM's `open_kernels/` (kernels and recipes) on 2026-10-19 / 23, including #161 and
+#203's kernel halves (`gemv_t2`, `gemv_t2n`, `lm_head_t2`, `verify`, `fwht_int`, `recipes/dflash2.py`,
+the t2 paths in `recipes/qwen35.py`). At that time the C++ engine still lived in OFLM, so the engine half
+was kept only as a companion patch: `upstream-patches/bonsai-runtime.patch` (205 lines, #161 era, against
+OFLM `f92ac640`). #201's speculative stack and #203's DFlash 2 engine code were not kept even as patches.
+When `src/open_qwen36/` became canonical here, it came from OFLM **main**, and #148 / #161 / #201 / #203
+were merged only into OFLM `feat/qwen35-27b`, never into main. So the recipes here emit t2 manifests that
+the engine here cannot read (`manifest.cpp` and `pools.cpp` have no t2 code). AGENTS.md's one-contract
+rule is broken for this family today.
+
+## Approach
+
+Base: the qwen-dense branch (`feat/qwen-dense-production-bar`), which has the Qwen3.5 dense GGUF route,
+the four-row verifier with exact rollback, MTP from the GGUF, prompt lookup, and Phlegm's `saluki`
+bridge. Bonsai is that architecture at hidden 5120 with t2 weights.
+
+Port from OFLM `feat/qwen35-27b`, adapted to the current engine, by hand (the files have moved too far
+for `cherry-pick`; credit the PRs in the commit messages and in UPSTREAM.md):
+
+| Piece | From | Bring | Leave behind |
+|---|---|---|---|
+| t2 pool, rotated head, Hadamard preps, merged one-context image | #161 (`pools`, `manifest`, `core`, `block_host` + tests) | all | the q4_1 container reading |
+| PQ2_0 to t2 at load | OPEN-CONVERT-PRISM-TERNARY (`q4nx-build/prism.py`, Python) | the rules, re-implemented in the C++ GGUF packer: type 142 codes to 2176 B t2 chunks, sign folds into the norms and alpha/beta, `ffn_up` row signs, embedding un-rotated, head kept rotated ternary, value-head order | q4nx-build |
+| verify | #201 (`spec.hpp`, `verify_slots`) | nothing if the qwen-dense four-row verifier covers the t2 image; otherwise only the `stateslot` / `attnposv` patches | #201's spec stack (the qwen-dense one replaces it) |
+| DFlash 2 drafter | #203 (`dflash2*.{hpp,cpp}`, `tap_ring.hpp`, taps in `core`) | all, as a `Drafter` on the qwen-dense spec interface | its GGUF / manifest refactors already superseded here |
+
+## Steps
+
+0. Commit the qwen-dense worktree's 42 files on its branch (sprint plan B1), then cut `bonsai-gguf`
+   from it with `--no-track`.
+1. **Contract first.** List every manifest key `recipes/qwen35.py` writes for a t2 spec; add a manifest
+   test that reads a t2 fixture. Red now.
+2. **Reader.** t2 pool and rotated head in `pools` / `manifest`; PQ2_0 packing in the GGUF path. Tests:
+   a PQ2_0 block decodes to `(code - 1) * s` exactly; sign folds match the Python rules on a small
+   synthetic tensor; the head reads back exactly by row.
+3. **Engine.** The #161 core and block-host pieces on top of the qwen-dense code. Export the Bonsai 2
+   kernel set (rebuild every stream). Gate: 32/32 greedy against PrismML llama.cpp
+   (`~/code/llama.cpp`, CPU, `--device none`) on `short` and a 512-token prompt; block prefill followed
+   by decode equals token-by-token decode at the first boundary.
+4. **Phlegm.** `phlegm run` and `serve` through `saluki` with the t2 spec; reasoning and a tool round trip.
+5. **Speculation.** Lookup on the four-row verifier (parity both orders); DFlash 2 port with its
+   `dflash2_test` / `taps_test`; drafts agree with `utilities/dflash2_ref.py` per OPEN-DRAFT-DFLASH2's
+   procedure.
+6. **Bonsai 2.5.** Same route, its PQ2_0 GGUF: greedy against PrismML llama.cpp; MTP from its `-mtp`
+   GGUF (check the MTP layer's tensor types first; if ternary, it rides the t2 pool).
+7. Then the bar runs in the sprint plan (drafter bench, 32K / 131K / 262K, profile, bench).
+
+## Spec impact
+
+**Modified requirements**
+- **OPEN-CONVERT-PRISM-TERNARY:** now the engine's GGUF packer, not q4nx-build. Applies to open-kernels
+  (`src/open_qwen36/pools.cpp`). Same acceptance criteria for the head and folds, now as C++ tests.
+- **OPEN-QUANT-T2:** the pool comes from PQ2_0 directly. Applies to open-kernels.
+- **OPEN-DECODE-SPECULATIVE-VERIFY:** for the t2 image either it is the qwen-dense four-row verifier, or
+  only its slot patches are kept (decided at step 5).
+- **OPEN-DRAFT-DFLASH2, -WALK, -SYNC, OPEN-DECODE-TAPS:** Applies to open-kernels; the drafter is a
+  `Drafter` on the current spec interface.
+- **OPEN-FAMILY-QWEN35:** Ternary Bonsai 2 and 2.5 27B are GGUF members; production-bar audit table.
+
+**Removed:** q4nx-container loading for Bonsai. The q4nx file reader stays for other families until
+they are moved.
+
+**New:** none expected.
+
+## Risks
+
+- The #161 core changes predate six weeks of engine work here (one-context routes, rows / verify keys,
+  GGUF twins). Most of the port time goes here.
+- The merged-image ABI (version 7 DIT mapping, `rows` and `verify` keys) must stay intact (UPSTREAM.md
+  2026-10-19 / 23 notes).
+- Strix Point numbers from October don't transfer to this Strix Halo machine; measure again.

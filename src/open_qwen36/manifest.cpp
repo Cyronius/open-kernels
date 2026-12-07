@@ -117,7 +117,7 @@ PackOp parse_op(const json& j, const std::string& where) {
         p.op == "transpose" || p.op == "transpose_banked" || p.op == "gx_q8" || p.op == "gx_down" ||
         p.op == "gx_down_mx4" || p.op == "gx_lmhead" || p.op == "gp_bfp16" ||
         p.op == "q35_mat" || p.op == "q35_q8" || p.op == "q35_bf16" || p.op == "q35_lmhead" || p.op == "q35_lmhead6" || p.op == "q35_t" ||
-        p.op == "q35_vec" || p.op == "q35_conv") {
+        p.op == "q35_vec" || p.op == "q35_conv" || p.op == "q35_t2") {
         if (p.tensor.empty()) fail(where, p.op + " without a tensor");
     } else if (p.op == "expert_stripes" || p.op == "expert_stripes_gguf" || p.op == "q35_stripes" || p.op == "gx_ug" || p.op == "gx_ug_mx4") {
         if (p.up.empty() || p.gate.empty()) fail(where, p.op + " without up / gate");
@@ -142,6 +142,7 @@ PackOp parse_op(const json& j, const std::string& where) {
     else if (p.op == "lmhead_q8") need_all({{"chunk_bytes", p.chunk_bytes}, {"in_dim", p.in_dim}});
     else if (p.op == "conv_transpose") need_all({{"taps", p.taps}, {"groups", p.groups}, {"width", p.width}});
     else if (p.op == "q35_mat" || p.op == "q35_q8" || p.op == "q35_bf16") need_all({{"nch", p.nch}, {"in_dim", p.in_dim}});
+    else if (p.op == "q35_t2") need_all({{"nch", p.nch}, {"in_dim", p.in_dim}, {"chunk_bytes", p.chunk_bytes}});
     else if (p.op == "q35_stripes") need_all({{"stripe_bytes", p.stripe_bytes}, {"stripes", p.stripes}, {"experts", p.experts}});
     else if (p.op == "q35_down") need_all({{"expert_bytes", p.expert_bytes}, {"experts", p.experts}});
     else if (p.op == "q35_lmhead") need_all({{"in_dim", p.in_dim}});
@@ -323,6 +324,11 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
         d.patch = v.value("patch", "");
         d.window = v.value("window", 0ull);
         d.rb = v.value("rb", 1ull);
+        d.rb_win = v.value("rb_win", 1ull);
+        if (d.rb_win != 1 && d.rb_win != 2 && d.rb_win != 4)
+            fail(where, "kernel " + k + ": rb_win " + std::to_string(d.rb_win) + " is not 1, 2 or 4");
+        if (d.rb_win > 1 && d.patch != "attnpos")
+            fail(where, "kernel " + k + ": rb_win " + std::to_string(d.rb_win) + " needs the attnpos patch table");
         d.kv_row = v.value("kv_row", static_cast<uint64_t>(m.kv_row));
         d.ptab_row = v.value("ptab_row", static_cast<uint64_t>(m.ptab_row));
         if (!d.kv_row || !d.ptab_row) fail(where, "kernel " + k + ": a zero kv_row / ptab_row");

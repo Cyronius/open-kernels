@@ -416,8 +416,13 @@ Core::Core(const CoreConfig& cfg, xrt::device* dev) : cfg_(cfg) {
     // ---- the model's config: from the model dir when it ships one, else
     // derived from the GGUF metadata (the shapes the manifest checks are all
     // there); anything GGUF does not carry is refused with its name.
-    if (gguf_)
-        file_ = std::make_unique<GgufFile>((md / "model.gguf").string());
+    if (gguf_) {
+        auto g = std::make_unique<GgufFile>((md / "model.gguf").string());
+        if (g->prism_setup())
+            log("PrismML rotated ternary GGUF: hidden signs folded into the norms and alpha / beta, ffn signs into "
+                "ffn_up's rows, the embedding un-rotated (OPEN-CONVERT-PRISM-TERNARY)");
+        file_ = std::move(g);
+    }
     // OPEN-LMHEAD-Q6: a Q6_K head runs on its own codes (6.6 bits a value, the lm_q6 / lmv_q6 kernels) instead of
     // requantized to q8 -- fewer bytes and the GGUF's values exactly. OFLM_OPEN_LMHEAD_Q6=0 keeps the q8 head.
     if (gguf_ && man_.gguf && !man_.gguf->lmhead_q6_ops.empty()) {
@@ -1149,6 +1154,7 @@ void Core::load_kernel(const std::string& name, const KernelDesc& d) {
         k.geom = g;
         k.geom.window = d.window;
         k.geom.rb = d.rb;
+        k.geom.rb_win = d.rb_win;
     } else if (d.patch == "gxexpert") {
         // every address patch on buffer 0 (the GEMM's B: the layer's expert weights), compiled for expert 0
         for (size_t i = 4; i < k.words.size(); i += stream_patch::op_len(k.words[i]))
@@ -1504,6 +1510,8 @@ void Core::load_weights(const std::function<void(int, int)>& progress) {
         uint64_t kv_slack = 0;
         for (const auto& [kn, kd] : w_->kernels)
             if (kd.patch == "attnpos" && kd.rb > 2) kv_slack = std::max<uint64_t>(kv_slack, kd.rb - 2);
+        for (const auto& [kn, kd] : w_->kernels)
+            if (kd.patch == "attnpos" && kd.rb_win > 1) kv_slack = std::max<uint64_t>(kv_slack, kd.rb_win);
         // a per-core window is padded to whole elements, up to kvslice - 1 rows past the last cached one
         for (const auto& [kn, kd] : w_->kernels)
             if (kd.kvslice > 1) kv_slack = std::max<uint64_t>(kv_slack, kd.kvslice - 1);

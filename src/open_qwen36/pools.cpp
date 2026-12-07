@@ -1,3 +1,4 @@
+#include <atomic>
 /// \file pools.cpp
 /// \brief The packing-plan interpreter (see pools.hpp).
 #include "open_qwen36/pools.hpp"
@@ -101,6 +102,38 @@ std::vector<size_t> std_perm(size_t nch, size_t in_dim) {
         perm[c] = (rows0 / 32) * ncol + cols0 / 256;
     }
     return perm;
+}
+
+// OPEN-QUANT-T2: an exact-ternary q4_1 chunk into gemv_t2.h's 2176 B chunk; false if it is not ternary (OFLM #161).
+constexpr size_t T2_BODY = 2176;
+bool t2_chunk(const uint8_t* s, uint8_t* o, size_t stride) {
+    bool ok = true;
+    std::memset(o, 0, stride);
+    uint16_t d[256], mm[256];
+    std::memcpy(d, s, 512);
+    std::memcpy(mm, s + 512, 512);
+    uint16_t sc[64];
+    for (unsigned g = 0; g < 2; ++g)
+        for (unsigned r = 0; r < 32; ++r) {
+            const uint16_t v = d[(4 * g) * 32 + r];
+            for (unsigned kb = 4 * g; kb < 4 * g + 4; ++kb)
+                if (d[kb * 32 + r] != v || mm[kb * 32 + r] != static_cast<uint16_t>(v ^ 0x8000u)) ok = false;
+            sc[g * 32 + r] = v;
+        }
+    std::memcpy(o, sc, 128);
+    const uint8_t* nib = s + 1024;
+    for (unsigned k = 0; k < 256; ++k)
+        for (unsigned p = 0; p < 8; ++p) {
+            unsigned b = 0;
+            for (unsigned j = 0; j < 4; ++j) {
+                const unsigned r = 8 * j + p, idx = (r >> 4) * 4096 + k * 16 + (r & 15);
+                const unsigned q = (nib[idx >> 1] >> ((idx & 1) * 4)) & 15u;
+                if (q > 2) ok = false;
+                b |= q << (2 * j);
+            }
+            o[128 + (k >> 3) * 64 + (k & 7) * 8 + p] = static_cast<uint8_t>(b);
+        }
+    return ok;
 }
 
 /// Two adjacent 2560-byte chunks -> one 5120-byte pool chunk. Eight byte-slice copies and
@@ -947,6 +980,7 @@ void q35_type(GgufFile::Type t, size_t* bb, size_t* bv, const std::string& name)
         case GgufFile::Type::F32: *bb = 4; *bv = 1; return;
         case GgufFile::Type::F16: *bb = 2; *bv = 1; return;
         case GgufFile::Type::BF16: *bb = 2; *bv = 1; return;
+        case GgufFile::Type::PQ2_0: *bb = 34; *bv = 128; return;
         default:
             fail(name + " is " + GgufFile::type_name(t) + "; the q35 ops read Q4_0/Q4_1/Q4_K exactly and "
                  "requantize Q5_0/Q5_K/Q8_0/Q6_K/F32/F16/BF16");
@@ -966,6 +1000,22 @@ struct Q35Block {
 
 void q35_block(GgufFile::Type t, const uint8_t* row, size_t kb, Q35Block& o) {
     switch (t) {
+        case GgufFile::Type::PQ2_0: {
+            // PrismML ternary, s * code - s over 128 values: exact as q4_1 with q = code, d = s, m = -s
+            const uint8_t* b = row + (kb / 4) * 34;
+            uint16_t h;
+            std::memcpy(&h, b, 2);
+            o.exact = true;
+            o.d = fp16_to_f32(h);
+            o.m = -o.d;
+            for (int i = 0; i < 32; ++i) {
+                const size_t lane = (kb % 4) * 32 + i;
+                uint32_t w;
+                std::memcpy(&w, b + 2 + 4 * (lane / 16), 4);
+                o.q[i] = static_cast<uint8_t>((w >> (2 * (lane % 16))) & 3u);
+            }
+            return;
+        }
         case GgufFile::Type::Q4_0: {
             const uint8_t* b = row + kb * 18;
             uint16_t h;
@@ -1260,6 +1310,10 @@ std::vector<float> q35_values(const PackOp& op, const WeightFile& m, int layer) 
                  std::to_string(op.rows) + ", " + std::to_string(op.cols) + "]");
         const size_t dr = op.dst_rows ? op.dst_rows : op.rows;
         out.assign(op.cols * dr, 0.f);
+        // PrismML: alpha / beta read the sign-folded norm output, so their columns take the hidden signs
+        const auto* g = dynamic_cast<const GgufFile*>(&m);
+        const std::vector<float>* cs = g ? g->col_signs(name) : nullptr;
+        if (cs && cs->size() != op.cols) cs = nullptr;
         PackErrors errors;
 #pragma omp parallel for
         for (long long rr = 0; rr < static_cast<long long>(op.rows); ++rr) {
@@ -1269,6 +1323,8 @@ std::vector<float> q35_values(const PackOp& op, const WeightFile& m, int layer) 
                 if (sr >= t.rows) fail("q35_t " + name + ": source row " + std::to_string(sr) + " past " + std::to_string(t.rows));
                 const uint8_t* row = t.row(0, sr);
                 for (size_t c = 0; c < op.cols; ++c) out[c * dr + r] = q35_value(t.type, row, c);
+                if (cs)
+                    for (size_t c = 0; c < op.cols; ++c) out[c * dr + r] *= (*cs)[c];
             });
         }
         errors.rethrow();
@@ -1675,6 +1731,7 @@ uint64_t op_bytes(const PackOp& op, size_t chunk_bytes) {
     if (op.op == "bfp16_gemm") return op.n_total * op.ksplit * op.in_dim / 8 * BFP16_BLOCK_BYTES;
     if (op.op == "gp_bfp16") return op.n_total * op.in_dim / 8 * BFP16_BLOCK_BYTES;
     if (op.op == "gp_mx4") return op.experts * op.expert_bytes;
+    if (op.op == "q35_t2") return op.nch * op.chunk_bytes;
     return op.op == "bf16_gemm" || op.op == "q35_bf16" ? op.nch * 2 * 8192 : op.nch * chunk_bytes;
 }
 
@@ -2158,6 +2215,40 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
             q35_chunk(t, 0, rmap, cmap, 32 * (perm[c] / ncol), perm[c] % ncol, out_dim, op.in_dim,
                       dst + op.dst + c * ch);
         });
+    } else if (op.op == "q35_t2") {
+        // ffn_up's rows take the ffn-wide signs as code -> 2 - code, q4nx-build's fold
+        const std::string name = with_layer(op.tensor, layer);
+        if (op.nch == 0 || op.in_dim == 0) fail("q35_t2 " + name + " without nch / in_dim");
+        const size_t stride = op.chunk_bytes;
+        if (stride < T2_BODY || stride % 64) fail("q35_t2 " + name + ": chunk_bytes " + std::to_string(stride));
+        const Q35Tensor t = q35_tensor(m, name, 0);
+        if (t.type != GgufFile::Type::PQ2_0) fail("q35_t2 " + name + " is " + GgufFile::type_name(t.type) + ", not PQ2_0");
+        if (t.cols != op.in_dim) fail("q35_t2 " + name + " has " + std::to_string(t.cols) + " columns, the plan " +
+                                      std::to_string(op.in_dim));
+        const size_t ncol = op.in_dim / 256, out_dim = op.nch / ncol * 32;
+        const Q35Map rmap = q35_map(op, true), cmap = q35_map(op, false);
+        bounds(op, op.nch * stride, dst_bytes);
+        const auto perm = std_perm(op.nch, op.in_dim);
+        const auto* g = dynamic_cast<const GgufFile*>(&m);
+        const std::vector<float>* flip = g ? g->row_signs(name) : nullptr;
+        std::atomic<long long> bad{-1};
+        pack_dynamic(op.nch, [&](size_t c) {
+            uint8_t q4[Q4_CHUNK];
+            const size_t row0 = 32 * (perm[c] / ncol);
+            q35_chunk(t, 0, rmap, cmap, row0, perm[c] % ncol, out_dim, op.in_dim, q4);
+            if (flip)
+                for (unsigned r = 0; r < 32 && row0 + r < out_dim; ++r) {
+                    if ((*flip).at(rmap(row0 + r)) > 0) continue;
+                    for (unsigned k = 0; k < 256; ++k) {
+                        const unsigned idx = (r >> 4) * 4096 + k * 16 + (r & 15);
+                        uint8_t& byte = q4[1024 + (idx >> 1)];
+                        const unsigned sh = (idx & 1) * 4, q = (byte >> sh) & 15u;
+                        byte = static_cast<uint8_t>((byte & ~(15u << sh)) | ((2u - q) << sh));
+                    }
+                }
+            if (!t2_chunk(q4, dst + op.dst + c * stride, stride)) bad = static_cast<long long>(c);
+        });
+        if (bad >= 0) fail("q35_t2 " + name + ": chunk " + std::to_string(bad.load()) + " is not exact ternary");
     } else if (op.op == "q35_q8") {
         // a GGUF [out, in] matrix streamed at q8: q8_perm's half-tiles of the q8 chunks q35_chunk8
         // builds, through q35_mat's maps. `nch` counts pool half-tiles (5120 B each), as for q8_perm.
