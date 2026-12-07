@@ -8,14 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from recipes import gemma4e as G4
+from recipes import dense as D, gemma4e as G4
 from recipes.manifest import manifest
 from recipes.spec import DENSE_LOCAL, DENSE_LOCAL_SHARED, DENSE_SHARED, ModelSpec
 
 FIX = Path(__file__).resolve().parent / "fixtures"
 HDRS = {"e4b": json.loads((FIX / "gguf_gemma4_e4b_header.json").read_text(encoding="utf-8")),
         "e2b": json.loads((FIX / "gguf_gemma4_e2b_header.json").read_text(encoding="utf-8"))}
-CHUNK = 5120
 
 
 def spec_of(name):
@@ -37,14 +36,14 @@ def built(request):
     return spec, manifest(spec, 4096)
 
 
-def pool_run_bytes(layer_type, ops):
+def pool_run_bytes(layer_type, ops, chunk):
     """(first byte, total bytes) of a weight's pool ops, which must lie end to end."""
     pool = layer_type["pack"]["pool"]
     off = pool[ops[0]]["dst"]
     total = 0
     for i in ops:
         assert pool[i]["dst"] == off + total, "a route weight is one contiguous run of the pool"
-        total += pool[i]["nch"] * CHUNK
+        total += pool[i]["nch"] * chunk
     return off, total
 
 
@@ -82,8 +81,8 @@ def test_each_weight_is_a_contiguous_pool_run_of_its_gemm_size(built):
             n, k = (int(x[1:]) for x in step["kernel"][5:].split("_"))
             w = lt["gemm_block"]["weights"][step["args"][0]]
             assert w["from"] == "pool"
-            off, total = pool_run_bytes(lt, w["ops"])
-            assert total == n * k * 5 // 8, f"{kind} {step['args'][0]}: {total} bytes for [{n}, {k}]"
+            off, total = pool_run_bytes(lt, w["ops"], D.chunk_bytes(G4.wq(spec)))
+            assert total == n * k * D.chunk_bytes(G4.wq(spec)) // 8192, f"{kind} {step['args'][0]}: {total} bytes for [{n}, {k}]"
         assert max(sum(1 for _ in w["ops"]) for w in lt["gemm_block"]["weights"].values()) <= 3
 
 
@@ -95,7 +94,8 @@ def test_shapes_tile_and_every_kernel_has_a_build(built):
             n, k = (int(x[1:]) for x in name[5:].split("_"))
             assert n % 256 == 0 and k % 256 == 0
             assert m["kernels"][name] == {"context": "gemm", "insts": f"{name}/insts.bin", "build": name}
-            assert m["builds"][name]["env"] == {"GQP_N": str(n), "GQP_K": str(k), "GQP_T": "256"}
+            fmt = {"GQP_FMT": "q4_0"} if G4.wq(spec) == "q4_0" else {}
+            assert m["builds"][name]["env"] == {"GQP_N": str(n), "GQP_K": str(k), "GQP_T": "256", **fmt}
             assert m["globals"][f"gemm_x_k{k}"] == k * 256 * 2 and m["globals"][f"gemm_y_n{n}"] == n * 256 * 4
     assert m["contexts"]["gemm"].startswith("gemm_n")
 

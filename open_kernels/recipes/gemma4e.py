@@ -55,6 +55,16 @@ def kinds(spec: ModelSpec) -> list[str]:
     return [k for k in KINDS if k in spec.layer_types]
 
 
+def wq(spec: ModelSpec) -> str:
+    """The layer pools' chunk law: Q4_0-native (4608-B chunks, m = -8 d on the core) when the spec says q4_0,
+    a tenth fewer weight bytes than the q4_1 law; the head stays on the q4_1 law (its file tensor is Q6_K)."""
+    return D.pool_quant(spec)
+
+
+def head_pool_bytes(spec: ModelSpec, max_ctx: int = 4096) -> int:
+    return D.layout(replace(sub_spec(spec, kinds(spec)[0]), quant="q4_1"), max_ctx).LMHEAD_POOL_BYTES
+
+
 def ple_on_npu() -> bool:
     """The per-layer input inside gx.py's layer program. On by default; OPEN_G4_PLE_NPU=0 at export keeps
     it on the host, between the layer dispatches."""
@@ -160,8 +170,8 @@ def ple_layout(spec: ModelSpec, kind: str, max_ctx: int = 4096) -> PleLayout:
     if d % D.BAND_ROWS or d // D.BAND_ROWS > G.N_CORES or d > D.ELEM // 4:
         raise OpRangeError(f"gemma4e: a {d}-wide per-layer input does not fit one band per main core and one x element")
     pg = L.POOL_BYTES
-    pp = pg + d // D.BAND_ROWS * D.band_bytes(hid, "q4_1")
-    pool = roundup(pp + hid // D.BAND_ROWS * D.band_bytes(d, "q4_1"), MB)
+    pp = pg + d // D.BAND_ROWS * D.band_bytes(hid, wq(spec))
+    pool = roundup(pp + hid // D.BAND_ROWS * D.band_bytes(d, wq(spec)), MB)
     cd_n = L.CD_BYTES
     cd_s = cd_n + L.ELN
     a, off = {}, L.AD_BYTES
@@ -188,10 +198,10 @@ def rtp_words(spec: ModelSpec, kind: str) -> dict[str, int]:
     kv = 0 if G.KV_SHARED else (2 * G.KV_PC if nkv % G.N_CORES == 0 else 1)
 
     def groups(k):
-        return D.band_bytes(k, "q4_1") // G.CALL_BYTES
+        return D.band_bytes(k, wq(spec)) // G.CALL_BYTES
 
     def chunks(k):
-        return D.band_bytes(k, "q4_1") // CHUNK
+        return D.band_bytes(k, wq(spec)) // D.chunk_bytes(wq(spec))
     return {"qkv_bands": G.Q_PC + kv, "og_elems": G.OG_ELEMS, "o_k": G.QW, "o_groups": groups(G.QW),
             "o_chunks": chunks(G.QW), "up_bands": G.UP_PC, "h_elems": G.H_ELEMS, "down_k": G.FF,
             "down_groups": groups(G.FF), "down_chunks": chunks(G.FF)}
@@ -262,7 +272,6 @@ def _gguf_op(op: dict) -> dict:
 
 
 def pack_plan(spec: ModelSpec) -> dict:
-    L0 = D.layout(sub_spec(spec, kinds(spec)[0]))
     hid = spec.hidden
     types = {}
     for k in kinds(spec):
@@ -273,15 +282,17 @@ def pack_plan(spec: ModelSpec) -> dict:
             P, d = ple_layout(spec, k), spec.ple_dim
             if d:
                 types[k]["pool"] += [
-                    {"op": "std_perm_gguf", "tensor": T_PLE_GATE, "dst": P.POOL_PG, "nch": q4_chunks(d, hid), "in_dim": hid},
-                    {"op": "std_perm_gguf", "tensor": T_PLE_PROJ, "dst": P.POOL_PP, "nch": q4_chunks(hid, d), "in_dim": d}]
+                    {"op": "std_perm_gguf", "tensor": T_PLE_GATE, "dst": P.POOL_PG, "nch": q4_chunks(d, hid, wq(spec)),
+                     "in_dim": hid},
+                    {"op": "std_perm_gguf", "tensor": T_PLE_PROJ, "dst": P.POOL_PP, "nch": q4_chunks(hid, d, wq(spec)),
+                     "in_dim": d}]
                 types[k]["consts"].append({"op": "put", "tensor": T_PLE_NORM, "dst": P.CD_PLEN, "cap": hid * 2})
             types[k]["consts"].append({"op": "put_f32", "tensor": T_SCALAR, "dst": P.CD_PLES, "cap": 4})
     return {
-        "pool_bytes": pool_bytes(spec), "chunk_bytes": CHUNK,
+        "pool_bytes": pool_bytes(spec), "chunk_bytes": D.chunk_bytes(wq(spec)),
         "layer_types": types,
         # the head is the tied embedding (token_embd), re-quantized to q4_1 when the file is not 4-bit
-        "lm_head": {"pool_bytes": L0.LMHEAD_POOL_BYTES,
+        "lm_head": {"pool_bytes": head_pool_bytes(spec),
                     "ops": [{"op": "std_perm_gguf", "tensor": T_EMBED, "dst": 0,
                              "nch": q4_chunks(D.lm_rows(spec), hid), "in_dim": hid}]},
         "embed": {"tensor": T_EMBED, "dim": hid, "scale": hid ** 0.5},
@@ -319,6 +330,7 @@ def gemm_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
     def run(N: int, K: int, w: str) -> dict:
         return {"op": "run", "kernel": ctx(N, K), "args": [w, f"gemm_x_k{K}", f"gemm_y_n{N}"]}
 
+    q40 = wq(spec) == "q4_0"
     out: dict = {"layer_types": {}, "contexts": {}, "kernels": {}, "globals": {}, "builds": {}}
     wide: dict[int, tuple[int, int, int]] = {}      # head dim -> (heads, kv heads, cache row in bf16) its fa_wide stream reads
     for k in kinds(spec):
@@ -376,8 +388,9 @@ def gemm_route(spec: ModelSpec, max_ctx: int = 4096) -> dict | None:
         out["globals"][f"gemm_x_k{K}"] = K * T * 2
         out["globals"][f"gemm_y_n{N}"] = N * T * 4
         out["builds"][name] = {"design": "gemm_q4_prefill/gemm_q4_prefill.py",
-                               "build_dir": f"gemm_q4_prefill/build_n{N}_k{K}_t{T}",
-                               "env": {"GQP_N": str(N), "GQP_K": str(K), "GQP_T": str(T)}}
+                               "build_dir": f"gemm_q4_prefill/build_n{N}_k{K}_t{T}{'_q40' if q40 else ''}",
+                               "env": {"GQP_N": str(N), "GQP_K": str(K), "GQP_T": str(T),
+                                       **({"GQP_FMT": "q4_0"} if q40 else {})}}
     return out
 
 
@@ -385,7 +398,6 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
     """One dx kernel per kind, all in context `dx` (gx.py: one image, one stream per kind; OPEN-DECODE-ONE-
     CONTEXT); one position table per attention kind (the shared kinds read their owner's), and the host
     stages' keys."""
-    L0 = D.layout(sub_spec(spec, kinds(spec)[0]), max_ctx)
     out = {
         "contexts": {"ln": "ln/final.xclbin", "lm": "lm_head_q4/final.xclbin"},
         "kernels": {"ln": {"context": "ln", "insts": "ln/insts.bin", "build": "ln"},
@@ -395,7 +407,7 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
                  {"op": "run", "kernel": "lm", "args": ["lmpool", "hn", "logits"]}],
         "globals": {"xres": spec.hidden * 4, "zero": spec.hidden * 4, "normw": spec.hidden * 2,
                     "xresf": spec.hidden * 4, "hn": spec.hidden * 2, "logits": D.lm_rows(spec) * 4,
-                    "lmpool": L0.LMHEAD_POOL_BYTES},
+                    "lmpool": head_pool_bytes(spec, max_ctx)},
     }
     for k in kinds(spec):
         s = sub_spec(spec, k)
@@ -446,7 +458,7 @@ def host_stages(spec: ModelSpec) -> dict:
 
 def builds(spec: ModelSpec) -> dict[str, dict]:
     n = D.cores_for(spec)
-    tag = "gxp_" if ple_on_npu() else "gx_"
+    tag = ("gxp_" if ple_on_npu() else "gx_") + ("q40_" if wq(spec) == "q4_0" else "")
     b = {f"dx_{PART[k]}": {"design": "dense/gx.py",
                            "build_dir": f"dense/build_gemma4e_h{spec.hidden}_{tag}{PART[k]}",
                            "env": {"G4_PART": PART[k]}} for k in kinds(spec)}
@@ -465,8 +477,9 @@ def manifest_layout(spec: ModelSpec, max_ctx: int) -> dict:
     s = sub_spec(spec, kinds(spec)[0])
     L = D.layout(s, max_ctx)
     return {"hidden": spec.hidden, "vocab": D.lm_rows(spec), "real_vocab": spec.real_vocab,
-            "chunk_bytes": CHUNK, "pool_bytes": pool_bytes(spec, max_ctx),
-            "lmhead_pool_bytes": L.LMHEAD_POOL_BYTES,
+            "chunk_bytes": D.chunk_bytes(wq(spec)), "pool_bytes": pool_bytes(spec, max_ctx),
+            "lmhead_pool_bytes": head_pool_bytes(spec, max_ctx),
+            **({"lmhead_pack_chunk_bytes": CHUNK} if wq(spec) == "q4_0" else {}),
             "kv_row": L.KV_ROW, "ptab_row": L.PTAB_ROW, "rotary_dim": s.rotary_dim, "rope_theta": spec.rope_theta,
             "rope_inv_freq": [spec.rope_local_theta ** (-2.0 * i / s.rotary_dim) for i in range(s.rotary_dim // 2)],
             "final_logit_softcapping": spec.final_softcap}

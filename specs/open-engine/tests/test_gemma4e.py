@@ -205,13 +205,14 @@ def test_e2b_part_geometry(unvalidated, monkeypatch, e2b, part, hd, rot, ff, n, 
     G, L = R.geo, R.layout
     assert (G.HD, G.ROT, G.FF, G.N_CORES, G.KVH, G.KV_SHARED) == (hd, rot, ff, n, 1, shared)
     assert (L.E_A, L.KV_ROW, L.PTAB_ROW, G.PTAB_ELEMS, G.PTAB_CS_ELEM, G.PTAB_CS_OFF) == (e_a, e_a, 2048, elems, 1, 512)
-    assert G.PER_CALL == 1
+    # q4_1's 12288-wide FFN table leaves room for one 5120-B chunk per element; Q4_0-native's 4608-B chunks fit two
+    assert G.PER_CALL == (2 if G4.wq(e2b) == "q4_0" else 1)
 
 
 def test_only_e2b_caps_the_chunks_per_element(e4b, e2b):
     # the 12288-wide FFN table leaves room for one chunk per element; the generated TUs are shared by every kind
     assert G4.per_call_cap(e4b) is None
-    assert G4.per_call_cap(e2b) == 1
+    assert G4.per_call_cap(e2b) == (None if G4.wq(e2b) == "q4_0" else 1)
 
 
 def test_e2b_manifest_rows_and_sources(unvalidated, e2b):
@@ -236,7 +237,7 @@ def test_manifest_carries_the_host_stages_and_one_gguf_view(unvalidated, e4b):
     assert m["kv_source"] == G4.kv_sources(e4b) and m["layout"]["final_logit_softcapping"] == 30.0
     assert m["family"] == "gemma4e" and "logit_softcap" not in m
     assert m["ple"]["dim"] == 256 and m["ple"]["embed_scale"] == 16.0
-    assert m["gguf"]["kernels"] == m["kernels"] and m["gguf"]["pack"]["chunk_bytes"] == 5120
+    assert m["gguf"]["kernels"] == m["kernels"] and m["gguf"]["pack"]["chunk_bytes"] == DR.chunk_bytes(G4.wq(e4b))
     assert {k: v["kv_row"] for k, v in m["kernels"].items() if "kv_row" in v} == {
         "dx_local": 2048, "dx": 4096, "dx_local_shared": 2048, "dx_shared": 4096}
     g = m["globals"]["ptab"]
@@ -260,8 +261,9 @@ def test_per_layer_input_regions_fit_and_do_not_overlap(unvalidated, monkeypatch
     for k in G4.kinds(spec):
         L, _ = G4.image_geometry(spec, k)
         P = G4.ple_layout(spec, k)
-        pool = [(P.POOL_PG, P.POOL_PP), (P.POOL_PP, P.POOL_PP + hid // 64 * DR.band_bytes(d, "q4_1"))]
-        assert pool[0][0] >= L.POOL_BYTES and pool[0][1] - pool[0][0] == d // 64 * DR.band_bytes(hid, "q4_1")
+        q = G4.wq(spec)
+        pool = [(P.POOL_PG, P.POOL_PP), (P.POOL_PP, P.POOL_PP + hid // 64 * DR.band_bytes(d, q))]
+        assert pool[0][0] >= L.POOL_BYTES and pool[0][1] - pool[0][0] == d // 64 * DR.band_bytes(hid, q)
         assert pool[1][1] <= P.POOL_BYTES <= G4.pool_bytes(spec)
         assert L.CD_BYTES <= P.CD_PLEN and P.CD_PLES >= P.CD_PLEN + hid * 2 and P.CD_PLES + L.ELN <= P.CD_BYTES
         # act: what each stage reads or writes there, in bytes

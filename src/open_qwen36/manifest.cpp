@@ -264,6 +264,7 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
     m.pool_bytes = get<size_t>(lay, "pool_bytes", lw);
     m.lmhead_pool_bytes = get<size_t>(lay, "lmhead_pool_bytes", lw);
     m.lmhead_chunk_bytes = lay.value("lmhead_chunk_bytes", 0ull);
+    m.lmhead_pack_chunk_bytes = lay.value("lmhead_pack_chunk_bytes", 0ull);
     m.kv_row = get<size_t>(lay, "kv_row", lw);
     m.ptab_row = get<size_t>(lay, "ptab_row", lw);
     m.rotary_dim = get<size_t>(lay, "rotary_dim", lw);

@@ -77,7 +77,7 @@
   "v_norm": true,
   "attn_scale": 1.0,
   "final_softcap": 30.0,
-  "quant": "q4_1",
+  "quant": "q4_0",
   "extra": {
     "model": "Gemma4-E4B-IT-NPU2",
     "source": "google/gemma-4-E4B-it config.json; the GGUF derivation agrees (OPEN-FAMILY-GEMMA4)"

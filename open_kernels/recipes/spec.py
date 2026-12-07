@@ -2618,7 +2618,7 @@ def _gemma4e_hf(cfg: Mapping[str, Any], real_vocab: int | None) -> ModelSpec:
         activation="gelu_tanh",
         sandwich_norms=True,
         norm_eps=float(tc.get("rms_norm_eps", 1e-6)),
-        quant="q4_1",
+        quant=_gemma4e_quant(),
         extra={"model_type": cfg.get("model_type", tc.get("model_type")), "source": "hf_config"},
         global_head_dim=ghd if ghd != hd else 0,
         global_rotary_dim=int(float(full.get("partial_rotary_factor", 1.0)) * ghd),
@@ -2630,6 +2630,13 @@ def _gemma4e_hf(cfg: Mapping[str, Any], real_vocab: int | None) -> ModelSpec:
         attn_scale=1.0,
         final_softcap=float(tc.get("final_logit_softcapping") or 0.0),
     )
+
+
+def _gemma4e_quant() -> str:
+    """Gemma 4 E-series pools: Q4_0-native (the QAT Q4_0 GGUF's own blocks, a tenth fewer weight bytes than the q4_1
+    law; the packer refuses any other tensor type). G4E_Q40=0 keeps the q4_1 law, for a Q4_1 GGUF."""
+    import os
+    return "q4_1" if os.environ.get("G4E_Q40") == "0" else "q4_0"
 
 
 GEMMA4_GLOBAL_ROTARY = 0.25   # transformers' partial_rotary_factor for the full layers; llama.cpp carries it as rope_freqs
@@ -2702,7 +2709,7 @@ def _gemma4e_gguf(md: Mapping[str, Any]) -> ModelSpec:
         sandwich_norms=True,
         # the file holds an f32: 1e-6 reads back as 9.99999997e-07, and the HF-derived spec says 1e-06
         norm_eps=float(f"{float(md.get(f'{a}.attention.layer_norm_rms_epsilon', 1e-6)):.6g}"),
-        quant="q4_1",
+        quant=_gemma4e_quant(),
         extra={"architecture": a, "source": "gguf"},
         global_head_dim=ghd if ghd != hd else 0,
         global_rotary_dim=grot,

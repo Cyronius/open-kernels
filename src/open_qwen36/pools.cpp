@@ -2554,7 +2554,9 @@ void pack_consts(const Manifest& m, const LayerType& lt, const WeightFile& f, in
 
 void pack_lmhead(const Manifest& m, const WeightFile& f, uint8_t* out) {
     std::memset(out, 0, m.lmhead_pool_bytes);
-    for (const auto& op : m.lmhead_ops) apply_op(op, f, 0, out, m.lmhead_pool_bytes, m.chunk_bytes, m.real_vocab);
+    // A head on its own chunk law (Gemma 4 E-series: Q4_0-native layers, a q4_1 head requantized from Q6_K).
+    const size_t ch = m.lmhead_pack_chunk_bytes ? m.lmhead_pack_chunk_bytes : m.chunk_bytes;
+    for (const auto& op : m.lmhead_ops) apply_op(op, f, 0, out, m.lmhead_pool_bytes, ch, m.real_vocab);
 }
 
 // Which of (t, h, w) rotary pair i takes. transformers' apply_interleaved_mrope: every pair

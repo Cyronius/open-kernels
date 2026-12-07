@@ -81,15 +81,23 @@ G0 = GEOS[0][1]
 assert len({g.CALL_BYTES for _, g in GEOS}) == 1, "gx.py: the kinds disagree on chunks per weight element"
 CALL_BYTES = G0.CALL_BYTES
 TAB_BYTES = max(g.TAB_BYTES for _, g in GEOS)
-CH = D.chunk_bytes("q4_1")
+QU = G4.wq(SPEC)                                              # q4_0: Q4_0-native chunks, m = -8 d on the core
+Q40 = QU == "q4_0"
+CH = D.chunk_bytes(QU)
+GEMV_DEF = ["-DGEMV_Q4_0_NATIVE=1", "-DGEMV_Q4_PREFIX=gemv_q40"] if Q40 else []
+GYSYM, GMSYM = ("gemv_q40_gy", "gemv_q40_gms") if Q40 else ("gemv_q4_gy", "gemv_q4_gms")
+# debug: G4_NULL=1 compiles the GEMV arithmetic out and keeps every DMA (gemv_q4.h GEMV_NULL), for timing the
+# stream floor; the output is garbage. Not in the build key: give it its own --build-root.
+if os.environ.get("G4_NULL") == "1":
+    GEMV_DEF = GEMV_DEF + ["-DGEMV_NULL"]
 
 
 def per_band(K):
-    return D.band_bytes(K, "q4_1") // CH
+    return D.band_bytes(K, QU) // CH
 
 
 def n_groups(K):
-    return D.band_bytes(K, "q4_1") // CALL_BYTES
+    return D.band_bytes(K, QU) // CALL_BYTES
 
 
 NG_H, PB_H = n_groups(HID), per_band(HID)
@@ -138,8 +146,8 @@ def gx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
     def ef(sym, src, args, flags=OS):
         return ExternalFunction(sym, source_file=str(src), arg_types=args, include_dirs=inc, compile_flags=flags)
 
-    f_gy = ef("gemv_q4_gy", HERE / "gemv_q4_gy.cc", [elem, tab_ty, y_ty, i32, i32, i32])
-    f_gms = ef("gemv_q4_gms", HERE / "gemv_q4_gms.cc", [elem, tab_ty, ms_ty, i32, i32, i32])
+    f_gy = ef(GYSYM, HERE / "gemv_q4_gy.cc", [elem, tab_ty, y_ty, i32, i32, i32], OS + GEMV_DEF)
+    f_gms = ef(GMSYM, HERE / "gemv_q4_gms.cc", [elem, tab_ty, ms_ty, i32, i32, i32], OS + GEMV_DEF)
     f_act = ef("dense_act", HERE / "dense_act.cc", [ms_ty, y_ty])
     f_prep = ef("dense_prep", HERE / "dense_prep.cc", [x_ty, tab_ty, i32, i32])
     f_prepf = ef("dense_prep_f32", HERE / "dense_prep_f32.cc", [x_ty, tab_ty, i32, i32])
@@ -235,7 +243,7 @@ def gx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
 
     def ple_sequence(P, L, a_pool, c_xres, a_consts, a_act, lni, lno, w_prods, x_prod, y_conss):
         A_B, P_B, C_B, ELN, YB = TOT["act"], TOT["pool"], TOT["consts"], L.ELN, BAND_ROWS * 4
-        bb_h, bb_p = D.band_bytes(HID, "q4_1"), D.band_bytes(PLE_D, "q4_1")
+        bb_h, bb_p = D.band_bytes(HID, QU), D.band_bytes(PLE_D, QU)
         pw, py = Pipeline(3), Pipeline(3)
         tg_x = TaskGroup()
         # gate: g = inp_gate . y, one 64-row band on each of cores 0 ..
@@ -275,8 +283,8 @@ def gx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
         for c in range(N):
             for name, j in W.items():
                 rtp[c][j] = words[name]
-        bb = DK.Bands(D.band_bytes(HID, "q4_1"), D.band_bytes(G.QW, "q4_1"), D.band_bytes(G.FF, "q4_1"),
-                      D.band_bytes(HID, "q4_1"))
+        bb = DK.Bands(D.band_bytes(HID, QU), D.band_bytes(G.QW, QU), D.band_bytes(G.FF, QU),
+                      D.band_bytes(HID, QU))
         aout = aout_cs[OWN_IX.index(part)] if part in OWN_IX else None
         if JOIN:
             og = og_cs[part]

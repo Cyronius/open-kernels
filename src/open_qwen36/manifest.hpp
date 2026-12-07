@@ -409,6 +409,7 @@ struct Manifest {
     // layout
     size_t hidden = 0, vocab = 0, real_vocab = 0;
     size_t chunk_bytes = 0, pool_bytes = 0, lmhead_pool_bytes = 0, lmhead_chunk_bytes = 0;
+    size_t lmhead_pack_chunk_bytes = 0;   // the head pool's chunk law when it differs from the layers' (0: chunk_bytes)
     size_t kv_row = 0, ptab_row = 0, rotary_dim = 0, rout_idx_off = 1024;
     double rope_theta = 0;
     std::vector<double> rope_inv_freq;       ///< per rotary pair (rotary_dim / 2 values; Llama 3's scaling is in here)

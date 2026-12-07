@@ -3702,7 +3702,10 @@ void Core::softcap_logits() {
     const double c = w_->final_logit_softcapping;
     if (c <= 0.0) return;
     const float cf = static_cast<float>(c), inv = static_cast<float>(1.0 / c);
-    for (float& z : logits_host_) z = cf * std::tanh(z * inv);
+    // ~1 ms a token serially over a 262,144-row vocab; the same per-element function on every thread
+    float* z = logits_host_.data();
+#pragma omp parallel for
+    for (long long i = 0; i < static_cast<long long>(logits_host_.size()); ++i) z[i] = cf * std::tanh(z[i] * inv);
 }
 
 namespace {

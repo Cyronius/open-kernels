@@ -247,6 +247,16 @@
         "src/open_qwen36/core.cpp": "1fc2473c730b6094d75f5b2bd7869c53cd663cce3e2683589d74fe3885317129",
         "src/open_qwen36/core.hpp": "6487c4b997076eea1672683d06dbb9f788d399aa03a60858cb2dc0ddcf382413"
       }
+    },
+    {
+      "id": "gemma4e-decode-floor",
+      "origin": "open-kernels: Gemma 4 E-series layers on Q4_0-native pools with the head pool on its own chunk law (layout lmhead_pack_chunk_bytes), and the final logit softcap across host threads",
+      "files": {
+        "src/open_qwen36/core.cpp": "7cfff07b09eb9f4bff18badc46d7c7571010579d2017c5f97f59437f632af784",
+        "src/open_qwen36/manifest.cpp": "d781c10ba93d8d2cff81b3f4144d170baa6177a665896ad0d6395edbbaea7677",
+        "src/open_qwen36/manifest.hpp": "c866d4e758838f4d9edb975dbd00baf2b758c3382100f94a0ff116b9b1f76bfa",
+        "src/open_qwen36/pools.cpp": "92572fb1a5cbaa7322fa68da2c83cbf12572a54fccd876ad2c3d102b72619201"
+      }
     }
   ]
 }

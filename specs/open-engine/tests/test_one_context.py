@@ -181,9 +181,10 @@ def test_gemma4_rtp_words(monkeypatch):
     e2b = _g4("gemma4-e2b", monkeypatch, UNSET)
     w = {k: G4.rtp_words(e2b, k) for k in (DENSE_LOCAL, DENSE, DENSE_LOCAL_SHARED, DENSE_SHARED)}
     assert [w[k]["qkv_bands"] for k in w] == [5, 10, 4, 8]
-    assert [(w[k]["og_elems"], w[k]["o_k"], w[k]["o_groups"]) for k in w] == [(1, 2048, 16), (2, 4096, 32)] * 2
+    g = 2 if G4.wq(e2b) == "q4_1" else 1     # q4_1's E2B elements hold one chunk; Q4_0-native's hold two
+    assert [(w[k]["og_elems"], w[k]["o_k"], w[k]["o_groups"]) for k in w] == [(1, 2048, 8 * g), (2, 4096, 16 * g)] * 2
     assert [(w[k]["up_bands"], w[k]["h_elems"], w[k]["down_k"], w[k]["down_groups"]) for k in w] == \
-        [(12, 6, 6144, 48)] * 2 + [(24, 12, 12288, 96)] * 2
+        [(12, 6, 6144, 24 * g)] * 2 + [(24, 12, 12288, 48 * g)] * 2
     e4b = _g4("gemma4-e4b", monkeypatch, UNSET)
     w4 = {k: G4.rtp_words(e4b, k) for k in (DENSE_LOCAL, DENSE, DENSE_LOCAL_SHARED, DENSE_SHARED)}
     assert [w4[k]["qkv_bands"] for k in w4] == [6, 12, 4, 8]
@@ -200,7 +201,7 @@ def test_gemma4_every_qkv_band_lands_once(stem, monkeypatch):
     spec = _g4(stem, monkeypatch, UNSET)
     for kind in G4.kinds(spec):
         L, G = G4.image_geometry(spec, kind)
-        bb, yb = D.band_bytes(G.HID, "q4_1"), D.BAND_ROWS * 4
+        bb, yb = D.band_bytes(G.HID, G4.wq(spec)), D.BAND_ROWS * 4
         bands = []
         for c in range(G.N_CORES):
             n = 0
@@ -225,6 +226,6 @@ def test_e2b_sliding_kinds_move_to_eight_cores(monkeypatch):
     spec = _g4("gemma4-e2b", monkeypatch, UNSET)
     assert D.cores_for(G4.sub_spec(spec, DENSE_LOCAL)) == 4 and G4.image_cores(spec) == 8
     L, G = G4.image_geometry(spec, DENSE_LOCAL)
-    bb = D.band_bytes(G.HID, "q4_1")
+    bb = D.band_bytes(G.HID, G4.wq(spec))
     kv = [D.qkv_segments(G, L, c, bb)[1][0] for c in range(8)]
     assert kv == [L.POOL_K + c * bb for c in range(4)] + [L.POOL_V + c * bb for c in range(4)]

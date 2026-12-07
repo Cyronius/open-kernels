@@ -80,14 +80,14 @@
   "v_norm": true,
   "attn_scale": 1.0,
   "final_softcap": 30.0,
-  "quant": "q4_1",
+  "quant": "q4_0",
   "extra": {
    "model": "Gemma4-E4B-IT-NPU2",
    "source": "google/gemma-4-E4B-it config.json; the GGUF derivation agrees (OPEN-FAMILY-GEMMA4)"
   },
   "ple_dim": 256
  },
- "spec_hash": "sha256:575172a00b9408923ca1550d9532c37839a476a4d840f42ea717cd1c6b89c5dd",
+ "spec_hash": "sha256:4075a51050239b08c4a5cdecf4fef3c4c62a1b125dd94a2696845099a53d014c",
  "build_key": "sha256:fixture",
  "max_ctx_default": 4096,
  "hf_config_check": {
@@ -112,9 +112,10 @@
   "hidden": 2560,
   "vocab": 262144,
   "real_vocab": 262144,
-  "chunk_bytes": 5120,
-  "pool_bytes": 67108864,
+  "chunk_bytes": 4608,
+  "pool_bytes": 60817408,
   "lmhead_pool_bytes": 419430400,
+  "lmhead_pack_chunk_bytes": 5120,
   "kv_row": 2048,
   "ptab_row": 2048,
   "rotary_dim": 256,
@@ -586,56 +587,56 @@
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.attn_k.weight",
-      "dst": 3276800,
+      "dst": 2949120,
       "nch": 160,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.attn_v.weight",
-      "dst": 4096000,
+      "dst": 3686400,
       "nch": 160,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.attn_output.weight",
-      "dst": 4915200,
+      "dst": 4423680,
       "nch": 640,
       "in_dim": 2048
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.ffn_up.weight",
-      "dst": 8192000,
+      "dst": 7372800,
       "nch": 3200,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.ffn_gate.weight",
-      "dst": 24576000,
+      "dst": 22118400,
       "nch": 3200,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.ffn_down.weight",
-      "dst": 40960000,
+      "dst": 36864000,
       "nch": 3200,
       "in_dim": 10240
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.inp_gate.weight",
-      "dst": 57671680,
+      "dst": 52428800,
       "nch": 80,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.proj.weight",
-      "dst": 58081280,
+      "dst": 52797440,
       "nch": 80,
       "in_dim": 256
      }
@@ -862,56 +863,56 @@
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.attn_k.weight",
-      "dst": 6553600,
+      "dst": 5898240,
       "nch": 320,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.attn_v.weight",
-      "dst": 8192000,
+      "dst": 7372800,
       "nch": 320,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.attn_output.weight",
-      "dst": 9830400,
+      "dst": 8847360,
       "nch": 1280,
       "in_dim": 4096
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.ffn_up.weight",
-      "dst": 16384000,
+      "dst": 14745600,
       "nch": 3200,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.ffn_gate.weight",
-      "dst": 32768000,
+      "dst": 29491200,
       "nch": 3200,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.ffn_down.weight",
-      "dst": 49152000,
+      "dst": 44236800,
       "nch": 3200,
       "in_dim": 10240
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.inp_gate.weight",
-      "dst": 66060288,
+      "dst": 59768832,
       "nch": 80,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.proj.weight",
-      "dst": 66469888,
+      "dst": 60137472,
       "nch": 80,
       "in_dim": 256
      }
@@ -1136,42 +1137,42 @@
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.attn_output.weight",
-      "dst": 3276800,
+      "dst": 2949120,
       "nch": 640,
       "in_dim": 2048
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.ffn_up.weight",
-      "dst": 6553600,
+      "dst": 5898240,
       "nch": 3200,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.ffn_gate.weight",
-      "dst": 22937600,
+      "dst": 20643840,
       "nch": 3200,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.ffn_down.weight",
-      "dst": 39321600,
+      "dst": 35389440,
       "nch": 3200,
       "in_dim": 10240
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.inp_gate.weight",
-      "dst": 56623104,
+      "dst": 50331648,
       "nch": 80,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.proj.weight",
-      "dst": 57032704,
+      "dst": 50700288,
       "nch": 80,
       "in_dim": 256
      }
@@ -1390,42 +1391,42 @@
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.attn_output.weight",
-      "dst": 6553600,
+      "dst": 5898240,
       "nch": 1280,
       "in_dim": 4096
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.ffn_up.weight",
-      "dst": 13107200,
+      "dst": 11796480,
       "nch": 3200,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.ffn_gate.weight",
-      "dst": 29491200,
+      "dst": 26542080,
       "nch": 3200,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.ffn_down.weight",
-      "dst": 45875200,
+      "dst": 41287680,
       "nch": 3200,
       "in_dim": 10240
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.inp_gate.weight",
-      "dst": 62914560,
+      "dst": 56623104,
       "nch": 80,
       "in_dim": 2560
      },
      {
       "op": "std_perm_gguf",
       "tensor": "blk.{l}.proj.weight",
-      "dst": 63324160,
+      "dst": 56991744,
       "nch": 80,
       "in_dim": 256
      }
@@ -1733,28 +1734,28 @@
  "builds": {
   "dx_local": {
    "design": "dense/gx.py",
-   "build_dir": "dense/build_gemma4e_h2560_gxp_local",
+   "build_dir": "dense/build_gemma4e_h2560_gxp_q40_local",
    "env": {
     "G4_PART": "local"
    }
   },
   "dx_global": {
    "design": "dense/gx.py",
-   "build_dir": "dense/build_gemma4e_h2560_gxp_global",
+   "build_dir": "dense/build_gemma4e_h2560_gxp_q40_global",
    "env": {
     "G4_PART": "global"
    }
   },
   "dx_local_shared": {
    "design": "dense/gx.py",
-   "build_dir": "dense/build_gemma4e_h2560_gxp_local_shared",
+   "build_dir": "dense/build_gemma4e_h2560_gxp_q40_local_shared",
    "env": {
     "G4_PART": "local_shared"
    }
   },
   "dx_global_shared": {
    "design": "dense/gx.py",
-   "build_dir": "dense/build_gemma4e_h2560_gxp_global_shared",
+   "build_dir": "dense/build_gemma4e_h2560_gxp_q40_global_shared",
    "env": {
     "G4_PART": "global_shared"
    }
@@ -1808,98 +1809,108 @@
   },
   "gemm_n256_k2560": {
    "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-   "build_dir": "gemm_q4_prefill/build_n256_k2560_t256",
+   "build_dir": "gemm_q4_prefill/build_n256_k2560_t256_q40",
    "env": {
     "GQP_N": "256",
     "GQP_K": "2560",
-    "GQP_T": "256"
+    "GQP_T": "256",
+    "GQP_FMT": "q4_0"
    }
   },
   "gemm_n2048_k2560": {
    "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-   "build_dir": "gemm_q4_prefill/build_n2048_k2560_t256",
+   "build_dir": "gemm_q4_prefill/build_n2048_k2560_t256_q40",
    "env": {
     "GQP_N": "2048",
     "GQP_K": "2560",
-    "GQP_T": "256"
+    "GQP_T": "256",
+    "GQP_FMT": "q4_0"
    }
   },
   "gemm_n2560_k256": {
    "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-   "build_dir": "gemm_q4_prefill/build_n2560_k256_t256",
+   "build_dir": "gemm_q4_prefill/build_n2560_k256_t256_q40",
    "env": {
     "GQP_N": "2560",
     "GQP_K": "256",
-    "GQP_T": "256"
+    "GQP_T": "256",
+    "GQP_FMT": "q4_0"
    }
   },
   "gemm_n2560_k2048": {
    "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-   "build_dir": "gemm_q4_prefill/build_n2560_k2048_t256",
+   "build_dir": "gemm_q4_prefill/build_n2560_k2048_t256_q40",
    "env": {
     "GQP_N": "2560",
     "GQP_K": "2048",
-    "GQP_T": "256"
+    "GQP_T": "256",
+    "GQP_FMT": "q4_0"
    }
   },
   "gemm_n2560_k4096": {
    "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-   "build_dir": "gemm_q4_prefill/build_n2560_k4096_t256",
+   "build_dir": "gemm_q4_prefill/build_n2560_k4096_t256_q40",
    "env": {
     "GQP_N": "2560",
     "GQP_K": "4096",
-    "GQP_T": "256"
+    "GQP_T": "256",
+    "GQP_FMT": "q4_0"
    }
   },
   "gemm_n2560_k10240": {
    "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-   "build_dir": "gemm_q4_prefill/build_n2560_k10240_t256",
+   "build_dir": "gemm_q4_prefill/build_n2560_k10240_t256_q40",
    "env": {
     "GQP_N": "2560",
     "GQP_K": "10240",
-    "GQP_T": "256"
+    "GQP_T": "256",
+    "GQP_FMT": "q4_0"
    }
   },
   "gemm_n3072_k2560": {
    "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-   "build_dir": "gemm_q4_prefill/build_n3072_k2560_t256",
+   "build_dir": "gemm_q4_prefill/build_n3072_k2560_t256_q40",
    "env": {
     "GQP_N": "3072",
     "GQP_K": "2560",
-    "GQP_T": "256"
+    "GQP_T": "256",
+    "GQP_FMT": "q4_0"
    }
   },
   "gemm_n4096_k2560": {
    "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-   "build_dir": "gemm_q4_prefill/build_n4096_k2560_t256",
+   "build_dir": "gemm_q4_prefill/build_n4096_k2560_t256_q40",
    "env": {
     "GQP_N": "4096",
     "GQP_K": "2560",
-    "GQP_T": "256"
+    "GQP_T": "256",
+    "GQP_FMT": "q4_0"
    }
   },
   "gemm_n6144_k2560": {
    "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-   "build_dir": "gemm_q4_prefill/build_n6144_k2560_t256",
+   "build_dir": "gemm_q4_prefill/build_n6144_k2560_t256_q40",
    "env": {
     "GQP_N": "6144",
     "GQP_K": "2560",
-    "GQP_T": "256"
+    "GQP_T": "256",
+    "GQP_FMT": "q4_0"
    }
   },
   "gemm_n10240_k2560": {
    "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-   "build_dir": "gemm_q4_prefill/build_n10240_k2560_t256",
+   "build_dir": "gemm_q4_prefill/build_n10240_k2560_t256_q40",
    "env": {
     "GQP_N": "10240",
     "GQP_K": "2560",
-    "GQP_T": "256"
+    "GQP_T": "256",
+    "GQP_FMT": "q4_0"
    }
   }
  },
  "pack": {
-  "pool_bytes": 67108864,
-  "chunk_bytes": 5120,
+  "pool_bytes": 60817408,
+  "chunk_bytes": 4608,
   "lm_head": {
    "pool_bytes": 419430400,
    "ops": [
@@ -2063,14 +2074,14 @@
    "v_norm": true,
    "attn_scale": 1.0,
    "final_softcap": 30.0,
-   "quant": "q4_1",
+   "quant": "q4_0",
    "extra": {
     "model": "Gemma4-E4B-IT-NPU2",
     "source": "google/gemma-4-E4B-it config.json; the GGUF derivation agrees (OPEN-FAMILY-GEMMA4)"
    },
    "ple_dim": 256
   },
-  "spec_hash": "sha256:575172a00b9408923ca1550d9532c37839a476a4d840f42ea717cd1c6b89c5dd",
+  "spec_hash": "sha256:4075a51050239b08c4a5cdecf4fef3c4c62a1b125dd94a2696845099a53d014c",
   "build_key": "sha256:fixture",
   "max_ctx_default": 4096,
   "hf_config_check": {
@@ -2095,9 +2106,10 @@
    "hidden": 2560,
    "vocab": 262144,
    "real_vocab": 262144,
-   "chunk_bytes": 5120,
-   "pool_bytes": 67108864,
+   "chunk_bytes": 4608,
+   "pool_bytes": 60817408,
    "lmhead_pool_bytes": 419430400,
+   "lmhead_pack_chunk_bytes": 5120,
    "kv_row": 2048,
    "ptab_row": 2048,
    "rotary_dim": 256,
@@ -2569,56 +2581,56 @@
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.attn_k.weight",
-       "dst": 3276800,
+       "dst": 2949120,
        "nch": 160,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.attn_v.weight",
-       "dst": 4096000,
+       "dst": 3686400,
        "nch": 160,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.attn_output.weight",
-       "dst": 4915200,
+       "dst": 4423680,
        "nch": 640,
        "in_dim": 2048
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.ffn_up.weight",
-       "dst": 8192000,
+       "dst": 7372800,
        "nch": 3200,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.ffn_gate.weight",
-       "dst": 24576000,
+       "dst": 22118400,
        "nch": 3200,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.ffn_down.weight",
-       "dst": 40960000,
+       "dst": 36864000,
        "nch": 3200,
        "in_dim": 10240
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.inp_gate.weight",
-       "dst": 57671680,
+       "dst": 52428800,
        "nch": 80,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.proj.weight",
-       "dst": 58081280,
+       "dst": 52797440,
        "nch": 80,
        "in_dim": 256
       }
@@ -2845,56 +2857,56 @@
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.attn_k.weight",
-       "dst": 6553600,
+       "dst": 5898240,
        "nch": 320,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.attn_v.weight",
-       "dst": 8192000,
+       "dst": 7372800,
        "nch": 320,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.attn_output.weight",
-       "dst": 9830400,
+       "dst": 8847360,
        "nch": 1280,
        "in_dim": 4096
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.ffn_up.weight",
-       "dst": 16384000,
+       "dst": 14745600,
        "nch": 3200,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.ffn_gate.weight",
-       "dst": 32768000,
+       "dst": 29491200,
        "nch": 3200,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.ffn_down.weight",
-       "dst": 49152000,
+       "dst": 44236800,
        "nch": 3200,
        "in_dim": 10240
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.inp_gate.weight",
-       "dst": 66060288,
+       "dst": 59768832,
        "nch": 80,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.proj.weight",
-       "dst": 66469888,
+       "dst": 60137472,
        "nch": 80,
        "in_dim": 256
       }
@@ -3119,42 +3131,42 @@
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.attn_output.weight",
-       "dst": 3276800,
+       "dst": 2949120,
        "nch": 640,
        "in_dim": 2048
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.ffn_up.weight",
-       "dst": 6553600,
+       "dst": 5898240,
        "nch": 3200,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.ffn_gate.weight",
-       "dst": 22937600,
+       "dst": 20643840,
        "nch": 3200,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.ffn_down.weight",
-       "dst": 39321600,
+       "dst": 35389440,
        "nch": 3200,
        "in_dim": 10240
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.inp_gate.weight",
-       "dst": 56623104,
+       "dst": 50331648,
        "nch": 80,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.proj.weight",
-       "dst": 57032704,
+       "dst": 50700288,
        "nch": 80,
        "in_dim": 256
       }
@@ -3373,42 +3385,42 @@
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.attn_output.weight",
-       "dst": 6553600,
+       "dst": 5898240,
        "nch": 1280,
        "in_dim": 4096
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.ffn_up.weight",
-       "dst": 13107200,
+       "dst": 11796480,
        "nch": 3200,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.ffn_gate.weight",
-       "dst": 29491200,
+       "dst": 26542080,
        "nch": 3200,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.ffn_down.weight",
-       "dst": 45875200,
+       "dst": 41287680,
        "nch": 3200,
        "in_dim": 10240
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.inp_gate.weight",
-       "dst": 62914560,
+       "dst": 56623104,
        "nch": 80,
        "in_dim": 2560
       },
       {
        "op": "std_perm_gguf",
        "tensor": "blk.{l}.proj.weight",
-       "dst": 63324160,
+       "dst": 56991744,
        "nch": 80,
        "in_dim": 256
       }
@@ -3716,28 +3728,28 @@
   "builds": {
    "dx_local": {
     "design": "dense/gx.py",
-    "build_dir": "dense/build_gemma4e_h2560_gxp_local",
+    "build_dir": "dense/build_gemma4e_h2560_gxp_q40_local",
     "env": {
      "G4_PART": "local"
     }
    },
    "dx_global": {
     "design": "dense/gx.py",
-    "build_dir": "dense/build_gemma4e_h2560_gxp_global",
+    "build_dir": "dense/build_gemma4e_h2560_gxp_q40_global",
     "env": {
      "G4_PART": "global"
     }
    },
    "dx_local_shared": {
     "design": "dense/gx.py",
-    "build_dir": "dense/build_gemma4e_h2560_gxp_local_shared",
+    "build_dir": "dense/build_gemma4e_h2560_gxp_q40_local_shared",
     "env": {
      "G4_PART": "local_shared"
     }
    },
    "dx_global_shared": {
     "design": "dense/gx.py",
-    "build_dir": "dense/build_gemma4e_h2560_gxp_global_shared",
+    "build_dir": "dense/build_gemma4e_h2560_gxp_q40_global_shared",
     "env": {
      "G4_PART": "global_shared"
     }
@@ -3791,98 +3803,108 @@
    },
    "gemm_n256_k2560": {
     "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-    "build_dir": "gemm_q4_prefill/build_n256_k2560_t256",
+    "build_dir": "gemm_q4_prefill/build_n256_k2560_t256_q40",
     "env": {
      "GQP_N": "256",
      "GQP_K": "2560",
-     "GQP_T": "256"
+     "GQP_T": "256",
+     "GQP_FMT": "q4_0"
     }
    },
    "gemm_n2048_k2560": {
     "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-    "build_dir": "gemm_q4_prefill/build_n2048_k2560_t256",
+    "build_dir": "gemm_q4_prefill/build_n2048_k2560_t256_q40",
     "env": {
      "GQP_N": "2048",
      "GQP_K": "2560",
-     "GQP_T": "256"
+     "GQP_T": "256",
+     "GQP_FMT": "q4_0"
     }
    },
    "gemm_n2560_k256": {
     "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-    "build_dir": "gemm_q4_prefill/build_n2560_k256_t256",
+    "build_dir": "gemm_q4_prefill/build_n2560_k256_t256_q40",
     "env": {
      "GQP_N": "2560",
      "GQP_K": "256",
-     "GQP_T": "256"
+     "GQP_T": "256",
+     "GQP_FMT": "q4_0"
     }
    },
    "gemm_n2560_k2048": {
     "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-    "build_dir": "gemm_q4_prefill/build_n2560_k2048_t256",
+    "build_dir": "gemm_q4_prefill/build_n2560_k2048_t256_q40",
     "env": {
      "GQP_N": "2560",
      "GQP_K": "2048",
-     "GQP_T": "256"
+     "GQP_T": "256",
+     "GQP_FMT": "q4_0"
     }
    },
    "gemm_n2560_k4096": {
     "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-    "build_dir": "gemm_q4_prefill/build_n2560_k4096_t256",
+    "build_dir": "gemm_q4_prefill/build_n2560_k4096_t256_q40",
     "env": {
      "GQP_N": "2560",
      "GQP_K": "4096",
-     "GQP_T": "256"
+     "GQP_T": "256",
+     "GQP_FMT": "q4_0"
     }
    },
    "gemm_n2560_k10240": {
     "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-    "build_dir": "gemm_q4_prefill/build_n2560_k10240_t256",
+    "build_dir": "gemm_q4_prefill/build_n2560_k10240_t256_q40",
     "env": {
      "GQP_N": "2560",
      "GQP_K": "10240",
-     "GQP_T": "256"
+     "GQP_T": "256",
+     "GQP_FMT": "q4_0"
     }
    },
    "gemm_n3072_k2560": {
     "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-    "build_dir": "gemm_q4_prefill/build_n3072_k2560_t256",
+    "build_dir": "gemm_q4_prefill/build_n3072_k2560_t256_q40",
     "env": {
      "GQP_N": "3072",
      "GQP_K": "2560",
-     "GQP_T": "256"
+     "GQP_T": "256",
+     "GQP_FMT": "q4_0"
     }
    },
    "gemm_n4096_k2560": {
     "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-    "build_dir": "gemm_q4_prefill/build_n4096_k2560_t256",
+    "build_dir": "gemm_q4_prefill/build_n4096_k2560_t256_q40",
     "env": {
      "GQP_N": "4096",
      "GQP_K": "2560",
-     "GQP_T": "256"
+     "GQP_T": "256",
+     "GQP_FMT": "q4_0"
     }
    },
    "gemm_n6144_k2560": {
     "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-    "build_dir": "gemm_q4_prefill/build_n6144_k2560_t256",
+    "build_dir": "gemm_q4_prefill/build_n6144_k2560_t256_q40",
     "env": {
      "GQP_N": "6144",
      "GQP_K": "2560",
-     "GQP_T": "256"
+     "GQP_T": "256",
+     "GQP_FMT": "q4_0"
     }
    },
    "gemm_n10240_k2560": {
     "design": "gemm_q4_prefill/gemm_q4_prefill.py",
-    "build_dir": "gemm_q4_prefill/build_n10240_k2560_t256",
+    "build_dir": "gemm_q4_prefill/build_n10240_k2560_t256_q40",
     "env": {
      "GQP_N": "10240",
      "GQP_K": "2560",
-     "GQP_T": "256"
+     "GQP_T": "256",
+     "GQP_FMT": "q4_0"
     }
    }
   },
   "pack": {
-   "pool_bytes": 67108864,
-   "chunk_bytes": 5120,
+   "pool_bytes": 60817408,
+   "chunk_bytes": 4608,
    "lm_head": {
     "pool_bytes": 419430400,
     "ops": [
