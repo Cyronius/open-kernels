@@ -195,3 +195,11 @@ Phlegm built from `~/code/phlegm-bonsai` (its `open-kernels` is this tree), sequ
   `step_verify`; DFlash 2 there needs a drafter mode, the drafter GGUF and kernels in the model dir, and the bridge's
   verify/commit calls. The narrow verify widths (for short lookup drafts) and pipelining the verify walk (each
   layer is waited on now) are the next speed items.
+
+### 22:40 update: Bonsai 2.5 with the verify image and the Bonsai 2 drafter
+
+Bonsai 2.5's PQ2_0 GGUF on the Bonsai 2 `kernels-verify` set (same sign vectors), the ternary DFlash 2 drafter
+trained on Bonsai 2, 128 greedy tokens, `OFLM_OPEN_VERIFY=1`, busy machine:
+- code: plain 150.3 ms/token, DFlash 2 + verify 78.2 (1.92x), 3.74 tokens a cycle, SPEC IDENTICAL.
+- chat: plain 150.3, DFlash 2 + verify 124.9 (1.20x), 2.32 tokens a cycle, SPEC IDENTICAL.
+The drafter transfers to 2.5 without retraining. Its MTP head is not tried yet.
