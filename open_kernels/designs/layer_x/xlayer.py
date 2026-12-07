@@ -579,6 +579,27 @@ if A is not None:
     # ATTN_RB=2 overflows 16 KB of program memory on its own). recipes/attnknobs.py decides.
     BLOCK = bool(A.BLOCK)
     N_OG = NHL // A.HPO          # og elements one core emits (all of them when ACORES == 1)
+    # OPEN-ATTN-KVSLICE on ax (recipes/attnknobs.qwen35_ax_kvslice): each core reads its own kv head of the window
+    # on its own shim channel, RB rows an element; the tail and the new row as masked blocks. ax.py opts in.
+    KVSL = bool(A.KVSLICE)
+    if KVSL:
+        assert ACORES == KVH and NH % KVH == 0 and RB > 1 and not A.KV_PAIR, "xlayer KVSLICE: one kv head a core"
+        ATTN_FLAGS_KVS = [f for f in ATTN_FLAGS if f != "-DATTN_BLOCK_ONLY=1"] + \
+            ["-DATTN_KVS=1", "-DATTN_KVS_BLOCK_ONLY=1", "-DATTN_INTFP=1", "-DATTN_EXP32=1",
+             f"-DATTN_TREE={int(NHL == 4)}"]                # what ATTN_BLOCK_ONLY turned on at four heads a core
+        if os.environ.get("QWEN35_AX_G5") == "1" and os.environ.get("QWEN35_AX_ACORES8") == "0":   # 4 heads a core: overflows
+            ATTN_FLAGS_KVS += ["-DATTN_G5=1", "-DATTN_KVH_MUL=1", "-DATTN_T8_UNROLL=4", "-DATTN_EXPA=0"]
+        E_W = RB * 2 * HD * 2                                  # one element: RB rows of [K slice | V slice]
+    # ... on 2 cores a kv head at Tile(c, 4) (QWEN35_AX_ACORES8=1): half the heads a core, og joined in two memtiles
+    KV8 = KVSL and os.environ.get("QWEN35_AX_ACORES8", "1") == "1"
+    if KV8:
+        AC8, NHL8 = 2 * KVH, NH // (2 * KVH)
+        assert AC8 == 8 and NHL8 * 2 == A.HPO, "xlayer KV8: 16 heads over 4 kv heads"
+        ATTN_FLAGS_KV8 = [f for f in ATTN_FLAGS_KVS if not f.startswith(("-DATTN_NHL=", "-DATTN_TREE="))] + \
+            [f"-DATTN_NHL={NHL8}"]
+        if os.environ.get("QWEN35_AX_G5", "1") == "1":         # 2 heads a core: the joint-tree G5 scorer (Qwen3-0.6B's)
+            ATTN_FLAGS_KV8 = [f for f in ATTN_FLAGS_KV8 if not f.startswith("-DATTN_T8_UNROLL=")] + \
+                ["-DATTN_G5_JT=1", "-DATTN_G5_JT_U=2"]
 
 
 def attn_types():
@@ -598,17 +619,31 @@ def attn_types():
     a["fml"] = np.ndarray[(2 * A.MLS,), np.dtype[np.float32]]
     a["foacc"] = np.ndarray[(NHL * HD,), np.dtype[np.float32]]
     a["pb"] = np.ndarray[(8 if RB > 1 else 4,), np.dtype[np.int32]]
+    if KVSL:
+        a["kw"] = np.ndarray[(E_W,), np.dtype[np.uint8]]
     return a
 
 
-def attn_kernels(inc, a):
+def attn_kernels(inc, a, kvsl=False):
     """The attention core's kernels, as the list the worker bodies take (`afns`)."""
     u8_1k, b256, b512, f64, f256 = a["u8_1k"], a["b256"], a["b512"], a["f64"], a["f256"]
     fq, fml, foacc, pb_ty = a["fq"], a["fml"], a["foacc"], a["pb"]
 
     def af(sym, args):
         return ExternalFunction(sym, source_file=str(ATTN / f"{sym}.cc"), arg_types=args, include_dirs=inc,
-                                compile_flags=ATTN_FLAGS)
+                                compile_flags=ATTN_FLAGS_KVS if kvsl else ATTN_FLAGS)
+
+    if kvsl:
+        kw = a["kw"]
+        return [af("attn_meta", [u8_1k, u8_1k, b256, b256, f64, pb_ty]),
+                af("attn_q", [u8_1k, b256, f64, fq, np.int32]),
+                af("attn_k", [u8_1k, b256, f64, f256, b512, np.int32]),
+                af("attn_v", [u8_1k, b512, np.int32]),
+                af("attn_init", [foacc, fml]),
+                af("attn_fin", [foacc, fml, u8_1k, u8_1k, b512, np.int32]),
+                af("attn_stepw", [kw, fq, foacc, fml, pb_ty, np.int32]),
+                af("attn_tailw", [kw, fq, foacc, fml, pb_ty, np.int32]),
+                af("attn_step_new", [b512, b512, fq, foacc, fml, np.int32])]
 
     h0_arg = [np.int32] if ACORES > 1 else []                  # only a split needs the head offset
     f_meta = af("attn_meta", [u8_1k, u8_1k, b256, b256, f64, pb_ty])
@@ -630,7 +665,12 @@ def attn_kernels(inc, a):
             [f_meta, f_q, f_k, f_v, f_init, f_step, f_stepn, f_fin] + ([f_stepb] if RB > 1 else []))
 
 
-def attn_fifos(a):
+def attn_fifos(a, kvsl=False):
+    if kvsl:                                   # the window comes on the per-core kw fifos, not the broadcast
+        of_ain = ObjectFifo(a["u8_1k"], name="ain", depth=4)
+        of_aout = ObjectFifo(a["b512"], name="aout", depth=2)
+        of_og = [ObjectFifo(a["b512"], name=f"og{c}", depth=2) for c in range(1, ACORES)]
+        return of_ain, of_aout, of_og, [ObjectFifo(a["kw"], name=f"kw{c}", depth=2) for c in range(ACORES)]
     of_ain = ObjectFifo(a["u8_1k"], name="ain", depth=max(4, 2 * RB + 2))   # a block is acquired at once
     of_aout = ObjectFifo(a["b512"], name="aout", depth=2)
     # Attention over ACORES cores: heads are independent, so each core owns NHL of them
@@ -675,7 +715,7 @@ def _attn_pair(ain, aout, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb,
 
 
 def _attn(ain, aout, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb,
-          fm, fq, fk, fv, fi, fs, fsn, ff, fsb, fsbn, c):
+          fm, fq, fk, fv, fi, fs, fsn, ff, fsb, fsbn, c, kw=None):
     if A.KV_PAIR:
         _attn_pair(ain, aout, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb,
                    fm, fq, fk, fv, fi, fs, fsn, ff, c)
@@ -706,7 +746,18 @@ def _attn(ain, aout, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb,
             o[j] = vout[j]
         aout.release(1)
     fi(oacc, ml)
-    if BLOCK:
+    if kw is not None:
+        # KVSLICE: pb[4] whole blocks, then the padded tail element (pb[6]: 0 or 1), then the new row's block
+        for _ in range_(pb[4]):
+            e = kw.acquire(1)
+            fsb(e, qs, oacc, ml, pb, h0)
+            kw.release(1)
+        for _ in range_(pb[6]):
+            e = kw.acquire(1)
+            fs(e, qs, oacc, ml, pb, h0)
+            kw.release(1)
+        fsn(kout, vout, qs, oacc, ml, h0)
+    elif BLOCK:
         # pb[4] full blocks off the fifo, then ONE peeled block of RB - 1 fifo rows and
         # the new position's row. The host streams exactly RB * (pb[4] + 1) - 1 cached
         # rows (stream_patch::attn_apply), so the two counts cannot drift apart: the
@@ -793,10 +844,26 @@ def _attn_bodies():
     return attn_body, make_attn_body
 
 
-def attn_workers(of_ain, of_aout, of_og, a, afns):
+def _attn_bodies_kvsl():
+    # afns: meta, q, k, v, init, fin, stepw, tailw, step_new
+    def attn_body(ain, kw, aout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb, fm, fq, fk, fv, fi, ff, fsw, ftw, fsn):
+        _attn(ain, aout, aout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb, fm, fq, fk, fv, fi, ftw, fsn, ff,
+              fsw, None, 0, kw)
+
+    def make_attn_body(c):
+        def body(ain, kw, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb, fm, fq, fk, fv, fi, ff, fsw, ftw, fsn):
+            _attn(ain, None, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb, fm, fq, fk, fv, fi, ftw, fsn, ff,
+                  fsw, None, c, kw)
+        return body
+    return attn_body, make_attn_body
+
+
+def attn_workers(of_ain, of_aout, of_og, a, afns, of_kw=None):
     """Core 0 at Tile(2, 3) owns the cache row (aout) and og heads 0..NHL; the rest take the
     same broadcast stream in and drain their own og."""
-    attn_body, make_attn_body = _attn_bodies()
+    attn_body, make_attn_body = _attn_bodies_kvsl() if of_kw else _attn_bodies()
+    kwa = (lambda c: [of_kw[c].cons()]) if of_kw else (lambda c: [])
+    astack = 0x3000 if (of_kw and os.environ.get("QWEN35_AX_G5") == "1") else STACK   # the G5 tree spills past 0x1800
 
     def abufs(c):
         s = "" if c == 0 else str(c)
@@ -805,11 +872,11 @@ def attn_workers(of_ain, of_aout, of_og, a, afns):
                 Buffer(a["kv"], name=f"vout{s}"), Buffer(a["foacc"], name=f"oacc{s}"),
                 Buffer(a["fml"], name=f"ml{s}"), Buffer(a["pb"], name=f"pb{s}")]
 
-    workers = [Worker(attn_body, fn_args=[of_ain.cons(), of_aout.prod()] + abufs(0) + afns,
-                      tile=Tile(2, 3), stack_size=STACK)]
+    workers = [Worker(attn_body, fn_args=[of_ain.cons()] + kwa(0) + [of_aout.prod()] + abufs(0) + afns,
+                      tile=Tile(2, 3), stack_size=astack)]
     for c in range(1, ACORES):
-        workers.append(Worker(make_attn_body(c), fn_args=[of_ain.cons(), of_og[c - 1].prod()] + abufs(c) + afns,
-                              tile=Tile(2 + c, 3), stack_size=STACK))
+        workers.append(Worker(make_attn_body(c), fn_args=[of_ain.cons()] + kwa(c) + [of_og[c - 1].prod()] + abufs(c) + afns,
+                              tile=Tile(2 + c, 3), stack_size=astack))
     return workers
 
 
@@ -940,3 +1007,114 @@ def full_sequence_seq(a_pool, c_xres, a_consts, a_kv, a_act, a_ptab, lni, lno, w
     pw.finish()
     pa_in.finish()
     tg_x.finish()
+
+
+# ---- KV8: the ax attention on 8 cores at Tile(c, 4), two a kv head, one gate element each (QWEN35_AX_ACORES8)
+def attn8_types(a):
+    a = dict(a)
+    a["foacc"] = np.ndarray[(NHL8 * HD,), np.dtype[np.float32]]
+    a["og8"] = np.ndarray[(NHL8 * HD,), np.dtype[bfloat16]]
+    a["ogj8"] = np.ndarray[(4 * NHL8 * HD,), np.dtype[bfloat16]]
+    return a
+
+
+def attn8_kernels(inc, a):
+    u8_1k, b256, b512, f64, f256 = a["u8_1k"], a["b256"], a["b512"], a["f64"], a["f256"]
+    fq, fml, foacc, pb_ty, kw, og = a["fq"], a["fml"], a["foacc"], a["pb"], a["kw"], a["og8"]
+
+    def af(sym, args):
+        return ExternalFunction(sym, source_file=str(ATTN / f"{sym}.cc"), arg_types=args, include_dirs=inc,
+                                compile_flags=ATTN_FLAGS_KV8)
+    return [af("attn_meta", [u8_1k, u8_1k, b256, b256, f64, pb_ty]),
+            af("attn_q", [u8_1k, b256, f64, fq, np.int32]),
+            af("attn_k", [u8_1k, b256, f64, f256, b512, np.int32]),
+            af("attn_v", [u8_1k, b512, np.int32]),
+            af("attn_init", [foacc, fml]),
+            af("attn_fin", [foacc, fml, u8_1k, u8_1k, og, np.int32]),
+            af("attn_stepw", [kw, fq, foacc, fml, pb_ty, np.int32]),
+            af("attn_tailw", [kw, fq, foacc, fml, pb_ty, np.int32]),
+            af("attn_step_new", [b512, b512, fq, foacc, fml, np.int32])]
+
+
+def attn8_fifos(a):
+    """ain (broadcast to all 8), aout (core 0: the new cache row), the two og joins and the 4 kw windows."""
+    of_ain = ObjectFifo(a["u8_1k"], name="ain", depth=4)
+    of_aout = ObjectFifo(a["b512"], name="aout", depth=2)
+    of_ogj = [ObjectFifo(a["ogj8"], name=f"ogj{j}", depth=2) for j in range(2)]
+    subs = []
+    for j in range(2):
+        subs += of_ogj[j].prod().join([k * NHL8 * HD for k in range(4)], tile=Tile(3 + j, 1), depths=[2] * 4,
+                                      obj_types=[a["og8"]] * 4, names=[f"og{4 * j + k}" for k in range(4)])
+    of_kw = [ObjectFifo(a["kw"], name=f"kw{g}", depth=2) for g in range(KVH)]
+    return of_ain, of_aout, of_ogj, subs, of_kw
+
+
+def _attn8(ain, kw, aout, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb,
+           fm, fq, fk, fv, fi, ff, fsw, ftw, fsn, c):
+    h0 = c * NHL8
+    e = ain.acquire(2)
+    fm(e[0], e[1], qn, kn, cs, pb)
+    ain.release(2)
+    for h in range_(A.Q_AIN_ELEMS):
+        e = ain.acquire(1)
+        fq(e, qn, cs, qs, h)
+        ain.release(1)
+    for h in range_(A.K_AIN_ELEMS):
+        e = ain.acquire(1)
+        fk(e, kn, cs, tmp, kout, h)
+        ain.release(1)
+    for h in range_(A.K_AIN_ELEMS):
+        e = ain.acquire(1)
+        fv(e, vout, h)
+        ain.release(1)
+    if aout is not None:
+        o = aout.acquire(1)
+        for j in range_(KVW):
+            o[j] = kout[j]
+        aout.release(1)
+        o = aout.acquire(1)
+        for j in range_(KVW):
+            o[j] = vout[j]
+        aout.release(1)
+    fi(oacc, ml)
+    for _ in range_(pb[4]):
+        e = kw.acquire(1)
+        fsw(e, qs, oacc, ml, pb, h0)
+        kw.release(1)
+    for _ in range_(pb[6]):
+        e = kw.acquire(1)
+        ftw(e, qs, oacc, ml, pb, h0)
+        kw.release(1)
+    fsn(kout, vout, qs, oacc, ml, h0)
+    # gate element i holds heads 2i, 2i + 1 (HPE = 2): exactly core i's
+    for i in range(2 * A.OG_AOUT_ELEMS):
+        g = ain.acquire(1)
+        if i == c:
+            o = ogout.acquire(1)
+            ff(oacc, ml, g, g, o, 0)
+            ogout.release(1)
+        ain.release(1)
+
+
+def attn8_workers(of_ain, of_aout, og_subs, of_kw, a, afns):
+    def make(c):
+        if c == 0:
+            def body(ain, kw, aout, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb, *f):
+                _attn8(ain, kw, aout, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb, *f, 0)
+        else:
+            def body(ain, kw, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb, *f):
+                _attn8(ain, kw, None, ogout, qn, kn, cs, qs, tmp, kout, vout, oacc, ml, pb, *f, c)
+        return body
+
+    def abufs(c):
+        s = str(c)
+        return [Buffer(a["b256"], name=f"qn{s}"), Buffer(a["b256"], name=f"kn{s}"), Buffer(a["f64"], name=f"cs{s}"),
+                Buffer(a["fq"], name=f"qs{s}"), Buffer(a["f256"], name=f"tmp{s}"), Buffer(a["kv"], name=f"kout{s}"),
+                Buffer(a["kv"], name=f"vout{s}"), Buffer(a["foacc"], name=f"oacc{s}"),
+                Buffer(a["fml"], name=f"ml{s}"), Buffer(a["pb"], name=f"pb{s}")]
+    workers = []
+    for c in range(AC8):
+        io = [of_ain.cons(), of_kw[c // 2].cons()] + ([of_aout.prod()] if c == 0 else []) + [og_subs[c].prod()]
+        workers.append(Worker(make(c), fn_args=io + abufs(c) + afns, tile=Tile(c, 4),
+                              stack_size=0x3000 if os.environ.get("QWEN35_AX_G5", "1") == "1" else STACK))
+    return workers

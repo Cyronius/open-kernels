@@ -1351,13 +1351,21 @@ __attribute__((noinline)) inline void attn_rowb_impl(const bfloat16 *const *__re
   {
     const unsigned hb = kSplit ? (unsigned)h0 : 0u;
 #if (ATTN_NH / ATTN_KVH) % ATTN_NHL == 0
+#if ATTN_KVS
+    const unsigned kvh = hb / (kNH / kKVH) - attn_kvb(h0);   // the core's own slice of the window
+#else
     const unsigned kvh = hb / (kNH / kKVH);         // one kv head for all of the core's heads
+#endif
 #endif
     const bfloat16 *q0 = qs + ATTN_QH(hb, 0u) * kHD;
     v32f z[2 * kRB];                                // level 1: [row r: heads 0,1 | heads 2,3]
     for (unsigned hp = 0; hp < 2; ++hp) {
 #if (ATTN_NH / ATTN_KVH) % ATTN_NHL != 0
+#if ATTN_KVS
+      const unsigned kvh = (hb + 2 * hp) / (kNH / kKVH) - attn_kvb(h0);
+#else
       const unsigned kvh = (hb + 2 * hp) / (kNH / kKVH);   // this pair's kv head
+#endif
 #endif
       AIE_LOOP_UNROLL_FULL
       for (unsigned r = 0; r < kRB; ++r)

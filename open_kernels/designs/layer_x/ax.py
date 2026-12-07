@@ -43,6 +43,7 @@ import numpy as np
 import aie.iron as iron
 from aie.iron import CompileTime, In, InOut, Program, Runtime, TaskGroup
 from aie.iron.device import Tile
+from aie.helpers.taplib import TensorAccessPattern
 
 HERE = Path(__file__).parent
 GEMV = HERE.parent / "gemv_q4"
@@ -77,6 +78,11 @@ OG_ITEM_BYTES = 4 if D.KV_PAIR else 2
 # sequence live in xlayer.py, shared with the merged image (ux.py).
 ACORES, NHL = XL.ACORES, XL.NHL
 w_regions, y_regions = XL.w_regions, XL.y_regions
+KVSL = XL.KVSL                                       # OPEN-ATTN-KVSLICE: per-core window fills
+if KVSL and not DENSE:
+    sys.exit("ax.py: KVSLICE is on the dense Qwen3.5 stream only")
+KV8 = KVSL and XL.KV8                                # ... on 8 cores at Tile(c, 4), og joined in two memtiles
+KW_COLS = [3 + c for c in range(XL.KVH if KV8 else ACORES)] if KVSL else []   # free shim MM2S: 0-2 carry lni / x / ain
 
 
 @iron.jit(aiecc_flags=["--alloc-scheme=basic-sequential"])
@@ -85,6 +91,8 @@ def ax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
     t = X.types()
     tl = X.ln_types()
     a = XL.attn_types()
+    if KV8:
+        a = XL.attn8_types(a)
     pool_ty = np.ndarray[(POOL_BYTES,), np.dtype[np.uint8]]
     xres_ty = np.ndarray[(HID,), np.dtype[np.float32]]
     consts_ty = np.ndarray[(CA_BYTES,), np.dtype[np.uint8]]
@@ -95,13 +103,17 @@ def ax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
     inc = include_dirs() + [str(GEMV), str(ATTN), str(X.LN), str(X.LINL), str(X.RT), str(HERE.parent / "moe_experts")]
     K = X.kernels(inc, t)
     L = X.ln_kernels(inc, tl)
-    afns = XL.attn_kernels(inc, a)
+    afns = XL.attn8_kernels(inc, a) if KV8 else XL.attn_kernels(inc, a, kvsl=KVSL)
 
     # ---- fifos
     of_w, of_y, of_x = XL.main_fifos(t)
     w_src = of_w if DENSE else XL.weight_ring(of_w, t, XL.X_WRING_AX)   # OPEN-DECODE-STREAM-LX
     of_lni, of_lno = XL.ln_fifos(tl)
-    of_ain, of_aout, of_og = XL.attn_fifos(a)
+    if KV8:
+        of_ain, of_aout, of_og, og_subs, of_kw = XL.attn8_fifos(a)
+    else:
+        of_ain, of_aout, of_og, *of_kw = XL.attn_fifos(a, kvsl=KVSL)
+        of_kw = of_kw[0] if of_kw else None
 
     def main_body(win, xin, yout, *args):
         B, K = X.unpack_args(args)
@@ -124,12 +136,13 @@ def ax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
         X.moe_body(win, xin, yout, B, K, nx=X.NX_DECODE)
 
     workers = ([XL.ln_worker(of_lni, of_lno, tl, L, entry_fp32=D.XN_F32)] + XL.main_workers(main_body, of_w, of_x, of_y, t, K)
-               + XL.attn_workers(of_ain, of_aout, of_og, a, afns))
+               + (XL.attn8_workers(of_ain, of_aout, og_subs, of_kw, a, afns) if KV8 else
+                  XL.attn_workers(of_ain, of_aout, of_og, a, afns, of_kw)))
 
     bt = X.bt
 
     def dense_sequence(a_pool, c_xres, a_consts, a_kv, a_act, a_ptab, lni, lno, w_prods, x_prod, y_conss,
-                       ain_p, aout_c, og_cs):
+                       ain_p, aout_c, og_cs, kw_ps=None):
         """ONE instruction stream: the MoE stream's attention half with the router dropped,
         then designs/dense/dx.py's steps 5-7 (residual + norm, the FFN, the output residual)."""
         tg_ln = TaskGroup()
@@ -149,16 +162,25 @@ def ax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
             py.drain(y_conss[c], a_act, bt(AA_BYTES, *y_regions(c)[3]))
         pa_out, pa_in = Pipeline(3), Pipeline(3)
         pa_out.drain(aout_c, a_kv, bt(KV_BYTES, KV_ROW, KV_ROW))        # the new row [k' | v'] (attnpos)
-        pa_out.drain(aout_c, a_act, bt(AA_BYTES, AA_OG, NHL * HD * OG_ITEM_BYTES))
-        for c in range(1, ACORES):                                      # heads NHL*c ..
-            pa_out.drain(og_cs[c - 1], a_act, bt(AA_BYTES, AA_OG + c * NHL * HD * OG_ITEM_BYTES, NHL * HD * OG_ITEM_BYTES))
+        if KV8:                                                         # og: cores 0-3, then 4-7, each joined
+            for j in range(2):
+                pa_out.drain(og_cs[j], a_act, bt(AA_BYTES, AA_OG + j * QW, QW))
+        else:
+            pa_out.drain(aout_c, a_act, bt(AA_BYTES, AA_OG, NHL * HD * OG_ITEM_BYTES))
+            for c in range(1, ACORES):                                  # heads NHL*c ..
+                pa_out.drain(og_cs[c - 1], a_act, bt(AA_BYTES, AA_OG + c * NHL * HD * OG_ITEM_BYTES, NHL * HD * OG_ITEM_BYTES))
         pa_in.fill(ain_p, a_consts, bt(CA_BYTES, CA_META, D.E_A))       # [qn | kn]
         pa_in.fill(ain_p, a_ptab, bt(PTAB_BYTES, PTAB_ROW, PTAB_ROW))   # the position record (attnpos)
+        if kw_ps:                                                 # early: it reads only rows earlier tokens wrote
+            for c, kp in enumerate(kw_ps):                        # compiled for one block, sized per token (attnpos)
+                pa_in.fill(kp, a_kv, TensorAccessPattern((1, KV_BYTES), c * HD * 2,
+                                                         [1, XL.RB, 2, HD * 2], [0, KV_ROW, KV_ROW // 2, 1]))
         py.finish(*y_conss)                                       # q, gate, k, v are in DDR
         pa_in.fill(ain_p, a_act, bt(AA_BYTES, AA_QG, QW * 4))
         pa_in.fill(ain_p, a_act, bt(AA_BYTES, AA_KVN, KVW * 4))
         pa_in.fill(ain_p, a_act, bt(AA_BYTES, AA_KVN + KVW * 4, KVW * 4))
-        pa_in.fill(ain_p, a_kv, bt(KV_BYTES, 0, KV_ROW))                # the window: rows [0, nf) (attnpos)
+        if not kw_ps:
+            pa_in.fill(ain_p, a_kv, bt(KV_BYTES, 0, KV_ROW))            # the window: rows [0, nf) (attnpos)
         pa_in.fill(ain_p, a_act, bt(AA_BYTES, AA_QG + QW * 4, QW * 4))
         for c in range(N_CORES):
             pw.fill(w_prods[c], a_pool, bt(POOL_BYTES, *w_regions(c)[4]))
@@ -199,10 +221,11 @@ def ax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
         px.finish()
         pa_in.finish()
 
-    def sequence(a_pool, c_xres, a_consts, a_kv, a_act, a_ptab, lni, lno, w_prods, x_prod, y_conss, ain_p, aout_c, og_cs):
+    def sequence(a_pool, c_xres, a_consts, a_kv, a_act, a_ptab, lni, lno, w_prods, x_prod, y_conss, ain_p, aout_c, og_cs,
+                 *kw_ps):
         if DENSE:
             dense_sequence(a_pool, c_xres, a_consts, a_kv, a_act, a_ptab, lni, lno, w_prods, x_prod, y_conss,
-                           ain_p, aout_c, og_cs)
+                           ain_p, aout_c, og_cs, kw_ps[0] if kw_ps else None)
         elif part == 0 and XL.X_SEQ_FULL:                 # OPEN-DECODE-STREAM-LX: ux's issue order (off: slower here)
             XL.full_sequence_seq(a_pool, c_xres, a_consts, a_kv, a_act, a_ptab, lni, lno, w_prods, x_prod, y_conss,
                                  ain_p, aout_c, og_cs, AA_BYTES, CA_BYTES, KV_BYTES)
@@ -221,7 +244,9 @@ def ax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
                             of_x.prod(tile=Tile(1, 0)),
                             [of_y[c].cons(tile=Tile(c, 0)) for c in range(N_CORES)],
                             of_ain.prod(tile=Tile(2, 0)), of_aout.cons(tile=Tile(1, 0)),
-                            [of_og[c].cons(tile=Tile(3 + c, 0)) for c in range(ACORES - 1)]])
+                            ([of_og[j].cons(tile=Tile(3 + j, 0)) for j in range(2)] if KV8 else
+                             [of_og[c].cons(tile=Tile(3 + c, 0)) for c in range(ACORES - 1)])]
+                       + ([[k.prod(tile=Tile(KW_COLS[g], 0)) for g, k in enumerate(of_kw)]] if KVSL else []))
     return Program(iron.get_current_device(), rt, workers=workers).resolve_program()
 
 
