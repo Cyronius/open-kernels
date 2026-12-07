@@ -286,6 +286,7 @@ struct KernelDesc {
     /// (attn.h ATTN_RB with ATTN_BLOCK_ONLY). The kernel derives its own block count from
     /// the position record, so the two must agree or the fifo deadlocks; 1 = unblocked.
     uint64_t rb = 1;
+    uint64_t rb_win = 1;                     ///< attnpos: the window walked in blocks of rb_win (ATTN_BLOCK_WIN)
     /// attnpos / attnrows: this kernel's KV row and position record, in bytes. A model whose
     /// layer types have different attention geometry (Gemma 4: head dim 256 and 512) builds a
     /// kernel per type, each patched with its own; absent in the manifest = the layout's.

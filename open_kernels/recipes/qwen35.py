@@ -524,9 +524,11 @@ def _gguf_proj(spec: ModelSpec, op: dict) -> dict:
     if not name:
         raise OpRangeError(f"gguf view: no GGUF form for the projection {op['tensor']}")
     hd, kd, vd, kh = spec.head_dim, spec.lin_key_dim, spec.lin_value_dim, spec.lin_key_heads
-    kinds = {"std_perm": "q35_mat", "q8_perm": "q35_q8", "bf16_gemm": "q35_bf16"}
+    kinds = {"std_perm": "q35_mat", "q8_perm": "q35_q8", "bf16_gemm": "q35_bf16", "t2_perm": "q35_t2"}
     g = {"op": kinds[op["op"]], "tensor": M._G + name, "dst": op["dst"],
          "nch": op["nch"], "in_dim": op["in_dim"]}
+    if op["op"] == "t2_perm":
+        g["chunk_bytes"] = op["chunk_bytes"]
     if op.get("split"):
         g["split"] = op["split"]
     if op.get("via"):
@@ -538,7 +540,8 @@ def _gguf_proj(spec: ModelSpec, op: dict) -> dict:
         g.update(M.gguf_vtile(spec, 2 * kh * kd, vd))
     elif stem == "self_attn.gate_proj.weight":
         g.update(M.gguf_vtile(spec, 0, vd))
-    elif stem == "linear_attn.ssm_out_proj.weight":
+    elif stem == "linear_attn.ssm_out_proj.weight" and not spec.hadamard:
+        # PrismML's rotated GGUF keeps ssm_out's columns grouped (prism.hadamard.gdn_v_grouped)
         g.update(M.gguf_vtile(spec, 0, vd, axis=1))
     return g
 
@@ -547,7 +550,10 @@ def _gguf_op(spec: ModelSpec, op: dict) -> dict:
     """One container pack op of this family's plan -> the q35_* op that writes it from the GGUF."""
     o, t = op["op"], op.get("tensor", "")
     stem = t.replace("model.layers.{l}.", "")
-    if o in ("std_perm", "q8_perm"):
+    if o == "t2_perm" and t == "lm_head.weight":
+        return {"op": "q35_t2", "tensor": M.GGUF_GLOBALS[t], "dst": op["dst"], "nch": op["nch"],
+                "in_dim": op["in_dim"], "chunk_bytes": op["chunk_bytes"]}
+    if o in ("std_perm", "q8_perm", "t2_perm"):
         return _gguf_proj(spec, op)
     if o == "lmhead_q8":
         return {"op": "q35_lmhead", "tensor": M.GGUF_GLOBALS[t], "dst": op["dst"], "in_dim": op["in_dim"]}
@@ -641,10 +647,14 @@ def gguf_view(spec: ModelSpec, base: dict) -> dict | None:
     """The manifest's `gguf` section: the manifest itself (kernels, programs, block
     route, layouts) with every pack op -- the layers' pool and consts, the head, and the route's own
     `pack` weights -- translated by `_gguf_op`, in the same order at the same offsets."""
-    if spec.hadamard or not (gguf_block_view(spec) or Q8_ROLES <= spec.q8_roles):
+    if not (spec.hadamard or gguf_block_view(spec) or Q8_ROLES <= spec.q8_roles):
         return None
     import copy
     g = copy.deepcopy({k: v for k, v in base.items() if k != "gguf"})
+    if spec.hadamard and os.environ.get("QWEN35_PRISM_BLOCK") != "1":
+        # PrismML GGUF: decode-image prefill until the engine carries the t2 block route (OPEN-GEMM-T2)
+        for lt in g["layer_types"].values():
+            lt.pop("gemm_block", None)
     flash, bf16 = gguf_flash_view(spec), gguf_bf16_view(spec)
     if flash or bf16:
         route = gemm_route(spec, flash=flash, bf16=bf16)
@@ -691,6 +701,8 @@ def quant_for_gguf(spec: ModelSpec, path) -> dict | None:
         layer, _, stem = layer_and_name.partition(".")
         if scope == "blk" and layer.isdecimal() and int(layer) < spec.num_layers and stem in GGUF_PROJ_SUFFIXES:
             types.add(tensor["type"])
+    if types == {"PQ2_0"}:
+        return None                          # PrismML ternary: q4_1 here, then t2 (spec_from_model_dir)
     if types and not types <= Q4_EXACT_GGUF:
         return {r: "q8" for r in sorted(Q8_ROLES)}
     return None

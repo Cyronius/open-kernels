@@ -871,7 +871,8 @@ def _common_dense(spec: ModelSpec) -> Common:
 def ffn_geometry(spec: ModelSpec) -> Ffn:
     n = LIMITS["n_cols"]
     hid, ff = spec.hidden, spec.intermediate
-    fp32 = bool(down_split(spec)) and norm_split(spec)
+    # dux.py's t2 main core reads xn, og and xm in one element count, so t2 keeps the bf16 xm (OFLM #161)
+    fp32 = bool(down_split(spec)) and norm_split(spec) and spec.quant != "t2"
     return Ffn(
         FF=ff, UP_PC=ff // BAND_ROWS // n, DOWN_PC=hid // BAND_ROWS // n,
         MS_U=0, MS_G=BAND_ROWS, MS_FLOATS=FFN_MS_FLOATS,

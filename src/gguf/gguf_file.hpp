@@ -35,7 +35,7 @@ public:
         Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, Q8_K = 15,
         IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20,
         IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, I8 = 24, I16 = 25, I32 = 26,
-        I64 = 27, F64 = 28, IQ1_M = 29, BF16 = 30, MXFP4 = 39, NVFP4 = 40,
+        I64 = 27, F64 = 28, IQ1_M = 29, BF16 = 30, MXFP4 = 39, NVFP4 = 40, PQ2_0 = 142,
     };
 
     struct TensorInfo {
@@ -104,6 +104,14 @@ public:
     /// std_perm_gguf's scales). `tensor` is a GGUF name, without "blk.N." for a per-layer one.
     /// Only a power of two is accepted, so the fold is exact.
     void set_fold(const std::string& tensor, float factor);
+    // PrismML's rotated ternary GGUF (OPEN-CONVERT-PRISM-TERNARY): folds its explicit signs at read time.
+    bool prism_setup();
+    bool prism() const { return prism_block_ != 0; }
+    const std::vector<float>* col_signs(const std::string& name) const;
+    const std::vector<float>* row_signs(const std::string& name) const;
+    const std::vector<float>& prism_og_signs() const { return prism_og_; }
+    size_t prism_block() const { return prism_block_; }
+    std::vector<int32_t> kv_i32_array(const std::string& key) const;
     float fold(const std::string& name) const;
     bool rope_interleaved = false;
     /// A metadata STRING array in file order. `meta_` keeps only small arrays,
@@ -126,6 +134,11 @@ private:
     std::map<std::string, double> num_;             // float keys, exact
     std::map<std::string, size_t> arrays_;           // file offsets of typed array values
     std::map<std::string, float> folds_;
+    std::map<std::string, std::vector<float>> col_signs_, row_signs_;   // by stem, as folds_
+    std::vector<float> prism_inverse_;                                  // the embedding's un-rotation signs
+    std::vector<float> prism_og_;
+    size_t prism_block_ = 0;
+    std::string stem(const std::string& name) const;
     /// One row of `dim` values starting at `row`, in the tensor's own block layout.
     /// No bounds check: callers (embed_row, f32_all) decide what a row is.
     void dequant_row(const TensorInfo& t, size_t row, size_t dim, float* out) const;
