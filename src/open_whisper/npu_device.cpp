@@ -15,16 +15,23 @@
 
 #include "npu_device.hpp"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "xrt/experimental/xrt_ext.h"
+#include "xrt/experimental/xrt_elf.h"
+#include "xrt/experimental/xrt_kernel.h"
 #include "xrt/xrt_bo.h"
 #include "xrt/xrt_device.h"
 #include "xrt/xrt_kernel.h"
@@ -126,11 +133,14 @@ std::vector<size_t> json_size_array(const std::string &t,
 // ext::bo takes no group id. On npu2 there is a single memory group for the
 // data arguments, so this is not a lost constraint -- but if a future device
 // had more, ext mode would need revisiting.
-xrt::bo make_data_bo(const xrt::device &dev, const xrt::kernel &k, size_t bytes,
-                     int group) {
+xrt::bo make_data_bo(const xrt::device &dev, size_t bytes, int group) {
   constexpr size_t kMB = 1024 * 1024;
   const size_t padded = (bytes + kMB - 1) / kMB * kMB;
   xrt::bo b = [&]() -> xrt::bo {
+    if (group < 0) {  // Full ELF argument buffers are device-wide ext BOs.
+      const bool pad = g_bo_mode == BoMode::host_only_1m || g_bo_mode == BoMode::ext_1m;
+      return xrt::ext::bo(dev, pad ? padded : bytes);
+    }
     switch (g_bo_mode) {
       case BoMode::host_only:
         return xrt::bo(dev, bytes, XRT_BO_FLAGS_HOST_ONLY, group);
@@ -143,15 +153,145 @@ xrt::bo make_data_bo(const xrt::device &dev, const xrt::kernel &k, size_t bytes,
     }
     return xrt::bo(dev, bytes, XRT_BO_FLAGS_HOST_ONLY, group);
   }();
-  (void)k;
   g_last_align = alignment_of(b.map<void *>());
   return b;
 }
+
+// XRT requires distinct run objects for repeated invocations in one runlist.
+class LayerRuns {
+public:
+  xrt::run &next(const xrt::kernel &kernel, uint64_t layer_id) {
+    if (layer_id_ != layer_id) {
+      layer_id_ = layer_id;
+      used_ = 0;
+    }
+    if (used_ == runs_.size()) runs_.emplace_back(kernel);
+    return runs_[used_++];
+  }
+
+private:
+  std::vector<xrt::run> runs_;
+  uint64_t layer_id_ = 0;
+  size_t used_ = 0;
+};
+
+class EncoderElf {
+public:
+  EncoderElf(const xrt::device &dev, const std::string &path)
+      : context_(dev, xrt::elf(path)) {}
+
+  xrt::kernel kernel(const std::string &family, const std::string &stream) {
+    prepare(family);
+    return xrt::ext::kernel(context_, family + ":" + stream);
+  }
+
+  void reset() {
+    invalidate();
+    configuration = {};
+  }
+
+  void invalidate() { active_.reset(); }
+
+  EncoderConfiguration configuration;
+
+  void configure(const std::string &family) {
+    if (active_ == family) return;
+    // Firmware skips a repeated load of the same empty PDI. Alternate the
+    // two variants so every real family change resets the array.
+    auto &stream = configure_.at(family)[next_variant_];
+    next_variant_ ^= 1;
+    if (recording_) {
+      layer_runlist_->add(stream.batch.next(stream.kernel, layer_recording_id_));
+      ++recording_->configures;
+      active_ = family;
+      return;
+    }
+    active_.reset();
+    const double start = now_s();
+    stream.immediate.start();
+    if (stream.immediate.wait() != ERT_CMD_STATE_COMPLETED)
+      throw std::runtime_error("Whisper ELF could not configure " + family);
+    configuration.seconds += now_s() - start;
+    ++configuration.runs;
+    active_ = family;
+  }
+
+  bool recording() const { return static_cast<bool>(recording_); }
+  uint64_t layer_recording_id() const { return layer_recording_id_; }
+
+  void add_to_encoder_layer(const xrt::run &run) { layer_runlist_->add(run); }
+
+  void record_encoder_layer() {
+    if (recording_) throw std::logic_error("Whisper encoder layer already recording");
+    if (!layer_runlist_) layer_runlist_.emplace(context_);
+    recording_ = LayerRecording{active_, next_variant_};
+    ++layer_recording_id_;
+  }
+
+  void finish_encoder_layer() {
+    if (!recording_) throw std::logic_error("Whisper encoder layer was not recorded");
+    const uint64_t configures = recording_->configures;
+    recording_.reset();
+    const double start = now_s();
+    try {
+      layer_runlist_->execute();
+      layer_runlist_->wait();
+    } catch (...) {
+      active_.reset();
+      layer_runlist_.reset();
+      throw;
+    }
+    configuration.layer_batch_seconds += now_s() - start;
+    ++configuration.layer_batches;
+    configuration.batched_runs += configures;
+    configuration.runs += configures;
+    layer_runlist_->reset();
+  }
+
+  void cancel_encoder_layer() {
+    if (!recording_) return;
+    active_ = recording_->start_family;
+    next_variant_ = recording_->start_variant;
+    recording_.reset();
+    layer_runlist_->reset();
+  }
+
+private:
+  struct LayerRecording {
+    std::optional<std::string> start_family;
+    size_t start_variant;
+    uint64_t configures = 0;
+  };
+
+  struct ConfigureStream {
+    explicit ConfigureStream(xrt::kernel k) : kernel(std::move(k)), immediate(kernel) {}
+    xrt::kernel kernel;
+    xrt::run immediate;
+    LayerRuns batch;
+  };
+
+  void prepare(const std::string &family) {
+    if (configure_.count(family)) return;
+    const std::string name = "main:cfg_" + family;
+    configure_.emplace(family, std::array<ConfigureStream, 2>{
+        ConfigureStream(xrt::ext::kernel(context_, name + "_a")),
+        ConfigureStream(xrt::ext::kernel(context_, name + "_b"))});
+  }
+
+  xrt::hw_context context_;
+  std::map<std::string, std::array<ConfigureStream, 2>> configure_;
+  std::optional<xrt::runlist> layer_runlist_;
+  std::optional<LayerRecording> recording_;
+  uint64_t layer_recording_id_ = 0;
+  std::optional<std::string> active_;
+  size_t next_variant_ = 0;
+};
 
 }  // namespace
 
 struct Device::Impl {
   xrt::device device{0};
+  std::unique_ptr<EncoderElf> encoder;
 };
 
 void set_bo_mode(BoMode m) { g_bo_mode = m; }
@@ -167,16 +307,52 @@ const char *bo_mode_name() {
   return "?";
 }
 
-Device::Device() : impl_(std::make_unique<Impl>()) {}
+Device::Device() : Device(std::string{}) {}
+
+Device::Device(const std::string &encoder_elf) : impl_(std::make_unique<Impl>()) {
+  if (!encoder_elf.empty())
+    impl_->encoder = std::make_unique<EncoderElf>(impl_->device, encoder_elf);
+}
 Device::~Device() = default;
+
+bool Device::has_encoder_elf() const { return static_cast<bool>(impl_->encoder); }
+
+void Device::reset_encoder_configuration() {
+  if (impl_->encoder) impl_->encoder->reset();
+}
+
+void Device::invalidate_encoder_configuration() {
+  if (impl_->encoder) impl_->encoder->invalidate();
+}
+
+void Device::record_encoder_layer() { impl_->encoder->record_encoder_layer(); }
+void Device::finish_encoder_layer() { impl_->encoder->finish_encoder_layer(); }
+void Device::cancel_encoder_layer() { impl_->encoder->cancel_encoder_layer(); }
+
+EncoderConfiguration Device::encoder_configuration() const {
+  return impl_->encoder ? impl_->encoder->configuration : EncoderConfiguration{};
+}
 
 struct Design::Impl {
   xrt::hw_context ctx;
   xrt::kernel kernel;
+  EncoderElf *encoder = nullptr;
+  struct ElfStream {
+    xrt::kernel kernel;
+    std::string family;
+    LayerRuns layer_runs;
+  };
+  std::vector<ElfStream> elf_streams;
+
+  void add_elf_stream(const std::string &family, const std::string &stream) {
+    elf_streams.push_back({encoder->kernel(family, stream), family});
+  }
+
   xrt::bo bo_instr;
   std::vector<xrt::bo> alt_instr;        // slots 1..n
   std::vector<size_t> alt_instr_words;
   size_t active_instr = 0;
+  std::vector<xrt::bo> backing;          // parent buffers for staged views
   std::vector<xrt::bo> bos;               // slot 0 for each argument
   std::vector<std::vector<xrt::bo>> alt;  // per argument, slots 1..n
   std::vector<size_t> active;             // per argument, which slot is bound
@@ -190,6 +366,28 @@ struct Design::Impl {
   int inflight = 0;         // dispatches submitted and not yet reaped
   double occupied_since = 0.0;
 
+  int data_group(size_t i) const {
+    return encoder ? -1 : kernel.group_id(static_cast<int>(3 + i));
+  }
+
+  void load_xclbin(xrt::device &device, const std::string &path,
+                   const std::string &insts, const std::string &prefix) {
+    const auto xclbin = xrt::xclbin(path);
+    ctx = xrt::hw_context(device, device.register_xclbin(xclbin));
+    for (const auto &entry : xclbin.get_kernels()) {
+      const std::string name = entry.get_name();
+      if (name.rfind(prefix, 0) != 0) continue;
+      kernel = xrt::kernel(ctx, name);
+      const auto instr = read_file(insts);
+      n_instr_words = instr.size() / sizeof(uint32_t);
+      bo_instr = xrt::bo(device, instr.size(), XCL_BO_FLAGS_CACHEABLE, kernel.group_id(1));
+      std::memcpy(bo_instr.map<void *>(), instr.data(), instr.size());
+      bo_instr.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+      return;
+    }
+    throw std::runtime_error(path + ": no '" + prefix + "' kernel in the xclbin");
+  }
+
   // Every access goes through here, so host_ptr/sync/dispatch can never
   // disagree about which buffer is live.
   xrt::bo &live(size_t i) {
@@ -198,7 +396,9 @@ struct Design::Impl {
   }
 };
 
-Design::Design(Device &dev, const std::string &dir)
+Design::Design(Device &dev, const std::string &dir) : Design(dev, dir, {}) {}
+
+Design::Design(Device &dev, const std::string &dir, const std::string &first_stream)
     : impl_(std::make_unique<Impl>()) {
   std::ifstream jf(dir + "/design.json");
   if (!jf) throw std::runtime_error("cannot open " + dir + "/design.json");
@@ -292,29 +492,15 @@ Design::Design(Device &dev, const std::string &dir)
   output_index_ = info_.buffer_bytes.size() - 1;   // output is always last
 
   auto &d = *dev.impl();
-  auto xclbin = xrt::xclbin(dir + "/final.xclbin");
-  auto uuid = d.device.register_xclbin(xclbin);
-  impl_->ctx = xrt::hw_context(d.device, uuid);
+  if (d.encoder) {
+    impl_->encoder = d.encoder.get();
+    impl_->add_elf_stream("gemm", first_stream);
+  } else {
+    impl_->load_xclbin(d.device, dir + "/final.xclbin", dir + "/insts.bin", "MLIR_AIE");
+  }
 
-  std::string kname;
-  for (const auto &k : xclbin.get_kernels())
-    if (k.get_name().rfind("MLIR_AIE", 0) == 0) { kname = k.get_name(); break; }
-  if (kname.empty())
-    throw std::runtime_error(dir + ": no MLIR_AIE kernel in the xclbin");
-  impl_->kernel = xrt::kernel(impl_->ctx, kname);
-
-  auto instr = read_file(dir + "/insts.bin");
-  impl_->n_instr_words = instr.size() / sizeof(uint32_t);
-  impl_->bo_instr = xrt::bo(d.device, instr.size(), XCL_BO_FLAGS_CACHEABLE,
-                            impl_->kernel.group_id(1));
-  std::memcpy(impl_->bo_instr.map<void *>(), instr.data(), instr.size());
-  impl_->bo_instr.sync(XCL_BO_SYNC_BO_TO_DEVICE);
-
-  // Data buffers start at kernel argument 3.
   for (size_t i = 0; i < info_.buffer_bytes.size(); ++i)
-    impl_->bos.push_back(make_data_bo(
-        d.device, impl_->kernel, info_.buffer_bytes[i],
-        impl_->kernel.group_id(static_cast<int>(3 + i))));
+    impl_->bos.push_back(make_data_bo(d.device, info_.buffer_bytes[i], impl_->data_group(i)));
   impl_->alt.resize(info_.buffer_bytes.size());
   impl_->active.assign(info_.buffer_bytes.size(), 0);
   dev_ = &dev;
@@ -337,37 +523,48 @@ Design::Design(Device &dev, const std::string &xclbin_path,
   output_index_ = info_.buffer_bytes.size() - 1;
 
   auto &d = *dev.impl();
-  auto xclbin = xrt::xclbin(xclbin_path);
-  auto uuid = d.device.register_xclbin(xclbin);
-  impl_->ctx = xrt::hw_context(d.device, uuid);
-
-  std::string kname;
-  for (const auto &k : xclbin.get_kernels())
-    if (k.get_name().rfind(kernel_name_prefix, 0) == 0) { kname = k.get_name(); break; }
-  if (kname.empty())
-    throw std::runtime_error(xclbin_path + ": no '" + kernel_name_prefix +
-                             "' kernel in the xclbin");
-  impl_->kernel = xrt::kernel(impl_->ctx, kname);
-
-  auto instr = read_file(insts_path);
-  impl_->n_instr_words = instr.size() / sizeof(uint32_t);
-  impl_->bo_instr = xrt::bo(d.device, instr.size(), XCL_BO_FLAGS_CACHEABLE,
-                            impl_->kernel.group_id(1));
-  std::memcpy(impl_->bo_instr.map<void *>(), instr.data(), instr.size());
-  impl_->bo_instr.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  if (d.encoder) {
+    impl_->encoder = d.encoder.get();
+    impl_->add_elf_stream("fa", "attention");
+  } else {
+    impl_->load_xclbin(d.device, xclbin_path, insts_path, kernel_name_prefix);
+  }
 
   for (size_t i = 0; i < info_.buffer_bytes.size(); ++i)
-    impl_->bos.push_back(make_data_bo(
-        d.device, impl_->kernel, info_.buffer_bytes[i],
-        impl_->kernel.group_id(static_cast<int>(3 + i))));
+    impl_->bos.push_back(make_data_bo(d.device, info_.buffer_bytes[i], impl_->data_group(i)));
   impl_->alt.resize(info_.buffer_bytes.size());
   impl_->active.assign(info_.buffer_bytes.size(), 0);
   dev_ = &dev;
 }
 
+Design::Design(Device &dev, const std::vector<size_t> &buffer_bytes,
+               const std::string &family, const std::string &stream)
+    : impl_(std::make_unique<Impl>()), dev_(&dev) {
+  auto &d = *dev.impl();
+  if (!d.encoder || buffer_bytes.size() < 2)
+    throw std::runtime_error("Whisper named stream requires an encoder ELF and data buffers");
+  info_.name = family + ":" + stream;
+  info_.buffer_bytes = buffer_bytes;
+  output_index_ = buffer_bytes.size() - 1;
+  impl_->encoder = d.encoder.get();
+  impl_->add_elf_stream(family, stream);
+  for (size_t bytes : buffer_bytes)
+    impl_->bos.push_back(make_data_bo(d.device, bytes, -1));
+  impl_->alt.resize(buffer_bytes.size());
+  impl_->active.assign(buffer_bytes.size(), 0);
+}
+
 Design::~Design() = default;
 
-size_t Design::load_instr(const std::string &path) {
+size_t Design::load_instr(const std::string &path) { return load_instr(path, {}); }
+
+size_t Design::load_instr(const std::string &path, const std::string &stream,
+                          const std::string &family) {
+  if (impl_->encoder) {
+    const std::string selected_family = family.empty() ? impl_->elf_streams.front().family : family;
+    impl_->add_elf_stream(selected_family, stream);
+    return impl_->elf_streams.size() - 1;
+  }
   auto &d = *dev_->impl();
   auto instr = read_file(path);
   xrt::bo bo(d.device, instr.size(), XCL_BO_FLAGS_CACHEABLE,
@@ -380,10 +577,29 @@ size_t Design::load_instr(const std::string &path) {
 }
 
 void Design::bind_instr(size_t slot) {
-  if (slot > impl_->alt_instr.size())
+  const size_t count = impl_->encoder ? impl_->elf_streams.size() : impl_->alt_instr.size() + 1;
+  if (slot >= count)
     throw std::runtime_error(info_.name + ": no instr slot " +
                              std::to_string(slot));
   impl_->active_instr = slot;
+}
+
+void Design::patch_instr(size_t slot,
+                         std::initializer_list<std::pair<size_t, uint32_t>> patches) {
+  if (impl_->encoder || slot == 0 || slot > impl_->alt_instr.size() || !patches.size())
+    throw std::invalid_argument(info_.name + ": expected a loaded XCLBIN instruction slot and patches");
+  auto &bo = impl_->alt_instr[slot - 1];
+  const size_t words = impl_->alt_instr_words[slot - 1];
+  size_t first = words, last = 0;
+  for (const auto& patch : patches) {
+    const size_t index = patch.first;
+    if (index >= words) throw std::out_of_range(info_.name + ": instruction patch outside stream");
+    first = std::min(first, index);
+    last = std::max(last, index);
+  }
+  auto *data = bo.map<uint32_t *>();
+  for (auto [index, value] : patches) data[index] = value;
+  bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, (last - first + 1) * sizeof(uint32_t), first * sizeof(uint32_t));
 }
 
 size_t Design::stage(size_t arg_index, const void *data, size_t bytes) {
@@ -398,9 +614,7 @@ size_t Design::stage(size_t arg_index, const void *data, size_t bytes) {
                              std::to_string(info_.buffer_bytes[arg_index]));
   auto &d = *dev_->impl();
   auto &slots = impl_->alt.at(arg_index);
-  slots.push_back(make_data_bo(
-      d.device, impl_->kernel, bytes,
-      impl_->kernel.group_id(static_cast<int>(3 + arg_index))));
+  slots.push_back(make_data_bo(d.device, bytes, impl_->data_group(arg_index)));
   std::memcpy(slots.back().map<void *>(), data, bytes);
   slots.back().sync(XCL_BO_SYNC_BO_TO_DEVICE);
   return slots.size();     // slot 0 is the design's own buffer
@@ -408,14 +622,14 @@ size_t Design::stage(size_t arg_index, const void *data, size_t bytes) {
 
 size_t Design::probe_alloc(size_t chunk_bytes, size_t count, bool verbose) {
   auto &d = *dev_->impl();
-  const int group = impl_->kernel.group_id(3);
+  const int group = impl_->data_group(0);
   std::vector<xrt::bo> held;
   held.reserve(count);
   size_t ok = 0;
   for (size_t i = 0; i < count; ++i) {
     try {
       const double t0 = now_s();
-      xrt::bo b = make_data_bo(d.device, impl_->kernel, chunk_bytes, group);
+      xrt::bo b = make_data_bo(d.device, chunk_bytes, group);
       // TOUCH it. A buffer that is allocated but never written may not have
       // committed pages, so an untouched probe would report a ceiling that
       // does not exist.
@@ -425,10 +639,10 @@ size_t Design::probe_alloc(size_t chunk_bytes, size_t count, bool verbose) {
       held.push_back(std::move(b));
       ++ok;
       if (verbose)
-        std::printf("    %3zu: %6.1f MB cumulative %7.1f MB  (%6.1f ms)\n",
+        std::fprintf(stderr, "    %3zu: %6.1f MB cumulative %7.1f MB  (%6.1f ms)\n",
                     i + 1, chunk_bytes / 1e6, (i + 1) * chunk_bytes / 1e6, ms);
     } catch (const std::exception &e) {
-      std::printf("    FAILED at buffer %zu (%.1f MB cumulative): %s\n",
+      std::fprintf(stderr, "    FAILED at buffer %zu (%.1f MB cumulative): %s\n",
                   i + 1, (i + 1) * chunk_bytes / 1e6, e.what());
       break;
     }
@@ -444,10 +658,62 @@ size_t Design::stage_alloc(size_t arg_index, size_t bytes) {
                              std::to_string(info_.buffer_bytes[arg_index]));
   auto &d = *dev_->impl();
   auto &slots = impl_->alt.at(arg_index);
-  slots.push_back(make_data_bo(
-      d.device, impl_->kernel, bytes,
-      impl_->kernel.group_id(static_cast<int>(3 + arg_index))));
+  slots.push_back(make_data_bo(d.device, bytes, impl_->data_group(arg_index)));
   return slots.size();
+}
+
+size_t Design::stage_alias(size_t arg_index, Design &source, size_t source_arg,
+                           size_t source_slot, size_t bytes) {
+  if (!impl_->encoder || impl_->encoder != source.impl_->encoder ||
+      bytes > info_.buffer_bytes.at(arg_index))
+    throw std::runtime_error(info_.name + ": incompatible shared ELF buffer");
+  const auto &bo = source_slot == 0 ? source.impl_->bos.at(source_arg)
+                                  : source.impl_->alt.at(source_arg).at(source_slot - 1);
+  if (bo.size() < bytes)
+    throw std::runtime_error(info_.name + ": shared ELF buffer is too small");
+  auto &slots = impl_->alt.at(arg_index);
+  slots.push_back(bo);
+  return slots.size();
+}
+
+size_t Design::stage_slices(size_t arg_index, const void *data, size_t count) {
+  const size_t stride = info_.buffer_bytes.at(arg_index);
+  if (!impl_->encoder || !stride || stride % 4096 || !count || count > SIZE_MAX / stride)
+    throw std::runtime_error(info_.name + ": invalid staged buffer slices");
+  auto &parent = impl_->backing.emplace_back(make_data_bo(dev_->impl()->device, count * stride, -1));
+  std::memcpy(parent.map<void *>(), data, count * stride);
+  parent.sync(XCL_BO_SYNC_BO_TO_DEVICE);
+  auto &slots = impl_->alt.at(arg_index);
+  const size_t first = slots.size() + 1;
+  slots.reserve(slots.size() + count);
+  for (size_t i = 0; i < count; ++i)
+    slots.emplace_back(parent, stride, i * stride);
+  return first;
+}
+
+size_t Design::stage_views(size_t arg_index, const Design &source, size_t source_arg,
+                           size_t stride, size_t bytes, size_t count) {
+  const auto &parent = source.impl_->bos.at(source_arg);
+  if (!source.impl_->encoder || !stride || stride % 4096 ||
+      !count || !bytes || bytes > info_.buffer_bytes.at(arg_index) || parent.size() < bytes ||
+      count - 1 > (parent.size() - bytes) / stride)
+    throw std::runtime_error(info_.name + ": invalid views of a shared ELF buffer");
+  // Device-wide ELF buffers also serve legacy xclbin arguments, as with
+  // share_encoder_buffer. Keep the backing BO alive for every staged view.
+  impl_->backing.push_back(parent);
+  auto &slots = impl_->alt.at(arg_index);
+  const size_t first = slots.size() + 1;
+  slots.reserve(slots.size() + count);
+  for (size_t i = 0; i < count; ++i)
+    slots.emplace_back(parent, bytes, i * stride);
+  return first;
+}
+
+void Design::share_encoder_buffer(size_t arg, const Design &source, size_t source_arg) {
+  if (!source.impl_->encoder ||
+      info_.buffer_bytes.at(arg) != source.info_.buffer_bytes.at(source_arg))
+    throw std::runtime_error(info_.name + ": incompatible cross-context encoder buffer");
+  impl_->bos.at(arg) = source.impl_->bos.at(source_arg);
 }
 
 void *Design::slot_ptr(size_t arg_index, size_t slot) {
@@ -467,16 +733,24 @@ void *Design::host_ptr(size_t index) {
   return impl_->live(index).map<void *>();
 }
 
-void Design::sync_to_device(size_t index, size_t bytes) {
-  xrt::bo &b = impl_->live(index);
-  if (bytes == 0) bytes = b.size();
-  b.sync(XCL_BO_SYNC_BO_TO_DEVICE, bytes, 0);
+uint64_t Design::buffer_address(size_t index) {
+  return impl_->live(index).address();
 }
 
-void Design::sync_from_device(size_t index, size_t bytes) {
+void Design::sync_to_device(size_t index, size_t bytes, size_t offset) {
   xrt::bo &b = impl_->live(index);
-  if (bytes == 0) bytes = b.size();
-  b.sync(XCL_BO_SYNC_BO_FROM_DEVICE, bytes, 0);
+  if (offset > b.size() || bytes > b.size() - offset)
+    throw std::out_of_range(info_.name + ": device upload outside buffer");
+  if (bytes == 0) bytes = b.size() - offset;
+  b.sync(XCL_BO_SYNC_BO_TO_DEVICE, bytes, offset);
+}
+
+void Design::sync_from_device(size_t index, size_t bytes, size_t offset) {
+  xrt::bo &b = impl_->live(index);
+  if (offset > b.size() || bytes > b.size() - offset)
+    throw std::out_of_range(info_.name + ": device read outside buffer");
+  if (bytes == 0) bytes = b.size() - offset;
+  b.sync(XCL_BO_SYNC_BO_FROM_DEVICE, bytes, offset);
 }
 
 // The slot-addressed pair. Deliberately NOT routed through live(): the whole
@@ -510,25 +784,44 @@ Dispatch &Dispatch::operator=(Dispatch &&) noexcept = default;
 Dispatch Design::submit() {
   const double t_enter = now_s();
   const size_t ai = impl_->active_instr;
-  xrt::bo &instr = ai == 0 ? impl_->bo_instr : impl_->alt_instr[ai - 1];
-  const uint32_t n_words = static_cast<uint32_t>(
-      ai == 0 ? impl_->n_instr_words : impl_->alt_instr_words[ai - 1]);
-  // opcode 3 is "run a DPU instruction sequence" in the mlir-aie host contract.
   xrt::run r;
-  switch (impl_->bos.size()) {
-    case 2:
-      r = impl_->kernel(3, instr, n_words, impl_->live(0), impl_->live(1));
-      break;
-    case 3:
-      r = impl_->kernel(3, instr, n_words, impl_->live(0), impl_->live(1),
-                        impl_->live(2));
-      break;
-    case 4:
-      r = impl_->kernel(3, instr, n_words, impl_->live(0), impl_->live(1),
-                        impl_->live(2), impl_->live(3));
-      break;
-    default:
-      throw std::runtime_error(info_.name + ": unsupported buffer count");
+  if (impl_->encoder) {
+    const auto &stream = impl_->elf_streams[ai];
+    impl_->encoder->configure(stream.family);
+    r = xrt::run(stream.kernel);
+    for (size_t i = 0; i < impl_->bos.size(); ++i)
+      r.set_arg(static_cast<int>(i), impl_->live(i));
+    r.start();
+  } else {
+    xrt::bo &instr = ai == 0 ? impl_->bo_instr : impl_->alt_instr[ai - 1];
+    const uint32_t n_words = static_cast<uint32_t>(
+        ai == 0 ? impl_->n_instr_words : impl_->alt_instr_words[ai - 1]);
+    // Opcode 3 runs a DPU instruction sequence in the mlir-aie host contract.
+    switch (impl_->bos.size()) {
+      case 2:
+        r = impl_->kernel(3, instr, n_words, impl_->live(0), impl_->live(1));
+        break;
+      case 3:
+        r = impl_->kernel(3, instr, n_words, impl_->live(0), impl_->live(1),
+                          impl_->live(2));
+        break;
+      case 4:
+        r = impl_->kernel(3, instr, n_words, impl_->live(0), impl_->live(1),
+                          impl_->live(2), impl_->live(3));
+        break;
+      case 8:
+        r = impl_->kernel(3, instr, n_words, impl_->live(0), impl_->live(1),
+                          impl_->live(2), impl_->live(3), impl_->live(4),
+                          impl_->live(5), impl_->live(6), impl_->live(7));
+        break;
+      case 9:
+        r = impl_->kernel(3, instr, n_words, impl_->live(0), impl_->live(1),
+                          impl_->live(2), impl_->live(3), impl_->live(4),
+                          impl_->live(5), impl_->live(6), impl_->live(7), impl_->live(8));
+        break;
+      default:
+        throw std::runtime_error(info_.name + ": unsupported buffer count");
+    }
   }
   Dispatch h;
   h.impl_ = std::make_unique<Dispatch::Impl>();
@@ -566,6 +859,15 @@ void Design::wait(Dispatch &h) {
 }
 
 void Design::dispatch_only() {
+  if (impl_->encoder && impl_->encoder->recording()) {
+    auto &stream = impl_->elf_streams[impl_->active_instr];
+    impl_->encoder->configure(stream.family);
+    auto &run = stream.layer_runs.next(stream.kernel, impl_->encoder->layer_recording_id());
+    for (size_t i = 0; i < impl_->bos.size(); ++i)
+      run.set_arg(static_cast<int>(i), impl_->live(i));
+    impl_->encoder->add_to_encoder_layer(run);
+    return;
+  }
   Dispatch h = submit();
   wait(h);
 }

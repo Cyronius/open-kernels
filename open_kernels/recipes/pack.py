@@ -238,13 +238,20 @@ def requant_q4_1(chunks) -> np.ndarray:
     code = np.ascontiguousarray(src[:, 512:]).view(np.int8)                          # [n, 8192]
     v = (code[:, _CODE_IDX].astype(np.float32)
          * sc[:, _META_IDX].astype(np.float32)).reshape(n, BLOCK, NBLOCK, BLOCK)
+    return pack_q4_1_tiles(v)
+
+
+def pack_q4_1_tiles(values: np.ndarray) -> np.ndarray:
+    """Quantize float tiles [tile, row, 32-channel group, channel] to Q4_1."""
+    v = np.asarray(values, np.float32).reshape(-1, BLOCK, NBLOCK, BLOCK)
+    n = len(v)
     mn = v.min(-1)
     mx = v.max(-1)
     m_u = _bf16_floor(mn)
     m = _bf16_to_f32(m_u).astype(np.float32)
     d_u = _bf16_ceil(((mx - m).astype(np.float32) / np.float32(15)).astype(np.float32))
     d = _bf16_to_f32(d_u).astype(np.float32)
-    inv = np.where(d > np.float32(0), np.float32(1) / d, np.float32(0)).astype(np.float32)
+    inv = np.divide(np.float32(1), d, out=np.zeros_like(d), where=d > 0)
     t = ((v - m[..., None]).astype(np.float32) * inv[..., None]).astype(np.float32) + np.float32(0.5)
     nib = np.clip(t.astype(np.int32), 0, 15).astype(np.uint8)
     out = np.zeros((n, CH), np.uint8)

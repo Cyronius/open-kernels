@@ -8,12 +8,12 @@
 #include <vector>
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::fprintf(stderr,"usage: whisper-context-check MODEL.gguf CROSS_KV.f32 OUTPUT.f32\n");
+    if (argc != 4 && argc != 5) {
+        std::fprintf(stderr,"usage: whisper-context-check MODEL.gguf CROSS_KV.f32 OUTPUT.f32 [KERNEL_DIR]\n");
         return 2;
     }
     open_qwen36::GgufFile weights(argv[1]);
-    auto decoder = ow::Decoder::from_gguf(weights);
+    auto decoder = ow::Decoder::from_gguf(weights, argc == 5 ? argv[4] : "");
     using G = ow::DecoderGeometry;
     std::vector<float> memory(1500 * 10240);
     std::ifstream features(argv[2], std::ios::binary);

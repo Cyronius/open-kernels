@@ -60,7 +60,7 @@ namespace ow {
 
 enum class XkvPrecision { FP32, BF16 };
 enum class WeightPrecision { BF16, INT8 };
-enum class HeadPrecision { BF16, INT8, INT8X };
+enum class HeadPrecision { BF16, INT8, INT8X, NPU };
 
 XkvPrecision parse_xkv_precision();       // OW_DEC_XKV
 WeightPrecision parse_weight_precision(); // OW_DEC_W

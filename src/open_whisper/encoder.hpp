@@ -28,14 +28,16 @@ namespace ow {
 // call took, not a hardware trace.
 struct Timers {
   double im2col = 0, bf16 = 0, layer_norm = 0, gelu = 0, bias = 0, residual = 0;
-  double attention = 0;
+  double attention = 0, encoder_norm = 0, encoder_stem = 0, cross_cache = 0;
+  double npu_frontend = 0;
   // attention(), split: the two GEMMs a kernel set could take, and the softmax
   // that stays on the host whatever happens to them. Only filled when
   // OW_ATTN_PHASES=1, because the split costs about 2% of the call.
   AttnPhases attn_phases;
-  // OW_ATTN=npu only: the NPU attention path's own three stages (repack,
-  // dispatch, readback+scatter). Zero on the default host path.
+  // NPU attention timings, including either device QKV preparation or
+  // host repack and readback.
   FaPhases fa_phases;
+  npue::npu::EncoderConfiguration configuration;
   double npu_in = 0, npu_dispatch = 0, npu_out = 0;
   // Dispatch time split by stream, so the array's cost can be compared against
   // each shape's own DRAM traffic rather than against one aggregate.
@@ -60,14 +62,22 @@ using StageHook = std::function<void(const std::string &name, const float *data,
 
 class Encoder {
 public:
+  enum class TiledWeights { Retain, ReleaseAfterStaging };
+
   // Throws on anything weights.hpp/kernels.hpp throw on: a container this
   // build does not recognise, a kernel set that does not match it, or no
   // usable NPU device.
-  Encoder(const std::string &model_dir, const std::string &kernels_dir_hint);
+  Encoder(const std::string &model_dir, const std::string &kernels_dir_hint,
+          TiledWeights tiled_weights = TiledWeights::Retain, bool resident_worker = false);
 
   // Full forward pass over one 30 s window. `mel` is [128, 3000] row-major
   // (channel-major, as Whisper's feature extractor produces it).
-  void encode(const float *mel, const StageHook &hook = nullptr);
+  void encode(const float *mel, const StageHook &hook = nullptr, bool pack_cross_cache = false);
+  void stage_frontend(const Frontend &frontend);
+  void encode_pcm(const int16_t *pcm, size_t length, bool pack_cross_cache = false);
+  bool share_cross_cache(npue::npu::Design &decoder, size_t arg) const {
+    return kernels_->share_cross_cache(decoder, arg);
+  }
 
   // Teacher forcing: run ONE encoder layer from an externally supplied
   // [1500, 1280] input (e.g. a golden enc.hidden.<i>), independent of
@@ -85,7 +95,7 @@ public:
   // (0..3), valid after encode(). d_model wide each; xkv() is the raw fused
   // [1500, 10240] = k0|v0|k1|v1|k2|v2|k3|v3.
   const std::vector<float> &xkv() const { return xkv_; }
-  const std::vector<float> &enc_out() const { return enc_out_; }   // [1500,1280]
+  const std::vector<float> &enc_out() const;  // [1500,1280], downloads on demand
 
   const KernelSet &kernel_set() const { return *kernels_; }
   const Weights &weights() const { return *weights_; }
@@ -96,15 +106,29 @@ public:
   const std::string &attn_summary() const { return attn_summary_; }
   const std::string &host_fast_summary() const { return host_fast_summary_; }
   bool host_fast() const { return host_fast_; }
+  bool fused_fc1() const { return kernels_->fused_fc1(); }
+  bool device_attention() const { return fa_attn_ && fa_attn_->device_layout(); }
+  bool fused_qkv() const { return device_attention() && kernels_->fused_qkv_design(); }
+  bool qkv_native_weights() const { return fused_qkv() && kernels_->qkv_native_weights(); }
+  bool packed_qk_attention() const { return fused_qkv() && kernels_->packed_qk_attention(); }
+  bool fc1_native_operands() const { return resident_norm() && kernels_->fc1_native_operands(); }
+  bool native_ffn_handoff() const { return fc1_native_operands() && kernels_->native_ffn_handoff(); }
+  bool shared_native_ffn() const { return native_ffn_handoff() && kernels_->shared_native_ffn(); }
+  bool device_frontend() const { return device_stem() && kernels_->device_frontend(); }
+  bool device_stem() const { return resident_norm() && kernels_->device_stem(); }
+  bool resident_norm() const { return host_fast_ && kernels_->resident_norm(); }
+  bool mapped_gemm_input() const { return mapped_gemm_input_; }
 
   Timers timers;
 
 private:
+  void encode_window(const float *mel, const int16_t *pcm, size_t length,
+                     const StageHook &hook, bool pack_cross_cache);
   // Runs one encoder layer IN PLACE on a [Geometry::max_src_pos-rounded-up,
   // d_model] buffer already zero-padded beyond `real_rows`. Shared by
   // encode()'s chained path and run_layer_from()'s isolated one.
   void run_layer(int64_t layer, float *x /* [m_padded, d_model] */, int64_t real_rows,
-                int64_t m_padded);
+                int64_t m_padded, bool resident = false);
 
   std::unique_ptr<npue::npu::Device> device_;
   std::unique_ptr<Weights> weights_;
@@ -119,13 +143,10 @@ private:
   bool use_fa_attn_ = false;
   std::string attn_summary_, host_fast_summary_;
   bool host_fast_ = false;
+  bool mapped_gemm_input_ = false;
 
-  // Staged B slots, filled once at construction.
-  size_t conv1_slot_ = 0, conv2_slot_ = 0, xkv_slot_ = 0;
-  struct LayerSlots { size_t qkv = 0, o = 0, fc1 = 0, fc2 = 0; };
-  std::vector<LayerSlots> layer_slots_;
-
-  std::vector<float> enc_out_;   // [1500, 1280], set by encode()
+  mutable std::vector<float> enc_out_;   // [1500, 1280]
+  mutable bool enc_out_device_ = false;
   std::vector<float> xkv_;       // [1500, 10240], set by encode()
 
   // run_layer()'s scratch, allocated on the first layer and reused by every

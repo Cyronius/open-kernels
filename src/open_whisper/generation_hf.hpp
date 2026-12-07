@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace whisper_hf {
@@ -36,6 +37,8 @@ namespace whisper_hf {
 ///       field and the path.
 struct GenerationConfig {
     int decoder_start_token_id = -1;  ///< <|startoftranscript|>, 50258 for turbo
+    int prev_sot_token_id = -1;      ///< optional <|startofprev|> used for text prompts
+    std::vector<std::pair<int, int>> alignment_heads;
     int eos_token_id = -1;            ///< 50257
     int no_timestamps_token_id = -1;  ///< 50364
     int max_length = -1;              ///< total sequence cap (prompt + generated), 448
@@ -89,6 +92,9 @@ struct GenerationConfig {
 ///       logits to a multiple of 32 and "the pad tail must never win a sample"
 ///       (whisper_engine.hpp). Matches torch.argmax's first-index-wins tie break.
 int argmax(const std::vector<float>& logits, int vocab_size);
+
+double log_probability(const std::vector<float>& logits, int vocab_size, int token);
+int sample_token(const std::vector<float>& logits, int vocab_size, double temperature, double unit);
 
 /// \brief Port of `WhisperGenerationMixin.detect_language`'s scoring step: mask every
 ///        id NOT in `lang_ids` to -inf, then argmax. `sot_logits` is the logits

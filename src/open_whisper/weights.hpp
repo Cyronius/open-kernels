@@ -13,8 +13,11 @@
 //
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace open_qwen36 {
@@ -37,8 +40,18 @@ std::vector<uint16_t> tile_b(const float *mat, int64_t K, int64_t N, int64_t tk,
 // fp32 -> bf16 bits, round-to-nearest-even.
 uint16_t bf16_rne(float x);
 
+// The fused encoder epilogues read four eight-channel FP32 bias groups.
+void pack_encoder_bias_tile(void *output, const float *bias);
+std::vector<uint8_t> pack_qkv_bfp16(const std::vector<uint16_t> &tiled,
+                                   const std::vector<float> &bias, bool packed_qk = false);
+std::vector<uint8_t> pack_fc1_bfp16(const std::vector<uint16_t> &tiled,
+                                   const std::vector<float> &bias);
+
+std::vector<uint8_t> pack_fc2_bfp16(const std::vector<uint16_t> &tiled);
+
 struct LayerWeights {
   std::vector<uint16_t> qkv_B, o_B, fc1_B, fc2_B;      // tiled bf16
+  size_t qkv_slot = 0, qkv_fused_slot = 0, o_slot = 0, fc1_slot = 0, fc2_slot = 0, fc1_gelu_slot = 0, fc2_native_slot = 0;
   std::vector<float> qkv_bias, o_bias, fc1_bias, fc2_bias;
   std::vector<float> ln1_w, ln1_b, ln2_w, ln2_b;
 };
@@ -62,6 +75,12 @@ struct Geometry {
 
 class Weights {
 public:
+  // Copies one tiled matrix into its device slot before returning.
+  using Stager = std::function<size_t(const uint16_t *, size_t)>;
+  using BiasStager = std::function<std::pair<size_t, size_t>(
+      const std::vector<uint16_t> &, const std::vector<float> &)>;
+  using NativeStager = std::function<std::pair<size_t, size_t>(const std::vector<uint16_t> &)>;
+
   // The GGUF-direct path (the same pattern as the other open engines): a
   // llama.cpp `whisper` GGUF read through the shared GgufFile, dequantized on
   // the host, mapped from its modern `enc.`/`dec.` names onto the container's
@@ -71,9 +90,13 @@ public:
   // embedding tables (ggml [d, pos]/[d, vocab]) need a transpose.
   static Weights from_gguf(const open_qwen36::GgufFile &gf,
                            int64_t tile_k, int64_t tile_n,
-                           int64_t mac_s, int64_t mac_t);
+                           int64_t mac_s, int64_t mac_t,
+                           const Stager &stage = {}, bool retain_tiled_weights = true,
+                           const BiasStager &stage_fc1 = {}, const BiasStager &stage_qkv = {},
+                           const NativeStager &stage_fc2 = {});
 
   std::vector<uint16_t> conv1_B, conv2_B, xkv_B;        // tiled bf16
+  size_t conv1_slot = 0, conv2_slot = 0, xkv_slot = 0;
   std::vector<float> conv1_bias, conv2_bias, pos, ln_w, ln_b, xkv_bias;
   std::vector<LayerWeights> layers;   // size Geometry::n_enc
 

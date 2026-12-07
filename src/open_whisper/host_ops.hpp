@@ -168,7 +168,7 @@ void gelu_bias_bf16_fast(const float *c, int64_t rows, int64_t cols, const float
 // pass). No fp32 `h` buffer is written to memory; a small per-thread register
 // footprint carries each row's output before it is rounded and stored.
 void layer_norm_bf16_fast(const float *x, const float *w, const float *b, int64_t rows,
-                          int64_t cols, uint16_t *out_bf);
+                          int64_t cols, uint16_t *out_bf, int64_t output_stride = 0);
 
 // x[r,:] += c[r,:] + bias[:], fusing what the exact path runs as THREE passes
 // (memcpy C -> scratch, scratch += bias, x += scratch) into one that reads

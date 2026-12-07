@@ -327,7 +327,8 @@ void gelu_bias_bf16_fast(const float *c, int64_t rows, int64_t cols, const float
 }
 
 void layer_norm_bf16_fast(const float *x, const float *w, const float *b, int64_t rows,
-                          int64_t cols, uint16_t *out_bf) {
+                          int64_t cols, uint16_t *out_bf, int64_t output_stride) {
+  if (output_stride == 0) output_stride = cols;
 #pragma omp parallel for schedule(static) num_threads(::ow::omp_threads())
   for (int64_t r = 0; r < rows; ++r) {
     const float *xr = x + r * cols;
@@ -343,7 +344,7 @@ void layer_norm_bf16_fast(const float *x, const float *w, const float *b, int64_
     }
     var /= static_cast<double>(cols);
     const double inv_std = 1.0 / std::sqrt(var + 1e-5);
-    uint16_t *obr = out_bf + r * cols;
+    uint16_t *obr = out_bf + r * output_stride;
 #if defined(__AVX2__)
     const __m256 muv = _mm256_set1_ps(static_cast<float>(mu));
     const __m256 invv = _mm256_set1_ps(static_cast<float>(inv_std));
@@ -371,6 +372,7 @@ void layer_norm_bf16_fast(const float *x, const float *w, const float *b, int64_
     for (int64_t c = 0; c < cols; ++c)
       obr[c] = to_bf16(static_cast<float>((xr[c] - mu) * inv_std) * w[c] + b[c]);
 #endif
+    std::fill(obr + cols, obr + output_stride, uint16_t{0});
   }
 }
 

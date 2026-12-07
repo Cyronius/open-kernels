@@ -18,6 +18,7 @@
 #endif
 
 #include "host_ops.hpp"
+#include "weights.hpp"
 
 namespace ow {
 namespace {
@@ -167,7 +168,8 @@ bool fa_kernel_present(const std::string &fa_dir) {
          file_exists(fa_dir + "/fa.json");
 }
 
-FaAttention::FaAttention(npue::npu::Device &dev, const std::string &fa_dir) {
+FaAttention::FaAttention(npue::npu::Device &dev, const std::string &fa_dir, bool packed_qk)
+    : packed_qk_(packed_qk) {
   xclbin_path_ = fa_dir + "/air.xclbin";
   const std::string insts_path = fa_dir + "/air.insts.bin";
   if (!file_exists(xclbin_path_))
@@ -193,16 +195,65 @@ FaAttention::FaAttention(npue::npu::Device &dev, const std::string &fa_dir) {
       static_cast<size_t>(kHeads) * static_cast<size_t>(kSeqPad) *
       static_cast<size_t>(kHeadDim) * sizeof(uint16_t);
   const std::vector<size_t> buffers = {buf_bytes, buf_bytes, buf_bytes, buf_bytes};
-  design_ = std::make_unique<npue::npu::Design>(dev, xclbin_path_, insts_path, buffers,
-                                                "MLIR_AIE");
+  if (packed_qk_)
+    design_ = std::make_unique<npue::npu::Design>(dev, buffers, "fa_qk", "row_major");
+  else
+    design_ = std::make_unique<npue::npu::Design>(dev, xclbin_path_, insts_path, buffers, "MLIR_AIE");
 
-  std::printf("  fa attn    %s (%zu B, fnv1a %s)\n", xclbin_path_.c_str(),
+  std::fprintf(stderr, "  fa attn    %s (%zu B, fnv1a %s)\n", xclbin_path_.c_str(),
              xclbin_bytes_, xclbin_hash_.c_str());
-  std::printf("  fa kernel  %s (%s, fp32_state=%s, mlir-aie %s, peano %s)\n",
+  std::fprintf(stderr, "  fa kernel  %s (%s, fp32_state=%s, mlir-aie %s, peano %s)\n",
              (fa_dir + "/fa.json").c_str(),
              info_.emulate_bfp16 ? "bf16 via bfp16 emulation" : "bf16",
              info_.fp32_state ? "yes" : "no", info_.mlir_aie_version.c_str(),
              info_.peano_version.c_str());
+}
+
+void FaAttention::enable_device_layout(npue::npu::Device &dev, npue::npu::Design &gemm,
+                                       const Weights &weights, npue::npu::Design *fused_qkv) {
+  constexpr size_t elements = 1536 * 1280;
+  constexpr size_t packed_bytes = elements * sizeof(uint16_t);
+  constexpr size_t qkv_bytes = elements * 3 * sizeof(float);
+  constexpr size_t bias_bytes = 3 * 1280 * sizeof(float);
+  if (packed_qk_ && !fused_qkv)
+    throw std::runtime_error("packed Whisper attention requires a fused QKV projection");
+  if (fused_qkv) {
+    for (size_t tensor = 0; tensor < 3; ++tensor) {
+      const size_t first = design_->stage_views(tensor, *fused_qkv, 2, packed_bytes, packed_bytes, 3);
+      design_->bind(tensor, first + tensor);
+    }
+  } else {
+    pack_ = std::make_unique<npue::npu::Design>(
+        dev, std::vector<size_t>{qkv_bytes, bias_bytes, packed_bytes, packed_bytes, packed_bytes},
+        "qkv_pack", "pack");
+    pack_->bind(0, pack_->stage_alias(0, gemm, 2, 0, qkv_bytes));
+    for (size_t tensor = 0; tensor < 3; ++tensor) {
+      const size_t arg = 2 + tensor;
+      pack_->bind(arg, pack_->stage_alias(arg, *design_, tensor, 0, packed_bytes));
+    }
+    for (const auto &layer : weights.layers) {
+      if (layer.qkv_bias.size() * sizeof(float) != bias_bytes)
+        throw std::runtime_error("unexpected Whisper encoder QKV bias size");
+      bias_slots_.push_back(pack_->stage(1, layer.qkv_bias.data(), bias_bytes));
+    }
+  }
+  if (!packed_qk_) row_major_stream_ = design_->load_instr({}, "row_major");
+  gemm_input_slot_ = design_->stage_alias(3, gemm, 0, 0, packed_bytes);
+}
+
+void FaAttention::run_device_layout(size_t layer, FaPhases &phases) {
+  double t0 = now_s();
+  if (pack_) {
+    pack_->bind(1, bias_slots_.at(layer));
+    pack_->dispatch_only();
+    phases.device_pack += now_s() - t0;
+  }
+
+  t0 = now_s();
+  design_->bind_instr(row_major_stream_);
+  design_->bind(3, gemm_input_slot_);
+  design_->dispatch_only();
+  phases.dispatch += now_s() - t0;
 }
 
 namespace {
@@ -232,6 +283,8 @@ void FaAttention::dispatch_and_scatter(int64_t m_padded, int64_t t, int64_t d, i
   // device-mapped buffers below. These are device INPUTS (trap 27 -- "never
   // write into a device-mapped buffer the device also writes" -- does not
   // apply to a buffer the device only ever READS).
+  design_->bind_instr(0);
+  design_->bind(3, 0);
   design_->sync_to_device(0);
   design_->sync_to_device(1);
   design_->sync_to_device(2);

@@ -35,8 +35,12 @@ GEMV = HERE.parent / "gemv_q4"          # gemv_tab.h + the activation prep entry
 # GGUF-direct pool chunks (f32 scales, 9216 B) vs the q4nx ones (bf16, 8704 B);
 # see lm_head_q8.h. The entry point is lm_head_q8s32_group in the f32 build.
 SCALES_F32 = int(os.environ.get("LMHEAD_SCALES_F32", 0))
-TILE_BYTES = 9216 if SCALES_F32 else 8704
-KERNEL_SYM = "lm_head_q8s32_group" if SCALES_F32 else "lm_head_q8_group"
+Q6_K = bool(int(os.environ.get("LMHEAD_Q6_K", 0)))
+Q6_F32 = bool(int(os.environ.get("LMHEAD_Q6_F32", 0)))
+CORES_PER_COLUMN = int(os.environ.get("LMHEAD_CORES_PER_COLUMN", 1))
+TILE_BYTES = 32 * 210 if Q6_K else (9216 if SCALES_F32 else 8704)
+KERNEL_SYM = "lm_head_q6_k_group" if Q6_K else ("lm_head_q8s32_group" if SCALES_F32 else "lm_head_q8_group")
+KERNEL_SOURCE = HERE / ("lm_head_q6_k.cc" if Q6_K else "lm_head_q8.cc")
 EXTRA_FLAGS = ["-DLMHEAD_SCALES_F32=1", "-DLMHEAD_Q8_PREFIX=lm_head_q8s32"] if SCALES_F32 else []
 # debug: LMHEAD_NULL=1 compiles the arithmetic out and keeps every DMA (lm_head_q8.h), for timing the
 # head's stream floor; the output is garbage. Not in the build key: give it its own --build-root.
@@ -52,6 +56,8 @@ RW = int(os.environ.get("LMHEAD_ROWS", 1))    # token rows a dispatch takes (1 |
 assert RW in (1, 2)
 N = int(os.environ.get("LMHEAD_N", 248320))
 N_CORES = int(os.environ.get("LMHEAD_CORES", 8))
+PER_COLUMN_INPUT = bool(int(os.environ.get("LMHEAD_PER_COLUMN_INPUT", 0)))
+RUNTIME_BANDS = bool(int(os.environ.get("LMHEAD_RUNTIME_BANDS", 0)))
 PER_CALL = 2            # 2 x 8704 = 17408 B per element, x2 buffered -> 34 KB of L1
 # Probe: LMHEAD_WRING=n puts an n-deep memtile ring between the shim and each core's 2-deep L1 fifo
 # (dx.py's DX_WRING, F-0202), so the weight stream keeps going while a core computes. 0 = shim
@@ -63,13 +69,20 @@ assert WRING <= 24, "lm_head_q8: a memtile ring deeper than 24 does not fit one 
 
 def _core_bytes(per_call: int) -> int:
     """A core's L1: the 4 KB stack, two weight elements, the activation table, the whole x, two results."""
-    return 0x1000 + 2 * per_call * TILE_BYTES + (2 * RW * K + K // 4) + 2 * K + 2 * RW * BAND_ROWS * 4
+    activation_bytes = (4 if Q6_F32 else 2) * K
+    return 0x1000 + 2 * per_call * TILE_BYTES + (2 * RW * K + K // 4) + activation_bytes + 2 * RW * BAND_ROWS * 4
 
 
 # One chunk per element where two do not fit beside a wide x (Nanbeige4.3, K = 7168: 70 400 B at two,
 # 52 992 B at one). Every K that built at two (2048 / 4096 / 5120) still gets two.
 if _core_bytes(PER_CALL) > 64 * 1024:
     PER_CALL = 1
+if Q6_K and (RW != 1 or SCALES_F32 or K <= 0 or K % 256):
+    raise ValueError("native Q6_K requires one activation, whole 256-channel tiles, and raw FP16 factors")
+if Q6_F32 and (not Q6_K or PER_COLUMN_INPUT):
+    raise ValueError("FP32 activation requires native Q6_K with broadcast input")
+if CORES_PER_COLUMN != 1 and (CORES_PER_COLUMN != 2 or not Q6_K or WRING or PER_COLUMN_INPUT):
+    raise ValueError("two cores per column require native Q6_K with broadcast activation and no separate weight ring")
 
 
 def _include_dirs() -> list[str]:
@@ -80,6 +93,8 @@ def _include_dirs() -> list[str]:
     inc.append(str(root))
     inc.append(str(root / _detect_arch()))
     inc.append(str(GEMV))
+    if Q6_K:
+        inc.append(str(HERE.parents[1] / "include"))
     return inc
 
 
@@ -91,14 +106,21 @@ def split_bands(bands: int, n_cores: int) -> list[int]:
 @iron.jit(aiecc_flags=["--alloc-scheme=basic-sequential"])
 def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
                n_cores: CompileTime[int], per_call: CompileTime[int], srchash: CompileTime[int] = 0):
-    assert n % BAND_ROWS == 0 and PER_BAND % per_call == 0
+    assert n % (BAND_ROWS * CORES_PER_COLUMN) == 0 and PER_BAND % per_call == 0
     bands = n // BAND_ROWS
     n_groups = PER_BAND // per_call
     call_bytes = per_call * TILE_BYTES
-    counts = split_bands(bands, n_cores)
+    counts = split_bands(bands // CORES_PER_COLUMN, n_cores)
+    if PER_COLUMN_INPUT:
+        assert RW == 1 and not WRING
+    if RUNTIME_BANDS:
+        assert PER_COLUMN_INPUT and all(counts) and K % 32 == 0
 
     elem_ty = np.ndarray[(call_bytes,), np.dtype[np.uint8]]
-    x_ty = np.ndarray[(K,), np.dtype[bfloat16]]
+    # One naturally aligned header precedes each column's BF16 activation.
+    x_dtype = np.dtype[np.int32] if RUNTIME_BANDS else (np.dtype[np.float32] if Q6_F32 else np.dtype[bfloat16])
+    x_words = K // 2 + 16 if RUNTIME_BANDS else K
+    x_ty = np.ndarray[(x_words,), x_dtype]
     tab_ty = np.ndarray[(2 * K + K // 4 if RW == 1 else 4 * K + K // 4,), np.dtype[np.uint8]]   # table, 2 tokens
     acc_ty = np.ndarray[(BAND_ROWS,), np.dtype[np.float32]]
     w_ty = np.ndarray[(bands * BAND_BYTES,), np.dtype[np.uint8]]
@@ -109,7 +131,7 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
               + ([f"-DLMHEAD_ROWS={RW}"] if RW > 1 else []))
     kernel = ExternalFunction(
         KERNEL_SYM if RW == 1 else KERNEL_SYM + "2",
-        source_file=str(HERE / "lm_head_q8.cc"),
+        source_file=str(KERNEL_SOURCE),
         arg_types=[elem_ty, tab_ty, acc_ty, np.int32] if RW == 1 else [elem_ty, tab_ty, acc_ty, acc_ty, np.int32],
         include_dirs=_include_dirs(),
         compile_flags=kflags,
@@ -120,26 +142,51 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
     _spec = importlib.util.spec_from_file_location("_gemv_q4_gen", GEMV / "gemv_q4.py")
     _gemv = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(_gemv)
-    prep = (ExternalFunction(f"gemv_q4_prep_k{K}", source_file=str(_gemv.ensure_prep_entry(K)),
-                             arg_types=[x_ty, tab_ty], include_dirs=_include_dirs()) if RW == 1 else
-            ExternalFunction("lm_head_prep2", source_file=str(HERE / "lm_head_prep2.cc"),
-                             arg_types=[x_ty, tab_ty, np.int32], include_dirs=_include_dirs(), compile_flags=kflags))
+    if RUNTIME_BANDS:
+        prep = ExternalFunction("lm_head_prepare_column", source_file=str(HERE / "lm_head_prepare_column.cc"),
+                                arg_types=[x_ty, tab_ty], include_dirs=_include_dirs(), compile_flags=kflags)
+    elif Q6_F32:
+        prep = ExternalFunction("lm_head_prepare_f32", source_file=str(HERE / "lm_head_prepare_column.cc"),
+                                arg_types=[x_ty, tab_ty], include_dirs=_include_dirs(), compile_flags=kflags)
+    elif RW == 1:
+        prep = ExternalFunction(f"gemv_q4_prep_k{K}", source_file=str(_gemv.ensure_prep_entry(K)),
+                                arg_types=[x_ty, tab_ty], include_dirs=_include_dirs())
+    else:
+        prep = ExternalFunction("lm_head_prep2", source_file=str(HERE / "lm_head_prep2.cc"),
+                                arg_types=[x_ty, tab_ty, np.int32], include_dirs=_include_dirs(), compile_flags=kflags)
 
-    of_w = [ObjectFifo(elem_ty, name=f"w{c}", depth=2) for c in range(n_cores)]
+    n_workers = n_cores * CORES_PER_COLUMN
+    of_w = [ObjectFifo(elem_ty, name=f"w{c}", depth=2) for c in range(n_workers)]
+    of_y = [ObjectFifo(acc_ty, name=f"y{c}", depth=2) for c in range(n_workers)]
     w_src = of_w
+    y_sink = of_y
     if WRING:
         of_wm = [ObjectFifo(elem_ty, name=f"wm{c}", depth=WRING) for c in range(n_cores)]
         for c in range(n_cores):
             ObjectFifoLink(of_wm[c].cons(channel=0), [of_w[c].prod(channel=1)], Tile(c, 1), [], [0])
         w_src = of_wm
-    of_y = [ObjectFifo(acc_ty, name=f"y{c}", depth=2) for c in range(n_cores)]
-    of_x = ObjectFifo(x_ty, name="x", depth=1)
+    if CORES_PER_COLUMN == 2:
+        packed_pair = np.ndarray[(2 * call_bytes,), np.dtype[np.uint8]]
+        output_pair = np.ndarray[(2 * BAND_ROWS,), np.dtype[np.float32]]
+        w_src = [ObjectFifo(packed_pair, name=f"weight_pair{c}", depth=3) for c in range(n_cores)]
+        y_sink = [ObjectFifo(output_pair, name=f"output_pair{c}", depth=2) for c in range(n_cores)]
+        for c in range(n_cores):
+            mem = Tile(c, 1)
+            first, second = 2 * c, 2 * c + 1
+            ObjectFifoLink(w_src[c].cons(channel=0), [of_w[first].prod(channel=0), of_w[second].prod(channel=1)],
+                           mem, [], [0, call_bytes])
+            ObjectFifoLink([of_y[first].cons(channel=1), of_y[second].cons(channel=2)],
+                           [y_sink[c].prod(channel=2)], mem, [0, BAND_ROWS], [])
+    if PER_COLUMN_INPUT:
+        of_x = [ObjectFifo(x_ty, name=f"x{c}", depth=1) for c in range(n_cores)]
+    else:
+        of_x = [ObjectFifo(x_ty, name="x", depth=1)] * n_workers
 
     def make_body(nb: int):
         def core_body(win, xin, yout, tab, fprep, fn):
             xe = xin.acquire(1)
             fprep(xe, tab)                       # block-quantise x once (gemv_tab.h)
-            for _ in range_(nb):
+            for _ in range_(xe[0] if RUNTIME_BANDS else nb):
                 ye = yout.acquire(1)
                 for g in range_(n_groups):
                     we = win.acquire(1)
@@ -162,10 +209,12 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
         return core_body if RW == 1 else core_body2
 
     workers = [
-        Worker(make_body(counts[c]),
-               fn_args=[of_w[c].cons(), of_x.cons(), of_y[c].prod(), Buffer(tab_ty, name=f"tab{c}"), prep, kernel],
-               stack_size=0x1000, **({"tile": Tile(c, 2)} if WRING else {}))
-        for c in range(n_cores)
+        Worker(make_body(counts[c // CORES_PER_COLUMN]),
+               fn_args=[of_w[c].cons(), of_x[c].cons(), of_y[c].prod(), Buffer(tab_ty, name=f"tab{c}"), prep, kernel],
+               stack_size=0x1000,
+               **({"tile": Tile(c // CORES_PER_COLUMN, 2 + c % CORES_PER_COLUMN)}
+                  if WRING or PER_COLUMN_INPUT or CORES_PER_COLUMN > 1 else {}))
+        for c in range(n_workers)
     ]
 
     # Hand-built flat taps (what simple_tiler emits for a (1, L) tensor is a
@@ -173,7 +222,7 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
     w_taps, y_taps = [], []
     off = 0
     for c in range(n_cores):
-        nb = counts[c]
+        nb = counts[c] * CORES_PER_COLUMN
         w_taps.append(TensorAccessPattern((1, bands * BAND_BYTES), off * BAND_BYTES,
                                           [1, 1, 1, nb * BAND_BYTES], [0, 0, 0, 1]))
         y_taps.append(TensorAccessPattern((1, n), off * BAND_ROWS, [1, 1, 1, nb * BAND_ROWS], [0, 0, 0, 1])
@@ -190,16 +239,41 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
             y_conss[c].drain(c_y, tap=y_taps[c], wait=True, group=tg)
         tg.finish()
 
-    rt = Runtime(sequence, [w_ty, x_ty if RW == 1 else xs_ty, y_ty,
-                            ([f.prod(tile=Tile(c, 0)) for c, f in enumerate(w_src)] if WRING else
-                             [f.prod() for f in of_w]), of_x.prod(), [f.cons() for f in of_y]])
+    if PER_COLUMN_INPUT:
+        x_layout = np.ndarray[(x_words * n_cores,), x_dtype]
+        x_taps = [TensorAccessPattern((1, x_words * n_cores), c * x_words, [1, 1, 1, x_words], [0, 0, 0, 1])
+                  for c in range(n_cores)]
+
+        def column_sequence(a_w, a_x, c_y, w_prods, x_prods, y_conss):
+            tg = TaskGroup()
+            for c in range(n_cores):
+                x_prods[c].fill(a_x, tap=x_taps[c], group=tg)
+                w_prods[c].fill(a_w, tap=w_taps[c], group=tg)
+                y_conss[c].drain(c_y, tap=y_taps[c], wait=True, group=tg)
+            tg.finish()
+
+        rt = Runtime(column_sequence, [w_ty, x_layout, y_ty,
+                     [f.prod(tile=Tile(c, 0)) for c, f in enumerate(of_w)],
+                     [f.prod(tile=Tile(c, 0)) for c, f in enumerate(of_x)],
+                     [f.cons(tile=Tile(c, 0)) for c, f in enumerate(of_y)]])
+    else:
+        rt = Runtime(sequence, [w_ty, x_ty if RW == 1 else xs_ty, y_ty,
+                                ([f.prod(tile=Tile(c, 0)) for c, f in enumerate(w_src)]
+                                 if WRING or CORES_PER_COLUMN > 1 else [f.prod() for f in w_src]),
+                                of_x[0].prod(), ([f.cons(tile=Tile(c, 0)) for c, f in enumerate(y_sink)]
+                                                 if CORES_PER_COLUMN > 1 else [f.cons() for f in y_sink])])
     return Program(iron.get_current_device(), rt, workers=workers).resolve_program()
 
 
 DESIGN = lm_head_q8
 _src = (b"".join((HERE / f).read_bytes() for f in ("lm_head_q8.h", "lm_head_q8.cc"))
         + (GEMV / "gemv_tab.h").read_bytes() + f"K={K}".encode()
+        + (KERNEL_SOURCE.read_bytes() + (HERE.parents[1] / "include/vecmath.h").read_bytes() if Q6_K else b"")
         + ((HERE.parent / "gptoss" / "gx_rows.h").read_bytes() + f"rows{RW}".encode() if RW > 1 else b""))
 SPECIALIZE = {"n": N, "n_cores": N_CORES, "per_call": PER_CALL,
               "srchash": int(hashlib.sha1(_src + str(SCALES_F32).encode()
+                                          + (b"per_column_input" if PER_COLUMN_INPUT else b"")
+                                          + ((HERE / "lm_head_prepare_column.cc").read_bytes()
+                                             if RUNTIME_BANDS or Q6_F32 else b"")
+                                          + (b"dual-core" if CORES_PER_COLUMN > 1 else b"")
                                           + (f"wring{WRING}".encode() if WRING else b"")).hexdigest()[:8], 16)}

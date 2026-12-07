@@ -24,10 +24,14 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "decoder_quant.hpp"
+#include "npu_decoder_projections.hpp"
+#include "npu_decoder_attention.hpp"
 
 namespace open_qwen36 {
 class GgufFile;
@@ -101,7 +105,7 @@ struct DecoderTimers {
   // each fine-grained field's sum equals its coarse parent to within fp
   // accumulation order, which is asserted nowhere but true by construction:
   // both are summed from the same now_s() intervals).
-  double linear_self_qkv = 0;   // self_q + self_k + self_v (three linear() calls, one bucket)
+  double linear_self_qkv = 0;
   double linear_self_out = 0;
   double linear_cross_q = 0;
   double linear_cross_out = 0;
@@ -117,6 +121,19 @@ struct DecoderTimers {
   double xkv_gather = 0;
 };
 
+struct DecoderAlignment {
+  const std::vector<std::pair<int, int>> &heads;  // decoder layer and attention head
+  size_t frames;
+  float *values;
+};
+
+struct DecoderDeviceStats {
+  DecoderDispatchStats head;
+  DecoderDispatchStats ffn;
+  DecoderDispatchStats shared_projections;
+  DecoderDispatchStats attention;
+};
+
 class Decoder {
 public:
   // Throws on a weights_manifest.json / config.json this engine does not
@@ -129,6 +146,7 @@ public:
   // arrive as [out, in] (HF-natural), so -- unlike the encoder's tiled B -- the
   // decoder just converts f32 -> bf16 and keeps the bias/norm/embed tensors.
   static Decoder from_gguf(const open_qwen36::GgufFile& gf);
+  static Decoder from_gguf(const open_qwen36::GgufFile& gf, const std::string &kernels);
 
   // Resets the self-attention KV cache and the position counter ONLY.
   // Cross-attention K/V (set_encoder_output()) is NOT touched: it is fixed
@@ -149,6 +167,7 @@ public:
   // the position counter by one. Throws if set_encoder_output() was never
   // called or the position counter has reached max_target_positions.
   void step(int32_t token_id, float *logits_out /* [vocab_padded] */);
+  void step(int32_t token_id, float *logits_out, const DecoderAlignment *alignment);
 
   int64_t position() const { return pos_; }
 
@@ -157,6 +176,12 @@ public:
   XkvPrecision xkv_precision() const { return xkv_precision_; }
   WeightPrecision weight_precision() const { return weight_precision_; }
   HeadPrecision head_precision() const { return head_precision_; }
+  bool npu_ffn() const { return npu_ffn_ || npu_projections_; }
+  bool npu_attention_projections() const { return npu_attention_projections_; }
+  bool npu_cross_attention() const { return npu_attention_ && npu_attention_->cross_enabled(); }
+  bool npu_self_attention() const { return npu_attention_ && npu_attention_->self_enabled(); }
+  bool shared_decoder_context() const { return static_cast<bool>(npu_projections_); }
+  DecoderDeviceStats device_stats() const;
 
   DecoderTimers timers;
 
@@ -184,6 +209,11 @@ private:
   XkvPrecision xkv_precision_ = XkvPrecision::FP32;
   WeightPrecision weight_precision_ = WeightPrecision::BF16;
   HeadPrecision head_precision_ = HeadPrecision::BF16;
+  std::unique_ptr<NpuHead> npu_head_;
+  std::unique_ptr<NpuDecoderAttention> npu_attention_;
+  std::unique_ptr<NpuFfn> npu_ffn_;
+  std::unique_ptr<NpuDecoderProjections> npu_projections_;
+  bool npu_attention_projections_ = false;
 
   // Cross-attention K/V, gathered head-contiguous once per window by
   // set_encoder_output() -- xkv_'s own fused-row layout puts a 64-float head
@@ -201,14 +231,10 @@ private:
   std::vector<float> xkv_gathered_;
   std::vector<uint16_t> xkv_gathered_bf16_;
 
-  // Per-layer int8 linears (OW_DEC_W=int8) -- parallel to layers_'s own bf16
-  // Linear fields, quantized once at load from the SAME bf16 bits layers_
-  // already holds. Empty unless weight_precision_ == INT8; layers_ itself is
-  // always fully loaded regardless (it is also what quantize_int8_rows_bf16
-  // reads from), so OW_DEC_W never changes which tensors are read off disk,
-  // only which representation step() dispatches through.
+  // Per-layer projections for OW_DEC_W=int8. The BF16 projections are freed
+  // after conversion. Layer norms are retained in layers_ for either route.
   struct LayerInt8 {
-    QLinear self_q, self_k, self_v, self_out;
+    QLinear self_qkv, self_out;
     QLinear cross_q, cross_out;
     QLinear fc1, fc2;
   };
@@ -238,7 +264,7 @@ private:
   // so a fresh set of std::vector allocations every step would be measurable
   // next to the arithmetic itself (each layer touches ~14 vectors of up to
   // 5120 floats). Sized once in the constructor.
-  std::vector<float> x_, h_, q_, k_, v_, attn_, tmp_, ff_;
+  std::vector<float> x_, h_, qkv_, attn_, tmp_, ff_;
 };
 
 }  // namespace ow

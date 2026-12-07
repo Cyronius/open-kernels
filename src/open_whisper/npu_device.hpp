@@ -18,6 +18,8 @@
 #pragma once
 
 #include <cstdint>
+#include <initializer_list>
+#include <utility>
 #include <memory>
 #include <string>
 #include <vector>
@@ -159,12 +161,28 @@ struct DesignInfo {
   bool toolchain_recorded = false;
 };
 
+struct EncoderConfiguration {
+  uint64_t runs = 0;
+  double seconds = 0;
+  uint64_t batched_runs = 0;
+  uint64_t layer_batches = 0;
+  double layer_batch_seconds = 0;
+};
+
 class Device {
 public:
   Device();
+  explicit Device(const std::string &encoder_elf);
   ~Device();
   Device(const Device &) = delete;
   Device &operator=(const Device &) = delete;
+  void reset_encoder_configuration();
+  void invalidate_encoder_configuration();
+  void record_encoder_layer();
+  void finish_encoder_layer();
+  void cancel_encoder_layer();
+  EncoderConfiguration encoder_configuration() const;
+  bool has_encoder_elf() const;
   struct Impl;
   Impl *impl() const { return impl_.get(); }
 
@@ -207,6 +225,7 @@ public:
   // `dir` holds final.xclbin, insts.bin and design.json from
   // tools/export_xclbin.py.
   Design(Device &dev, const std::string &dir);
+  Design(Device &dev, const std::string &dir, const std::string &first_stream);
 
   // Load an xclbin/insts pair that was NOT built by this project's own export
   // pipeline and so carries no design.json -- e.g. the MLIR-AIR FlashAttention
@@ -222,6 +241,9 @@ public:
   Design(Device &dev, const std::string &xclbin_path, const std::string &insts_path,
         const std::vector<size_t> &buffer_bytes,
         const std::string &kernel_name_prefix = "MLIR_AIE");
+  // Construct a named stream in the encoder's existing ELF context.
+  Design(Device &dev, const std::vector<size_t> &buffer_bytes,
+         const std::string &family, const std::string &stream);
   ~Design();
   Design(const Design &) = delete;
   Design &operator=(const Design &) = delete;
@@ -275,7 +297,11 @@ public:
   // is identical are just two instruction streams over one hw_context -- and
   // switching between them should cost a dispatch, not a context switch.
   size_t load_instr(const std::string &path);
+  size_t load_instr(const std::string &path, const std::string &stream,
+                    const std::string &family = {});
   void bind_instr(size_t slot);
+  // Patch an idle, loaded XCLBIN instruction stream before its next dispatch.
+  void patch_instr(size_t slot, std::initializer_list<std::pair<size_t, uint32_t>> patches);
 
   // Stage a buffer on the device once and keep it there; returns a slot id for
   // bind(). Slot 0 is always the design's own buffer.
@@ -291,6 +317,18 @@ public:
   // This is what gives each pipeline of the two-encode overlap (tasks/0033)
   // its own A and C buffers on the shared design.
   size_t stage_alloc(size_t arg_index, size_t bytes);
+
+  // Alias an existing BO between streams in the same encoder ELF context.
+  size_t stage_alias(size_t arg_index, Design &source, size_t source_arg,
+                     size_t source_slot, size_t bytes);
+  // Stage page-aligned records as views into one device buffer.
+  size_t stage_slices(size_t arg_index, const void *data, size_t count);
+  // Bind fixed-size, page-aligned views of another ELF's device-wide BO.
+  size_t stage_views(size_t arg_index, const Design &source, size_t source_arg,
+                     size_t stride, size_t bytes, size_t count);
+  // Share an encoder ELF's device-wide BO with another design on device 0.
+  // The caller orders the two dispatches and replaces the BO before either runs.
+  void share_encoder_buffer(size_t arg, const Design &source, size_t source_arg);
 
   // Allocate `count` buffers of `chunk_bytes` through the same path the
   // encoder uses, touch each so the pages actually commit, and return how
@@ -315,8 +353,9 @@ public:
   // of what the current stream actually touches is the difference between
   // syncing 6 MB and 50 MB on every qkv call.
   void *host_ptr(size_t index);
-  void sync_to_device(size_t index, size_t bytes = 0);
-  void sync_from_device(size_t index, size_t bytes = 0);
+  uint64_t buffer_address(size_t index);
+  void sync_to_device(size_t index, size_t bytes = 0, size_t offset = 0);
+  void sync_from_device(size_t index, size_t bytes = 0, size_t offset = 0);
 
   // The same two syncs addressed by SLOT rather than by whatever is currently
   // bound -- the buffer-transfer analogue of slot_ptr(). A lane can then move

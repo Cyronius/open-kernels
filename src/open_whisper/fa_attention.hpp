@@ -17,9 +17,10 @@
 //
 // The kernel is fixed-shape: H=20, dk=dv=64, lq=lk=1536, non-causal, built
 // for Whisper's exact geometry (Geometry::n_heads/head_dim/max_src_pos, and
-// M=1536 every encoder layer GEMM already shares) -- there is no retiling
-// here, only a repack from open_whisper's own [m_padded, 3*d] qkv layout into
-// the kernel's head-first [H][seq_pad][head_dim] bf16 buffers, and back.
+// M=1536 every encoder layer GEMM already shares). The host layout path
+// packs [m_padded, 3*d] QKV to three head-major BF16 buffers and scatters
+// the result. The resident path aliases the packing and attention buffers
+// with adjacent GEMMs and drains attention directly in row-major order.
 //
 // SPDX-License-Identifier: MIT
 #pragma once
@@ -34,18 +35,19 @@
 
 namespace ow {
 
+class Weights;
+
 // True iff `fa_dir` holds all three files a FlashAttention kernel needs
 // (air.xclbin, air.insts.bin, fa.json) -- an existence probe only, used by
 // OW_ATTN=auto/npu's resolution in encoder.cpp before committing to either
 // path. Does not open or parse any of them.
 bool fa_kernel_present(const std::string &fa_dir);
 
-// Same shape as host_ops.hpp's AttnPhases, for the NPU path's own three
-// stages: repacking Q/K/V into the kernel's layout, the dispatch itself
-// (submit+wait, host-observed -- rule 1: never an NPU performance claim on
-// its own), and reading O back and scattering it into the host layout.
+// Host wall-clock timing of QKV preparation and the attention dispatch.
+// The host layout route charges repack and scatter. The resident route
+// charges device_pack, including its submit and wait.
 struct FaPhases {
-  double repack = 0, dispatch = 0, scatter = 0;
+  double repack = 0, device_pack = 0, dispatch = 0, scatter = 0;
 };
 
 class FaAttention {
@@ -56,7 +58,7 @@ public:
   // (fa_guards.hpp's read_fa_kernel_info), or if fa.json's own geometry does
   // not match this engine's (check_fa_geometry) -- never assumed from the
   // fixed shape alone.
-  FaAttention(npue::npu::Device &dev, const std::string &fa_dir);
+  FaAttention(npue::npu::Device &dev, const std::string &fa_dir, bool packed_qk = false);
 
   // The parsed fa.json this instance was built from -- what the build
   // actually was, for the startup summary (engine_adapter.cpp).
@@ -80,6 +82,11 @@ public:
                int64_t heads, int64_t head_dim, const float *bias, float *out,
                FaPhases *phases = nullptr);
 
+  void enable_device_layout(npue::npu::Device &dev, npue::npu::Design &gemm,
+                            const Weights &weights, npue::npu::Design *fused_qkv);
+  bool device_layout() const { return gemm_input_slot_ != 0; }
+  void run_device_layout(size_t layer, FaPhases &phases);
+
   const std::string &xclbin_path() const { return xclbin_path_; }
   size_t xclbin_bytes() const { return xclbin_bytes_; }
   // FNV-1a 64-bit over the raw xclbin bytes, hex string. Not a cryptographic
@@ -99,6 +106,10 @@ private:
                             int64_t head_dim, float *out, FaPhases *phases);
 
   std::unique_ptr<npue::npu::Design> design_;
+  std::unique_ptr<npue::npu::Design> pack_;
+  std::vector<size_t> bias_slots_;
+  size_t row_major_stream_ = 0, gemm_input_slot_ = 0;
+  bool packed_qk_ = false;
   std::string xclbin_path_;
   size_t xclbin_bytes_ = 0;
   std::string xclbin_hash_;

@@ -80,7 +80,8 @@ HeadPrecision parse_head_precision() {
   if (v == "bf16") return HeadPrecision::BF16;
   if (v == "int8") return HeadPrecision::INT8;
   if (v == "int8x") return HeadPrecision::INT8X;
-  throw std::runtime_error("OW_DEC_HEAD is '" + v + "': expected 'bf16', 'int8' or 'int8x'");
+  if (v == "npu") return HeadPrecision::NPU;
+  throw std::runtime_error("OW_DEC_HEAD is '" + v + "': expected 'bf16', 'int8', 'int8x' or 'npu'");
 }
 
 const char *to_string(XkvPrecision p) {
@@ -102,6 +103,7 @@ const char *to_string(HeadPrecision p) {
     case HeadPrecision::BF16: return "bf16";
     case HeadPrecision::INT8: return "int8";
     case HeadPrecision::INT8X: return "int8x";
+    case HeadPrecision::NPU: return "npu";
   }
   return "?";
 }

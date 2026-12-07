@@ -6,9 +6,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 
@@ -233,31 +235,49 @@ void Decoder::finalize() {
   // own OW_ATTN startup line.
   xkv_precision_ = parse_xkv_precision();
   weight_precision_ = parse_weight_precision();
-  head_precision_ = parse_head_precision();
+  head_precision_ = npu_projections_ ? HeadPrecision::NPU : parse_head_precision();
   auto source = [](const char *var) {
     const char *e = std::getenv(var);
     return (e && *e) ? (std::string(var) + "=" + e) : std::string("default");
   };
-  std::printf("  decoder    xkv=%s (%s) weights=%s (%s) head=%s (%s)\n",
+  std::fprintf(stderr, "  decoder    xkv=%s (%s) weights=%s (%s) head=%s (%s)\n",
              ow::to_string(xkv_precision_), source("OW_DEC_XKV").c_str(),
-             ow::to_string(weight_precision_), source("OW_DEC_W").c_str(),
-             ow::to_string(head_precision_), source("OW_DEC_HEAD").c_str());
+             npu_attention_projections_ ? "block-q8" : ow::to_string(weight_precision_),
+             source(npu_attention_projections_ ? "OW_DEC_PROJECTIONS" : "OW_DEC_W").c_str(),
+             ow::to_string(head_precision_),
+             source(npu_projections_ ? "OW_DEC_PROJECTIONS" : "OW_DEC_HEAD").c_str());
 
-  if (weight_precision_ == WeightPrecision::INT8) {
+  if (weight_precision_ == WeightPrecision::INT8 && !npu_attention_projections_) {
     layers_int8_.resize(static_cast<size_t>(DG::n_layers));
     for (int64_t l = 0; l < DG::n_layers; ++l) {
-      const auto &W = layers_[static_cast<size_t>(l)];
+      auto &W = layers_[static_cast<size_t>(l)];
       auto &Q = layers_int8_[static_cast<size_t>(l)];
-      Q.self_q = quantize_int8_rows_bf16(W.self_q.w.data(), W.self_q.b, W.self_q.out, W.self_q.in);
-      Q.self_k = quantize_int8_rows_bf16(W.self_k.w.data(), W.self_k.b, W.self_k.out, W.self_k.in);
-      Q.self_v = quantize_int8_rows_bf16(W.self_v.w.data(), W.self_v.b, W.self_v.out, W.self_v.in);
-      Q.self_out =
-          quantize_int8_rows_bf16(W.self_out.w.data(), W.self_out.b, W.self_out.out, W.self_out.in);
-      Q.cross_q = quantize_int8_rows_bf16(W.cross_q.w.data(), W.cross_q.b, W.cross_q.out, W.cross_q.in);
-      Q.cross_out =
-          quantize_int8_rows_bf16(W.cross_out.w.data(), W.cross_out.b, W.cross_out.out, W.cross_out.in);
-      Q.fc1 = quantize_int8_rows_bf16(W.fc1.w.data(), W.fc1.b, W.fc1.out, W.fc1.in);
-      Q.fc2 = quantize_int8_rows_bf16(W.fc2.w.data(), W.fc2.b, W.fc2.out, W.fc2.in);
+      auto convert = [](Linear &w) {
+        auto quantized = quantize_int8_rows_bf16(w.w.data(), w.b, w.out, w.in);
+        w = {};
+        return quantized;
+      };
+      // Projection boundaries are four-row aligned. Packing them together
+      // preserves the row arithmetic and uses one OpenMP team per layer.
+      static_assert(DG::d_model % 4 == 0);
+      Q.self_qkv.in = D;
+      Q.self_qkv.out = 3 * D;
+      Q.self_qkv.w.reserve(static_cast<size_t>(3 * D * D));
+      Q.self_qkv.scale.reserve(static_cast<size_t>(3 * D));
+      Q.self_qkv.b.reserve(static_cast<size_t>(3 * D));
+      for (auto *projection : {&W.self_q, &W.self_k, &W.self_v}) {
+        const auto q = convert(*projection);
+        Q.self_qkv.w.insert(Q.self_qkv.w.end(), q.w.begin(), q.w.end());
+        Q.self_qkv.scale.insert(Q.self_qkv.scale.end(), q.scale.begin(), q.scale.end());
+        Q.self_qkv.b.insert(Q.self_qkv.b.end(), q.b.begin(), q.b.end());
+      }
+      Q.self_out = convert(W.self_out);
+      Q.cross_q = convert(W.cross_q);
+      Q.cross_out = convert(W.cross_out);
+      if (!npu_ffn()) {
+        Q.fc1 = convert(W.fc1);
+        Q.fc2 = convert(W.fc2);
+      }
     }
   }
   if (head_precision_ == HeadPrecision::INT8 || head_precision_ == HeadPrecision::INT8X) {
@@ -265,16 +285,16 @@ void Decoder::finalize() {
                                          embed_tokens_.in);
   }
 
-  self_k_cache_.assign(static_cast<size_t>(DG::n_layers),
-                       std::vector<float>(static_cast<size_t>(DG::max_target_positions) *
-                                         static_cast<size_t>(D)));
-  self_v_cache_ = self_k_cache_;
+  if (!npu_self_attention()) {
+    self_k_cache_.assign(static_cast<size_t>(DG::n_layers),
+                         std::vector<float>(static_cast<size_t>(DG::max_target_positions) *
+                                            static_cast<size_t>(D)));
+    self_v_cache_ = self_k_cache_;
+  }
 
   x_.resize(static_cast<size_t>(D));
   h_.resize(static_cast<size_t>(D));
-  q_.resize(static_cast<size_t>(D));
-  k_.resize(static_cast<size_t>(D));
-  v_.resize(static_cast<size_t>(D));
+  qkv_.resize(static_cast<size_t>(3 * D));
   attn_.resize(static_cast<size_t>(D));
   tmp_.resize(static_cast<size_t>(D));
   ff_.resize(static_cast<size_t>(FFN));
@@ -287,6 +307,10 @@ void Decoder::finalize() {
 }
 
 Decoder Decoder::from_gguf(const open_qwen36::GgufFile& gf) {
+  return from_gguf(gf, {});
+}
+
+Decoder Decoder::from_gguf(const open_qwen36::GgufFile& gf, const std::string &kernels) {
   // Geometry from the GGUF's own metadata -- same discipline as the encoder.
   auto eq = [&](const char* key, int64_t want) {
     if (!gf.kv_has(key))
@@ -308,6 +332,23 @@ Decoder Decoder::from_gguf(const open_qwen36::GgufFile& gf) {
 
   Decoder d;
   const int64_t D = DG::d_model, FFN = DG::ffn, V = DG::vocab;
+  const char *projection_env = std::getenv("OW_DEC_PROJECTIONS");
+  const std::string projection_backend = projection_env ? projection_env : "host";
+  if (projection_backend == "npu" || projection_backend == "ffn-head") {
+    if (kernels.empty()) throw std::runtime_error("OW_DEC_PROJECTIONS requires a Whisper kernel set");
+    d.npu_attention_projections_ = projection_backend == "npu";
+    d.npu_projections_ = std::make_unique<NpuDecoderProjections>(gf, kernels, d.npu_attention_projections_);
+  } else if (projection_backend != "host") {
+    throw std::runtime_error("OW_DEC_PROJECTIONS must be host, ffn-head or npu");
+  }
+  const char *ffn_env = std::getenv("OW_DEC_FFN");
+  const std::string ffn_backend = ffn_env ? ffn_env : "host";
+  if (ffn_backend != "host" && ffn_backend != "npu")
+    throw std::runtime_error("OW_DEC_FFN must be host or npu");
+  if (!d.npu_projections_ && ffn_backend == "npu") {
+    if (kernels.empty()) throw std::runtime_error("OW_DEC_FFN=npu requires a Whisper kernel set");
+    d.npu_ffn_ = std::make_unique<NpuFfn>(gf, kernels);
+  }
 
   d.embed_tokens_ = gguf_linear_nobias(gf, "dec.token_embd.weight", V, D);
   d.embed_positions_ = tensor_f32(gf, "dec.pos_emb.weight", {D, DG::max_target_positions});
@@ -318,28 +359,64 @@ Decoder Decoder::from_gguf(const open_qwen36::GgufFile& gf) {
   for (int64_t l = 0; l < DG::n_layers; ++l) {
     auto& L = d.layers_[static_cast<size_t>(l)];
     const std::string p = "dec.blocks." + std::to_string(l) + ".";
-    L.self_q = gguf_linear(gf, p + "self_attn.q.weight", p + "self_attn.q.bias", D, D);
-    L.self_k = gguf_linear_nobias(gf, p + "self_attn.k.weight", D, D);
-    L.self_v = gguf_linear(gf, p + "self_attn.v.weight", p + "self_attn.v.bias", D, D);
-    L.self_out = gguf_linear(gf, p + "self_attn.out.weight", p + "self_attn.out.bias", D, D);
     L.ln_self_w = tensor_f32(gf, p + "norm_self.weight", {D});
     L.ln_self_b = tensor_f32(gf, p + "norm_self.bias", {D});
-    // cross_attn.k/v are not here -- they live in dec.xkv (Encoder::xkv()).
-    L.cross_q = gguf_linear(gf, p + "cross_attn.q.weight", p + "cross_attn.q.bias", D, D);
-    L.cross_out = gguf_linear(gf, p + "cross_attn.out.weight", p + "cross_attn.out.bias", D, D);
     L.ln_cross_w = tensor_f32(gf, p + "norm_cross.weight", {D});
     L.ln_cross_b = tensor_f32(gf, p + "norm_cross.bias", {D});
-    L.fc1 = gguf_linear(gf, p + "ffn.fc1.weight", p + "ffn.fc1.bias", FFN, D);
-    L.fc2 = gguf_linear(gf, p + "ffn.fc2.weight", p + "ffn.fc2.bias", D, FFN);
     L.ln_final_w = tensor_f32(gf, p + "norm_ffn.weight", {D});
     L.ln_final_b = tensor_f32(gf, p + "norm_ffn.bias", {D});
+    if (!d.npu_attention_projections_) {
+      L.self_q = gguf_linear(gf, p + "self_attn.q.weight", p + "self_attn.q.bias", D, D);
+      L.self_k = gguf_linear_nobias(gf, p + "self_attn.k.weight", D, D);
+      L.self_v = gguf_linear(gf, p + "self_attn.v.weight", p + "self_attn.v.bias", D, D);
+      L.self_out = gguf_linear(gf, p + "self_attn.out.weight", p + "self_attn.out.bias", D, D);
+      // The encoder already projected cross-attention K/V.
+      L.cross_q = gguf_linear(gf, p + "cross_attn.q.weight", p + "cross_attn.q.bias", D, D);
+      L.cross_out = gguf_linear(gf, p + "cross_attn.out.weight", p + "cross_attn.out.bias", D, D);
+    }
+    if (!d.npu_projections_) {
+      if (d.npu_ffn_) {
+        L.fc1.b = tensor_f32(gf, p + "ffn.fc1.bias", {FFN});
+        L.fc2.b = tensor_f32(gf, p + "ffn.fc2.bias", {D});
+      } else {
+        L.fc1 = gguf_linear(gf, p + "ffn.fc1.weight", p + "ffn.fc1.bias", FFN, D);
+        L.fc2 = gguf_linear(gf, p + "ffn.fc2.weight", p + "ffn.fc2.bias", D, FFN);
+      }
+    }
   }
 
+  const auto attention_is_npu = [](const char *variable) {
+    const char *mode = std::getenv(variable);
+    if (!mode || !*mode || std::strcmp(mode, "host") == 0) return false;
+    if (std::strcmp(mode, "npu") == 0) return true;
+    throw std::runtime_error(std::string(variable) + " must be host or npu");
+  };
+  const bool cross_attention_npu = attention_is_npu("OW_DEC_CROSS_ATTN");
+  const bool self_attention_npu = attention_is_npu("OW_DEC_SELF_ATTN");
+  if (cross_attention_npu && parse_xkv_precision() != XkvPrecision::BF16)
+    throw std::runtime_error("OW_DEC_CROSS_ATTN=npu requires BF16 cross K/V");
+  if (cross_attention_npu || self_attention_npu) {
+    if (kernels.empty()) throw std::runtime_error("NPU decoder attention requires a Whisper kernel set");
+    d.npu_attention_ = std::make_unique<NpuDecoderAttention>(kernels, cross_attention_npu, self_attention_npu);
+  }
   d.finalize();
+  if (d.head_precision_ == HeadPrecision::NPU && !d.npu_projections_) {
+    if (kernels.empty()) throw std::runtime_error("OW_DEC_HEAD=npu requires a Whisper kernel set");
+    d.npu_head_ = std::make_unique<NpuHead>(gf, kernels);
+  }
   return d;
 }
 
 void Decoder::clear_context() { pos_ = 0; }   // cache rows at/beyond pos_ are never read
+
+DecoderDeviceStats Decoder::device_stats() const {
+  return {
+      npu_head_ ? npu_head_->dispatch_stats() : DecoderDispatchStats{},
+      npu_ffn_ ? npu_ffn_->dispatch_stats() : DecoderDispatchStats{},
+      npu_projections_ ? npu_projections_->dispatch_stats() : DecoderDispatchStats{},
+      npu_attention_ ? npu_attention_->dispatch_stats() : DecoderDispatchStats{},
+  };
+}
 
 // Copies xkv_1500x10240's K and V into head-contiguous scratch (see
 // decoder.hpp's xkv_gathered_ comment): same VALUES via memcpy, so this
@@ -356,6 +433,11 @@ void Decoder::set_encoder_output(const float *xkv_1500x10240) {
   const int64_t LEN = 1500;
   const int64_t blocks = L * 2 * H;   // one block per (layer, k-or-v, head)
   const double t0 = now_s();
+  if (npu_cross_attention()) {
+    npu_attention_->set_encoder_output(xkv_);
+    timers.xkv_gather += now_s() - t0;
+    return;
+  }
 
   if (xkv_precision_ == XkvPrecision::BF16) {
     // OW_DEC_XKV=bf16: same gather, same addresses, but each 64-float row is
@@ -406,6 +488,10 @@ void Decoder::set_encoder_output(const float *xkv_1500x10240) {
 }
 
 void Decoder::step(int32_t token_id, float *logits_out) {
+  step(token_id, logits_out, nullptr);
+}
+
+void Decoder::step(int32_t token_id, float *logits_out, const DecoderAlignment *alignment) {
   // PR #111 review (Copilot 4096191784, finding C): the hf protocol builds every
   // token it feeds here from generation_config.json (now validated at load,
   // GenerationConfig::validate) and from this same step's own logits (argmax over
@@ -423,6 +509,7 @@ void Decoder::step(int32_t token_id, float *logits_out) {
   if (!xkv_) throw std::runtime_error("Decoder::step: set_encoder_output() was never called");
 
   const int64_t D = DG::d_model, H = DG::n_heads, HD = DG::head_dim, FFN = DG::ffn;
+  float *q = qkv_.data(), *k = q + D, *v = k + D;
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
   const double t_step0 = now_s();
   double t0;
@@ -445,13 +532,13 @@ void Decoder::step(int32_t token_id, float *logits_out) {
     timers.layer_norm += now_s() - t0;
 
     t0 = now_s();
-    if (weight_precision_ == WeightPrecision::INT8) {
+    if (npu_attention_projections_) {
+      npu_projections_->linear(l, DecoderProjection::SelfQkv, h_.data(), q);
+    } else if (weight_precision_ == WeightPrecision::INT8) {
       const auto &Qi = layers_int8_[static_cast<size_t>(l)];
-      linear_int8(h_.data(), Qi.self_q, q_.data());
-      linear_int8(h_.data(), Qi.self_k, k_.data());
-      linear_int8(h_.data(), Qi.self_v, v_.data());
+      linear_int8(h_.data(), Qi.self_qkv, q);
     } else {
-      linear_qkv(h_.data(), W.self_q, W.self_k, W.self_v, q_.data(), k_.data(), v_.data());
+      linear_qkv(h_.data(), W.self_q, W.self_k, W.self_v, q, k, v);
     }
     {
       const double d = now_s() - t0;
@@ -459,17 +546,21 @@ void Decoder::step(int32_t token_id, float *logits_out) {
       timers.linear_self_qkv += d;
     }
 
-    float *kc = self_k_cache_[static_cast<size_t>(l)].data() + pos_ * D;
-    float *vc = self_v_cache_[static_cast<size_t>(l)].data() + pos_ * D;
-    std::memcpy(kc, k_.data(), static_cast<size_t>(D) * sizeof(float));
-    std::memcpy(vc, v_.data(), static_cast<size_t>(D) * sizeof(float));
-
     t0 = now_s();
-    // Self cache layout unchanged: row_stride = D (consecutive positions),
-    // head_stride = HD (heads packed inside one row).
-    attend_one(q_.data(), self_k_cache_[static_cast<size_t>(l)].data(), D, HD,
-              self_v_cache_[static_cast<size_t>(l)].data(), D, HD, pos_ + 1, H, HD, scale,
-              attn_.data(), attn_scores_scratch_.data(), attn_scratch_stride_);
+    if (npu_self_attention()) {
+      npu_attention_->self(l, pos_, q, k, v, attn_.data());
+    } else {
+      float *kc = self_k_cache_[static_cast<size_t>(l)].data() + pos_ * D;
+      float *vc = self_v_cache_[static_cast<size_t>(l)].data() + pos_ * D;
+      std::memcpy(kc, k, static_cast<size_t>(D) * sizeof(float));
+      std::memcpy(vc, v, static_cast<size_t>(D) * sizeof(float));
+
+      // Self cache layout unchanged: row_stride = D (consecutive positions),
+      // head_stride = HD (heads packed inside one row).
+      attend_one(q, self_k_cache_[static_cast<size_t>(l)].data(), D, HD,
+                self_v_cache_[static_cast<size_t>(l)].data(), D, HD, pos_ + 1, H, HD, scale,
+                attn_.data(), attn_scores_scratch_.data(), attn_scratch_stride_);
+    }
     {
       const double d = now_s() - t0;
       timers.attention += d;
@@ -477,7 +568,9 @@ void Decoder::step(int32_t token_id, float *logits_out) {
     }
 
     t0 = now_s();
-    if (weight_precision_ == WeightPrecision::INT8)
+    if (npu_attention_projections_)
+      npu_projections_->linear(l, DecoderProjection::SelfOut, attn_.data(), tmp_.data());
+    else if (weight_precision_ == WeightPrecision::INT8)
       linear_int8(attn_.data(), layers_int8_[static_cast<size_t>(l)].self_out, tmp_.data());
     else
       linear(attn_.data(), W.self_out, tmp_.data());
@@ -495,10 +588,12 @@ void Decoder::step(int32_t token_id, float *logits_out) {
     timers.layer_norm += now_s() - t0;
 
     t0 = now_s();
-    if (weight_precision_ == WeightPrecision::INT8)
-      linear_int8(h_.data(), layers_int8_[static_cast<size_t>(l)].cross_q, q_.data());
+    if (npu_attention_projections_)
+      npu_projections_->linear(l, DecoderProjection::CrossQ, h_.data(), q);
+    else if (weight_precision_ == WeightPrecision::INT8)
+      linear_int8(h_.data(), layers_int8_[static_cast<size_t>(l)].cross_q, q);
     else
-      linear(h_.data(), W.cross_q, q_.data());
+      linear(h_.data(), W.cross_q, q);
     {
       const double d = now_s() - t0;
       timers.linear += d;
@@ -510,22 +605,36 @@ void Decoder::step(int32_t token_id, float *logits_out) {
     // head_stride = 1500*HD (distance between head blocks). Same values as
     // xkv_ + 2*l*D / xkv_ + (2*l+1)*D at stride XKV_STRIDE would have given --
     // see set_encoder_output()'s gather comment.
-    if (xkv_precision_ == XkvPrecision::BF16) {
-      const int64_t HB = 1500 * HD;
-      const uint16_t *Kg = xkv_gathered_bf16_.data() +
-                          (static_cast<size_t>(l) * 2 + 0) * static_cast<size_t>(H) * static_cast<size_t>(HB);
-      const uint16_t *Vg = xkv_gathered_bf16_.data() +
-                          (static_cast<size_t>(l) * 2 + 1) * static_cast<size_t>(H) * static_cast<size_t>(HB);
-      attend_one_xkv_bf16(q_.data(), Kg, HD, HB, Vg, HD, HB, 1500, H, HD, scale, attn_.data(),
-                          attn_scores_scratch_.data(), attn_scratch_stride_);
+    if (npu_cross_attention()) {
+      npu_attention_->cross(l, q, attn_.data(), alignment);
     } else {
-      const int64_t HB = 1500 * HD;
-      const float *Kg = xkv_gathered_.data() + (static_cast<size_t>(l) * 2 + 0) *
-                                                   static_cast<size_t>(H) * static_cast<size_t>(HB);
-      const float *Vg = xkv_gathered_.data() + (static_cast<size_t>(l) * 2 + 1) *
-                                                   static_cast<size_t>(H) * static_cast<size_t>(HB);
-      attend_one(q_.data(), Kg, HD, HB, Vg, HD, HB, 1500, H, HD, scale, attn_.data(),
-                attn_scores_scratch_.data(), attn_scratch_stride_);
+      if (xkv_precision_ == XkvPrecision::BF16) {
+        const int64_t HB = 1500 * HD;
+        const uint16_t *Kg = xkv_gathered_bf16_.data() +
+                            (static_cast<size_t>(l) * 2 + 0) * static_cast<size_t>(H) * static_cast<size_t>(HB);
+        const uint16_t *Vg = xkv_gathered_bf16_.data() +
+                            (static_cast<size_t>(l) * 2 + 1) * static_cast<size_t>(H) * static_cast<size_t>(HB);
+        attend_one_xkv_bf16(q, Kg, HD, HB, Vg, HD, HB, 1500, H, HD, scale, attn_.data(),
+                            attn_scores_scratch_.data(), attn_scratch_stride_);
+      } else {
+        const int64_t HB = 1500 * HD;
+        const float *Kg = xkv_gathered_.data() + (static_cast<size_t>(l) * 2 + 0) *
+                                                     static_cast<size_t>(H) * static_cast<size_t>(HB);
+        const float *Vg = xkv_gathered_.data() + (static_cast<size_t>(l) * 2 + 1) *
+                                                     static_cast<size_t>(H) * static_cast<size_t>(HB);
+        attend_one(q, Kg, HD, HB, Vg, HD, HB, 1500, H, HD, scale, attn_.data(),
+                  attn_scores_scratch_.data(), attn_scratch_stride_);
+      }
+      if (alignment) {
+        for (size_t i = 0; i < alignment->heads.size(); ++i) {
+          const auto [layer, head] = alignment->heads[i];
+          if (layer != l) continue;
+          const float *scores = attn_scores_scratch_.data() + head * attn_scratch_stride_;
+          const float inv = 1.0f / std::accumulate(scores, scores + 1500, 0.0f);
+          for (size_t f = 0; f < alignment->frames; ++f)
+            alignment->values[i * alignment->frames + f] = scores[f] * inv;
+        }
+      }
     }
     {
       const double d = now_s() - t0;
@@ -534,7 +643,9 @@ void Decoder::step(int32_t token_id, float *logits_out) {
     }
 
     t0 = now_s();
-    if (weight_precision_ == WeightPrecision::INT8)
+    if (npu_attention_projections_)
+      npu_projections_->linear(l, DecoderProjection::CrossOut, attn_.data(), tmp_.data());
+    else if (weight_precision_ == WeightPrecision::INT8)
       linear_int8(attn_.data(), layers_int8_[static_cast<size_t>(l)].cross_out, tmp_.data());
     else
       linear(attn_.data(), W.cross_out, tmp_.data());
@@ -551,7 +662,11 @@ void Decoder::step(int32_t token_id, float *logits_out) {
     timers.layer_norm += now_s() - t0;
 
     t0 = now_s();
-    if (weight_precision_ == WeightPrecision::INT8)
+    if (npu_projections_)
+      npu_projections_->linear(l, DecoderProjection::FfnUp, h_.data(), ff_.data());
+    else if (npu_ffn_)
+      npu_ffn_->up(l, h_.data(), W.fc1.b.data(), ff_.data());
+    else if (weight_precision_ == WeightPrecision::INT8)
       linear_int8(h_.data(), layers_int8_[static_cast<size_t>(l)].fc1, ff_.data());
     else
       linear(h_.data(), W.fc1, ff_.data());
@@ -564,7 +679,11 @@ void Decoder::step(int32_t token_id, float *logits_out) {
     gelu(ff_.data(), 1, FFN, ff_.data());
     timers.gelu += now_s() - t0;
     t0 = now_s();
-    if (weight_precision_ == WeightPrecision::INT8)
+    if (npu_projections_)
+      npu_projections_->linear(l, DecoderProjection::FfnDown, ff_.data(), tmp_.data());
+    else if (npu_ffn_)
+      npu_ffn_->down(l, ff_.data(), W.fc2.b.data(), tmp_.data());
+    else if (weight_precision_ == WeightPrecision::INT8)
       linear_int8(ff_.data(), layers_int8_[static_cast<size_t>(l)].fc2, tmp_.data());
     else
       linear(ff_.data(), W.fc2, tmp_.data());
@@ -584,26 +703,20 @@ void Decoder::step(int32_t token_id, float *logits_out) {
   // with -inf so a caller sampling over the padded width can never pick one
   // of the six unused ids.
   t0 = now_s();
-  if (head_precision_ == HeadPrecision::BF16) {
+  if (npu_projections_) {
+    npu_projections_->score(h_.data(), logits_out);
+  } else if (head_precision_ == HeadPrecision::BF16) {
     linear(h_.data(), embed_tokens_, logits_out);
+  } else if (npu_head_) {
+    npu_head_->score(h_.data(), logits_out);
   } else {
-    // int8 / int8x: every logit from the int8 approximation first...
     linear_int8(h_.data(), head_int8_, logits_out);
-    if (head_precision_ == HeadPrecision::INT8X) {
-      // ...then the K=64 rows the int8 pass ranked highest are recomputed
-      // EXACTLY against embed_tokens_'s own bf16 bits (the same tensor and
-      // the same dot_bf16-shaped kernel the HeadPrecision::BF16 branch
-      // above uses) and overwritten in place -- see
-      // recompute_top_k_exact()'s header comment for why this keeps greedy
-      // argmax exact unless the true maximum falls outside the int8 top-64.
-      // embed_tokens_ has no bias tensor (load_linear_nobias), so `bias` is
-      // null here, matching linear()'s own zero-bias vector for this Linear.
-      // DG::eos_token_id (PR #111 review, finding E): every row from there to
-      // DG::vocab -- eos, language, task, no-timestamps, every timestamp
-      // token -- is recomputed exactly too, not just the int8-ranked top-64.
-      recompute_top_k_exact(h_.data(), DG::vocab, DG::eos_token_id, D, 64, embed_tokens_.w.data(), nullptr,
-                            logits_out);
-    }
+  }
+  if (head_precision_ == HeadPrecision::INT8X || head_precision_ == HeadPrecision::NPU) {
+    // Refine the tentative top 64 plus every control and timestamp token
+    // against the original tied embedding. The embedding has no bias.
+    recompute_top_k_exact(h_.data(), DG::vocab, DG::eos_token_id, D, 64,
+                          embed_tokens_.w.data(), nullptr, logits_out);
   }
   {
     const double d = now_s() - t0;

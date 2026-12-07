@@ -47,6 +47,13 @@ GenerationConfig GenerationConfig::load(const std::string& model_dir) {
 
     GenerationConfig cfg;
     cfg.decoder_start_token_id = require_int("decoder_start_token_id");
+    if (j.contains("prev_sot_token_id") && !j["prev_sot_token_id"].is_null()) {
+        cfg.prev_sot_token_id = j["prev_sot_token_id"].get<int>();
+        if (cfg.prev_sot_token_id < 0) fail(path, "negative prev_sot_token_id");
+    }
+    if (j.contains("alignment_heads") && !j["alignment_heads"].is_null()) {
+        cfg.alignment_heads = j["alignment_heads"].get<std::vector<std::pair<int, int>>>();
+    }
     // eos_token_id is sometimes a single int, sometimes (other Whisper checkpoints) a
     // one-element list; HF's generate() takes generation_config.eos_token_id or
     // generation_config.bos_token_id as a fallback (logits_process.py ~L1976). We only
@@ -110,6 +117,11 @@ void GenerationConfig::validate(int vocab_size) const {
     check("decoder_start_token_id", decoder_start_token_id);
     check("eos_token_id", eos_token_id);
     check("no_timestamps_token_id", no_timestamps_token_id);
+    if (prev_sot_token_id != -1) {
+        check("prev_sot_token_id", prev_sot_token_id);
+        if (prev_sot_token_id <= eos_token_id || prev_sot_token_id >= no_timestamps_token_id)
+            throw std::runtime_error("generation_config.json: prev_sot_token_id must be a control token");
+    }
     // timestamp_begin() itself is the first valid timestamp id; every id from there
     // to vocab_size-1 is a timestamp token, so checking the boundary covers the
     // whole range (there is nothing above it to check against but vocab_size, which
@@ -150,6 +162,30 @@ int argmax(const std::vector<float>& logits, int vocab_size) {
         }
     }
     return best;
+}
+
+double log_probability(const std::vector<float>& logits, int vocab_size, int token) {
+    const double peak = logits[argmax(logits, vocab_size)];
+    if (!std::isfinite(peak)) throw std::runtime_error("Whisper has no finite token scores");
+    double mass = 0.0;
+    for (int id = 0; id < vocab_size; ++id) mass += std::exp(logits[id] - peak);
+    if (!std::isfinite(mass)) throw std::runtime_error("invalid Whisper token probabilities");
+    return logits[token] - peak - std::log(mass);
+}
+
+int sample_token(const std::vector<float>& logits, int vocab_size, double temperature, double unit) {
+    const int best = argmax(logits, vocab_size);
+    const double peak = logits[best];
+    if (!std::isfinite(peak)) throw std::runtime_error("Whisper has no finite token scores");
+    std::vector<double> weights(vocab_size);
+    double total = 0.0;
+    for (int id = 0; id < vocab_size; ++id) {
+        total += std::exp((logits[id] - peak) / temperature);
+        weights[id] = total;
+    }
+    if (!std::isfinite(total)) throw std::runtime_error("invalid Whisper sampling probabilities");
+    const auto found = std::upper_bound(weights.begin(), weights.end(), unit * total);
+    return found == weights.end() ? best : static_cast<int>(found - weights.begin());
 }
 
 int detect_language(const std::vector<float>& sot_logits, const std::vector<int>& lang_ids, int vocab_size) {
@@ -215,17 +251,12 @@ void WhisperTimestampProcessor::apply(std::vector<float>& logits, const std::vec
     }
 
     // timestamps shouldn't decrease; forbid timestamp tokens smaller than the last one seen.
-    std::vector<int> timestamps;
-    for (int t : generated) {
-        if (t >= timestamp_begin_) timestamps.push_back(t);
-    }
-    if (!timestamps.empty()) {
-        int timestamp_last;
-        if (last_was_timestamp && !penultimate_was_timestamp) {
-            timestamp_last = timestamps.back();
-        } else {
-            timestamp_last = timestamps.back() + 1;  // avoid re-emitting the same timestamp
-        }
+    const auto last_timestamp = std::find_if(generated.rbegin(), generated.rend(), [this](int token) {
+        return token >= timestamp_begin_;
+    });
+    if (last_timestamp != generated.rend()) {
+        // A closing timestamp can be reused once to open the next segment.
+        const int timestamp_last = *last_timestamp + (last_was_timestamp && !penultimate_was_timestamp ? 0 : 1);
         for (int i = timestamp_begin_; i < timestamp_last && i < vocab_size; ++i) logits[i] = kNegInf;
     }
 
@@ -238,45 +269,25 @@ void WhisperTimestampProcessor::apply(std::vector<float>& logits, const std::vec
         }
     }
 
-    // if sum of probability over timestamps exceeds the best single non-timestamp token,
-    // force a timestamp. Computed in double for the log-sum-exp stability HF gets from
-    // float32 softmax over a much smaller (post-suppression) support -- but `logits`
-    // here has already been rounded to bf16 by whisper_engine::decode_audio (the
-    // interface shared with the closed engine, unchanged by this port) before this
-    // function ever sees it. Computing the sum in double only avoids adding a SECOND
-    // rounding on top of that; it does not, and cannot, undo the first one. So this
-    // decision CAN legitimately differ from HF's own (float32 logits, float32 sum)
-    // near a probability-mass boundary -- that is a datapath-precision fact (bf16 vs
-    // float32 logits), not a bug in this reduction, and not something running it in
-    // double either causes or fixes (PR #111 review, finding I; Copilot 4096191944).
-    double max_logit = -std::numeric_limits<double>::infinity();
-    for (int i = 0; i < vocab_size; ++i) {
-        if (logits[i] > static_cast<float>(max_logit)) max_logit = logits[i];
+    // The timestamp probability mass and the best other token share a softmax
+    // denominator. Compare their unnormalized scores on the BF16-rounded logits.
+    const auto begin = logits.begin();
+    const auto end = begin + vocab_size;
+    const auto split = begin + std::clamp(timestamp_begin_, 0, vocab_size);
+    if (begin == split || split == end) return;
+    float best_other = kNegInf;
+    for (auto it = begin; it != split; ++it) {
+        if (*it > best_other) best_other = *it;
+        else if (std::isnan(*it)) return;
     }
-    if (std::isfinite(max_logit)) {
-        double sum_exp = 0.0;
-        double timestamp_sum_exp = 0.0;
-        double max_text_logit = -std::numeric_limits<double>::infinity();
-        for (int i = 0; i < vocab_size; ++i) {
-            const double e = std::exp(static_cast<double>(logits[i]) - max_logit);
-            sum_exp += e;
-            if (i >= timestamp_begin_) {
-                timestamp_sum_exp += e;
-            } else if (logits[i] > static_cast<float>(max_text_logit) || !std::isfinite(max_text_logit)) {
-                max_text_logit = logits[i];
-            }
-        }
-        const double log_sum_exp = std::log(sum_exp);
-        const double timestamp_logprob =
-            timestamp_sum_exp > 0.0 ? std::log(timestamp_sum_exp) - log_sum_exp
-                                     : -std::numeric_limits<double>::infinity();
-        const double max_text_token_logprob =
-            std::isfinite(max_text_logit) ? (max_text_logit - max_logit) - log_sum_exp
-                                           : -std::numeric_limits<double>::infinity();
-        if (timestamp_logprob > max_text_token_logprob) {
-            for (int i = 0; i < timestamp_begin_ && i < vocab_size; ++i) logits[i] = kNegInf;
-        }
-    }
+    const double best_timestamp = *std::max_element(split, end);
+    if (!std::isfinite(best_other) || !std::isfinite(best_timestamp)) return;
+
+    double timestamp_mass = 0.0;
+    for (auto it = split; it != end; ++it)
+        timestamp_mass += std::exp(*it - best_timestamp);
+    if (std::log(timestamp_mass) > best_other - best_timestamp)
+        std::fill(begin, split, kNegInf);
 }
 
 int compute_segment_offset_samples(const std::vector<int>& generated, int timestamp_begin, int eos_token_id,
