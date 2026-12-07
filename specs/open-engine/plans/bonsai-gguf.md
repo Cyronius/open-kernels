@@ -294,3 +294,71 @@ At depth the 16 `ax` calls are the gap: 220 MB a call (125 MB of window) at 11.3
 scorer, but its 8-core image asserts 16 query heads (two a core); Bonsai has 24 (six a kv head), and that
 branch found the 4-core sliced window alone compute-bound. Porting it to 24 heads (three a core on 8 cores) is
 the open decode item; no cheap win was left on the short-context step.
+
+### 2026-12-07 update: the decode `ax` window in two slices (kernel set `kernels-long2`)
+
+Branch `bonsai-ax-kvslice` (cut from `bonsai-long-ctx` c46c383, with qwen35-decode-floor's three commits
+cherry-picked for the shared `attn.h` `ATTN_KVS` code). Kernel set `~/models/Ternary-Bonsai-2-27B-NPU2/kernels-long2`:
+`kernels-long`'s recipe; the window split is now on by default for the 27B shape (`DUX_KVSLICE=0` turns it off).
+
+Why it was slow: the merged image (`dux.py`) broadcast the whole window, 4 kv heads a row, to all 6 attention
+cores on one shim channel. One stream tops out near 7 GB/s, so the 131 MB window at 32K cost about 19 ms a call.
+More cores or another head layout would not help without more channels: the walk was bound by the stream, not
+by compute.
+
+The change (OPEN-ATTN-KVSLICE on the merged image):
+- Two window streams, kv heads 0-1 to cores 0-2 and kv heads 2-3 to cores 3-5 (`ATTN_KVS=2`,
+  `ATTN_KVB_ALIGN=1`, `ATTN_KVS_BLOCK_ONLY=1`). The kernels are qwen35-decode-floor's `attn_stepw` /
+  `attn_tailw` / `attn_step_new`; no new attention code. Each element is 4 rows of one slice's K and V (8 KB).
+- Channels: column 6's spare MM2S, plus column 4's. Column 4 was freed by sending post's `pin` elements down
+  glue's `side` stream: both cores read the one stream and skip the other's elements, in the linear layer only.
+- L1: the two 8 KB `kw` buffers fit after the `ain` fifo went to depth 2, `og` / `aout` to depth 1 and the
+  attention cores' stack to 0x1400. Fullest core program memory is 15,968 of 16,384 B. The engine needed no
+  change: its `attnpos` table already takes several kvslice window fills (Granite / Qwen3.5 4B / 9B).
+- The verify image (`vux.py`) keeps the broadcast window (`vax` `rb_win` 4). DFlash 2 output is unchanged (below).
+  Its own window split is open.
+
+Gates (CLI `--gemm-block`, 24 greedy tokens after a block prefill): identical to `kernels-long` after 2,100, 8,000
+and 32,000-token prompts. CLI decode in those runs: 32K 421 -> 291 ms/token, 8K 253 -> 183.
+
+**Decode against the floor** (CLI `--bench-decode 4 --bench-step 10`, submit-ahead median; both sets in one
+session, busy machine; floor = bytes streamed at 52 GB/s):
+
+| position | `kernels-long` | `kernels-long2` | ax a call (long -> long2) | streamed | floor | ratio (long -> long2) |
+|---|---|---|---|---|---|---|
+| 2 | 148.2 ms | 148.6 ms | 2.01 -> 2.03 ms | 6,905 MB | 133 ms | 1.11x -> 1.12x |
+| 8,001 | 214.9 ms | 182.7 ms | 6.18 -> 4.14 ms | 7,404 MB | 142 ms | 1.51x -> 1.29x |
+| 32,001 | 420.5 ms | 290.7 ms | 18.96 -> 10.85 ms | 8,904 MB | 171 ms | 2.46x -> 1.70x |
+
+At 32K `ax` now streams 220 MB in 10.85 ms: each window stream carries 66 MB at about 6 GB/s, so it is
+still bound by the stream. The next step is four streams, one per kv head. That needs two more shim fills.
+`hpi` on column 7 is one (it costs `DUX_HPREP`'s FFN gain), and folding `gact` into `side` is the other
+(their fills interleave with the `gout` drains). It also needs a layout whose cores each serve one kv head:
+8 cores x 3 heads, or 4 x 6, which qwen35-decode-floor found bound by compute. Estimated gain: about 5.5 ms a
+call, so about 205 ms at 32K (1.2x the floor).
+
+Phlegm (`~/code/phlegm-bonsai` release build, its bridge unchanged):
+- Recall, Bonsai 2.5, `phlegm serve --timeout 5400 --prefill-route auto`, `context_recall.py`, seed 1: 32,736
+  prompt tokens, all three keys exact, 202 s (205 s on `kernels-long`; the prefill dominates).
+  Result: `~/models/Ternary-Bonsai-2.5-27B-NPU2/needle-2.5-32768-kvslice.json`.
+- DFlash 2 + verify, `phlegm run`, 128 greedy tokens, two prompts on Bonsai 2 and 2.5: output byte-identical to
+  speculative off on all four. Wall time 30.1 -> 22.3 s (code) and 24.5 -> 22.2 s (chat) on Bonsai 2.
+  Speculative-off output matches `kernels-long` (checked on Bonsai 2's chat prompt, same route). It differs from
+  the 2026-12-06 `kernels-verify` / sequential-route run from the 17th token. `kernels-block` on the auto route
+  differs the same way, so the cause is `attn_fa256`'s products, not the window split.
+
+**DeltaNet prefill on the NPU: design recorded, not built.** Neither Qwen3.5's branches nor OFLM trunk has an
+NPU route for the prefill recurrence; every Qwen3.5 set runs `host::deltanet_block` (`block_host.cpp`).
+At 32K the "conv" phase (17.4 s) is mostly not the conv: phase 1 also computes alpha and beta per token, two
+5,120 x 48 fp32 products. That is 7.5e11 multiply-adds over the 48 linear layers, against 6.3e10 for the
+4-tap conv. Plan, in order of payoff per day:
+1. alpha / beta as 96 more output rows of the block GEMM that already projects qkv and z. That is 0.6 % more
+   GEMM rows, and it removes about 90 % of phase 1's arithmetic from the host. Their GGUF tensors are not
+   ternary, so this needs a bf16 side GEMM in `gemm_block` or a t2-packed copy (checked bit-exactness first).
+   About 1 day.
+2. The 4-tap conv, SiLU and q/k L2 norm as a T-row version of the decode glue's `fconv` (`dn_glue`). About 1-2
+   days, mostly the conv-state hand-off between blocks.
+3. The delta rule (14.1 s) in chunked form (WY / UT transform, chunk 64): per chunk, a 64x64 triangular solve
+   and four 128-wide GEMMs per head. That is new kernels and a multi-day port; the per-token form cannot use
+   the NPU's matrix units.
+Not started here: the time box went to the decode window, which the bar names first.
