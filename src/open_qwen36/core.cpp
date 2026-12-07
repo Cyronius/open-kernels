@@ -3895,12 +3895,14 @@ void Core::gemma4_layer(int l, std::vector<double>& xres, size_t T, size_t t_rea
         KvShadow& sh = kv_shadow_[st.address()];
         const size_t need = pos0 + T + 32;
         if (sh.rows > pos0) sh.rows = pos0;
+        size_t lo = sh.rows;                       // rows from here on go to the device this block
         if (need > sh.cap) {
             const size_t cap = (std::max(need, sh.cap * 2) + 4095) & ~size_t{4095};
             xrt::bo nb = alloc(cap * re);
             if (sh.rows) std::memcpy(nb.map<uint8_t*>(), sh.bo.map<const uint8_t*>(), sh.rows * re);
             sh.bo = nb;
             sh.cap = cap;
+            lo = 0;                                 // the copied rows are only in the host's cache
         }
         uint16_t* s16 = sh.bo.map<uint16_t*>();
         const size_t have = shared ? end : pos0;
@@ -3941,7 +3943,7 @@ void Core::gemma4_layer(int l, std::vector<double>& xres, size_t T, size_t t_rea
             st.sync(XCL_BO_SYNC_BO_TO_DEVICE, b1 - b0, b0);
         }
         // rows past the prompt are masked, but must not be NaN for P.V
-        const size_t lo = std::min(sh.rows, have);
+        lo = std::min(lo, have);
         std::memset(s16 + end * (re / 2), 0, (need - end) * re);
         sh.rows = end;
         sh.bo.sync(XCL_BO_SYNC_BO_TO_DEVICE, (need - lo) * re, lo * re);
