@@ -418,6 +418,8 @@ from .attnknobs import probe_env as attn_knobs_probe_env
 #                    on a model that is already tested end to end.
 #   DENSE_NORM_SPLIT  "1" -- force the streaming norm helper (the same, for the norm).
 DENSE_PROBE_VARS = ("DENSE_DOWN_SPLIT", "DENSE_NORM_SPLIT", "DENSE_GGUF_GEMM", "DENSE_GGUF_HEAD_Q8", "DENSE_GGUF_COMPACT", "DENSE_GGUF_BFP16", "DENSE_AG_SHL", "DENSE_GGUF_LAYER", "DENSE_FLASH_PREFILL", "AF_LMAX", "AF_LONG_STREAM", "DENSE_KVJOIN", "DX_KW_DEPTH", "DENSE_BFP16_DEFAULT", "DENSE_BFP16_QKV")
+DENSE_PROBE_VARS += ("DENSE_QWEN_FLASH_PREFILL", "DENSE_QWEN_FLASH_LONG")
+DENSE_PROBE_VARS += ("DENSE_QWEN_LOOKUP",)
 
 
 def probe_env() -> dict[str, str]:
@@ -1029,6 +1031,7 @@ def bfp16_route(spec: ModelSpec, max_ctx: int = 4096, gguf: bool = False, qkv: s
     base = gemm_route(spec, max_ctx)
     if not base:
         return None
+    base_layers = base.get("variants", {}).get("lean", base["layer_types"])
     T = GEMM_T
     plans = pack_plan(spec)["layer_types"]
     out: dict = {"contexts": {}, "kernels": {}, "globals": {}, "builds": {}, "layer_types": {}}
@@ -1037,7 +1040,7 @@ def bfp16_route(spec: ModelSpec, max_ctx: int = 4096, gguf: bool = False, qkv: s
     names = {"gqkv3_w": ["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
              "go_w": ["self_attn.o_proj.weight"], "ggate_w": ["mlp.gate_proj.weight"],
              "gup_w": ["mlp.up_proj.weight"], "gdown_w": ["mlp.down_proj.weight"]}
-    for lt, gb in base["layer_types"].items():
+    for lt, gb in base_layers.items():
         pool = plans[lt]["pool"]
         gb = copy.deepcopy(gb)
         weights, pad_of = {}, {}
@@ -1103,8 +1106,8 @@ def bfp16_route(spec: ModelSpec, max_ctx: int = 4096, gguf: bool = False, qkv: s
                                     "build_dir": f"gemm_bfp16/build_n{n_pad}_k{K}_m{T}{tag}{sfx}", "env": env}
         if qkv == "q4":
             # bfp16 on qkv costs most of the route's error (K feeds every score): keep the q4 GEMM there
-            steps[0] = copy.deepcopy(base["layer_types"][lt]["program"][0])
-            weights["gqkv3_w"] = copy.deepcopy(base["layer_types"][lt]["weights"]["gqkv3_w"])
+            steps[0] = copy.deepcopy(base_layers[lt]["program"][0])
+            weights["gqkv3_w"] = copy.deepcopy(base_layers[lt]["weights"]["gqkv3_w"])
         gb["program"] = steps
         out["layer_types"][lt] = gb
     return out
@@ -1377,6 +1380,58 @@ def finalize_gguf_manifest(spec: ModelSpec, manifest: dict) -> None:
         from .manifest import BFP16_MANIFEST_VERSION, GLU_MANIFEST_VERSION, has_glu_step
         v = GLU_MANIFEST_VERSION if has_glu_step(g["layer_types"]) else BFP16_MANIFEST_VERSION
         g["manifest_version"] = max(g.get("manifest_version", 1), v)
+    if qwen_flash_prefill_on(spec):
+        _gguf_qwen_flash_prefill(spec, g)
+    if (rows := qwen_lookup_route(spec)) is not None:
+        for key in ("contexts", "kernels", "builds"):
+            g[key].update(rows[key])
+        g["rows"] = rows["rows"]
+
+
+QWEN_FLASH_TIERS = (512, 1024, 2048, 4096, 8192)
+
+
+def qwen_flash_tiers() -> tuple[int, ...]:
+    if os.environ.get("DENSE_QWEN_FLASH_LONG") == "1":
+        return (*QWEN_FLASH_TIERS, 16384, 32768)
+    return QWEN_FLASH_TIERS
+
+
+def qwen_flash_prefill_on(spec: ModelSpec) -> bool:
+    return (spec.family == "qwen3" and os.environ.get("DENSE_GGUF_COMPACT") == "1"
+            and os.environ.get("DENSE_QWEN_FLASH_PREFILL") == "1")
+
+
+def qwen_flash_prefill_builds(spec: ModelSpec, max_ctx: int) -> dict:
+    if (spec.head_dim != 128 or spec.rotary_dim != 128 or spec.num_heads % 2 or not spec.qk_norm
+            or set(spec.layer_types) != {DENSE} or spec.sliding_window or spec.attn_gate):
+        raise OpRangeError("DENSE_QWEN_FLASH_PREFILL needs full-rotary ungated Qwen3 attention with 128-wide heads")
+    L, G = layout(spec, max_ctx), geometry(spec)
+    return {
+        f"qwen_prompt_fa_{rows}": {
+            "design": "dit_fa/dit_fa.py",
+            "build_dir": f"dit_fa/build_causal_l{rows}_h{spec.num_heads}_kv{spec.num_kv_heads}_row{L.KV_ROW}",
+            "env": {"DF_L": str(rows), "DF_HEADS": str(spec.num_heads), "DF_KV_HEADS": str(spec.num_kv_heads),
+                    "DF_CAUSAL": "1", "DF_CAUSAL_SKIP": "1", "DF_Q_LD": str(G.QW),
+                    "DF_QKV_LD": str(L.KV_ROW // 2), "DF_K_COL": "0", "DF_V_COL": str(G.KVW)},
+        } for rows in qwen_flash_tiers()
+    }
+
+
+def _gguf_qwen_flash_prefill(spec: ModelSpec, view: dict) -> None:
+    """Export the Qwen3 fresh-prefix flash streams alongside the ordinary block route."""
+    context = "qwen_prompt_fa"
+    tiers = qwen_flash_tiers()
+    view["contexts"][context] = f"{context}_{tiers[0]}/final.xclbin"
+    kernels = {str(rows): f"{context}_{rows}" for rows in tiers}
+    for name in kernels.values():
+        view["kernels"][name] = {"context": context, "insts": f"{name}/insts.bin", "build": name}
+    bytes_per_buffer = tiers[-1] * geometry(spec).QW * 2
+    view["globals"].update(qwen_prompt_q=bytes_per_buffer, qwen_prompt_o=bytes_per_buffer)
+    for layer in view["layer_types"].values():
+        # The same Q/K preparation and cache layout are used by the fast and lean GEMMs.
+        for route in [layer["gemm_block"], *layer.get("gemm_block_variants", {}).values()]:
+            route["qwen_prompt_fa"] = kernels
 
 
 # Only families whose L-row pass (OPEN-DECODE-ROWS) has run on hardware get one.
@@ -1385,6 +1440,33 @@ ROWS_L = 4
 # The L-row head as tile jobs on dxl's own cores (OPEN-DXL-HEAD): no lmhl context, the host takes the argmax. On by
 # default (clean unit: 3.7-4.7% faster Uno in every cell); DXL_HEAD_FOLD=0 at export keeps lmhl.
 HEAD_FOLD_FAMILIES = ("granite",)
+
+
+def qwen_lookup_route(spec: ModelSpec) -> dict | None:
+    if (os.environ.get("DENSE_QWEN_LOOKUP") != "1"
+            or os.environ.get("DENSE_GGUF_COMPACT") != "1"
+            or spec.family != "qwen3" or spec.quant != "q4_1"
+            or (spec.hidden, spec.head_dim, spec.num_heads, spec.num_kv_heads) != (1024, 128, 16, 8)):
+        return None
+    from .dxl import XE, head_act_bytes, layout as dxl_layout
+    x = dxl_layout(spec, ROWS_L)
+    head_cores = 8
+    return {
+        "contexts": {"dxl": "dxl/final.xclbin", "lmhl_q8": "lmhl_q8/final.xclbin"},
+        "kernels": {
+            "dxl": {"context": "dxl", "insts": "dxl/insts.bin", "patch": "attnrows", "build": "dxl"},
+            "lmhl_q8": {"context": "lmhl_q8", "insts": "lmhl_q8/insts.bin", "build": "lmhl_q8"},
+        },
+        "rows": {"l": ROWS_L, "kernel": "dxl", "head": "lmhl_q8", "act_bytes": x.AD_BYTES,
+                 "mode_off": x.AD_MODE, "mode_elem": XE, "head_act_bytes": head_act_bytes(spec, ROWS_L),
+                 "head_cores": head_cores, "head_out_floats": ROWS_L * (lm_rows(spec) + head_cores * 64)},
+        "builds": {
+            "dxl": {"design": "dxl/dxl.py", "build_dir": f"dxl/build_qwen3_h{spec.hidden}_l{ROWS_L}_rb1",
+                    "env": {"DXL_L": str(ROWS_L), "DXL_ATTN_RB": "1"}},
+            "lmhl_q8": {"design": "dxl/lmhl.py", "build_dir": f"dxl/build_lmhl_q8_{lm_rows(spec)}_h{spec.hidden}_l{ROWS_L}",
+                        "env": {"DXL_L": str(ROWS_L), "LMHL_Q8": "1"}},
+        },
+    }
 
 
 def head_fold_on() -> bool:
@@ -1510,6 +1592,10 @@ def builds(spec: ModelSpec, max_ctx: int = 4096) -> dict[str, dict]:
     rr = rows_route(spec)
     if rr:
         b.update(rr["builds"])
+    if (rows := qwen_lookup_route(spec)) is not None:
+        b.update(rows["builds"])
+    if qwen_flash_prefill_on(spec):
+        b.update(qwen_flash_prefill_builds(spec, max_ctx))
     return b
 
 
@@ -1612,11 +1698,14 @@ KERNEL_SOURCES = [
     "designs/ln/ln.h", "designs/ln/*.cc", "designs/ln/ln.py", "designs/lin_layer/ln_nr.cc",
     "designs/lm_head_q4/*.py",
     "designs/lm_head_q8/*.py", "designs/lm_head_q8/*.h", "designs/lm_head_q8/*.cc",
+    "designs/dxl/*.py", "designs/dxl/*.cc", "designs/dxl/*.h",
+    "designs/gptoss/gx_rows.h", "designs/gemv_q4/gemv_mx4.h",
     # the block prefill route's GEMM (gemm_route); dx_attn.py is already in designs/dense/*.py
     "designs/gemm_q4_prefill/*.py", "designs/gemm_q4_prefill/*.cc", "designs/gemm_q4_prefill/*.h",
     "designs/gemm_bfp16/*.py", "designs/gemm_bfp16/*.cc",
     "designs/attn_block/attn_gemm.py", "../npu_offload/gemm_rtp/gemm_pretiled.py", "../npu_offload/gemm_rtp/npue.py",
     "designs/attn_fa/attn_fa.py", "designs/attn_fa/attn_fa.cc",
+    "designs/dit_fa/dit_fa.py", "designs/dit_fa/fa_dit.cc",
     # the 8-bit prefill route (dit_route): the GEMM design, its microkernel and the layout its weights are packed to
     "designs/dit_gemm/dit_gemm.py", "designs/dit_gemm/mm_dit.cc", "designs/dit_gemm/pack.py",
     "include/vecmath.h", "include/scalar_fp.h", "ironutil.py", "build_design.py",

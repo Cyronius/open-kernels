@@ -256,6 +256,8 @@ struct GemmBlockProgram {
     AttnBlock attn_block;
     // dense: the whole block attention on the NPU (absent: host attention or dxB)
     AttnFa attn_fa;
+    // Qwen3 fresh-prefix flash attention: padded prompt rows -> causal dit_fa stream.
+    std::map<size_t, std::string> qwen_prompt_fa;
 };
 
 struct LayerType {

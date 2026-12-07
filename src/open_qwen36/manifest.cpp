@@ -679,6 +679,25 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
                 g.act = gj.value("act", std::string("silu"));
                 g.gemm = gj.value("gemm", std::string("q4"));
                 if (g.gemm != "q4" && g.gemm != "dit") fail(gw, "gemm must be q4 or dit, is " + g.gemm);
+                if (gj.contains("qwen_prompt_fa")) {
+                    const std::string fw = gw + ".qwen_prompt_fa";
+                    if (m.family != "qwen3" || g.t != 256 || g.program.size() != 5 || g.gemm != "q4" ||
+                        g.attn_block.prep != "qknorm_rope" || g.attn_block.hd != 128 || g.attn_block.window ||
+                        !g.qw || g.qw % 256 || !g.kvw || g.kvw % 128 || g.qw % g.kvw ||
+                        t.state_kind != "kv" || t.state_row < 4 * g.kvw)
+                        fail(fw, "needs the five-step Qwen3 dense route with 128-wide heads and a full KV cache");
+                    const json& tiers = gj["qwen_prompt_fa"];
+                    if (!tiers.is_object() || tiers.empty()) fail(fw, "needs at least one stream tier");
+                    for (const auto& [rows_s, kname] : tiers.items()) {
+                        const size_t rows = static_cast<size_t>(std::stoull(rows_s));
+                        if (rows == 0 || rows % 512 || rows > 32768 || std::to_string(rows) != rows_s)
+                            fail(fw, "tier " + rows_s + " must be a multiple of 512 up to 32768");
+                        auto it = m.kernels.find(kname.get<std::string>());
+                        if (it == m.kernels.end() || !it->second.patch.empty())
+                            fail(fw, "tier " + rows_s + " requires a declared unpatched stream");
+                        g.qwen_prompt_fa.emplace(rows, it->first);
+                    }
+                }
                 if (g.attn_args.size() != 6) fail(gw, "attn_args wants exactly 6 buffer names, has " + std::to_string(g.attn_args.size()));
                 auto ak = m.kernels.find(g.attn_kernel);
                 if (ak == m.kernels.end()) fail(gw, "gemm_block present but this manifest declares no " + g.attn_kernel + " kernel");
@@ -1038,6 +1057,14 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
         for (const auto& a : g->attn_block.args)
             if (!m.globals.count(a))
                 fail(where, "layer type " + name + " gemm_block.attn_block: arg " + a + " is not a declared global");
+        if (!g->qwen_prompt_fa.empty()) {
+            const size_t rows = g->qwen_prompt_fa.rbegin()->first;
+            for (const char* b : {"qwen_prompt_q", "qwen_prompt_o"}) {
+                const auto it = m.globals.find(b);
+                if (it == m.globals.end() || it->second / (2 * rows) < g->qw)
+                    fail(where, "layer type " + name + " qwen_prompt_fa: " + b + " does not fit the largest tier");
+            }
+        }
     }
     const json& pack = need(j, "pack", where);
     const json& embed = need(pack, "embed", where);

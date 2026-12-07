@@ -219,6 +219,11 @@ elif KVC:                                              # TREE8's companions, the
         ATTN_FLAGS.append(f"-DATTN_EXPA={g5_expa(SPEC)}")      # EXPA2_MEASURED shapes take the fused exponential
     if KVC == 4 and NHL == 2 and RB in (4, 8):
         ATTN_FLAGS.extend(g5_rb8_flags(SPEC))                   # G5_RB8_MEASURED: joint-tree scorer, block-only walk
+    if KVC == 1 and NHL == 2 and SPEC.family == "qwen3":
+        if "ATTN_G5_JT" not in os.environ:
+            ATTN_FLAGS.append("-DATTN_G5_JT=1")
+        if os.environ.get("ATTN_G5_JT", "1") == "1" and "ATTN_G5_JT_U" not in os.environ:
+            ATTN_FLAGS.append("-DATTN_G5_JT_U=2")
 if KVSL:
     _mm2s = [0] * NSHIM                                # this design's own shim MM2S producers: lni, w_c, x, ain
     for _c in [0, 1, 2] + list(range(N_CORES)):

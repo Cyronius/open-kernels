@@ -155,6 +155,24 @@ def test_kv_cores_is_measured_not_declared(name, cores, unvalidated, monkeypatch
     assert DR.probe_env() == {"ATTN_KVCORES": "1"}
 
 
+def test_qwen3_grouped_attention_defaults_to_the_measured_sliced_two_head_geometry(monkeypatch):
+    from recipes import attnknobs
+
+    for name in ("ATTN_QWEN_GQA2", "ATTN_KVCORES"):
+        monkeypatch.delenv(name, raising=False)
+    spec = load_spec(SPECS / "qwen3-0.6b.json")
+    assert attnknobs.kv_cores(spec, 16, 8, 128, 4, 4) == 1
+    assert attnknobs.kv_cores(spec, 16, 8, 128, 8, 8) == 0
+    monkeypatch.setenv("ATTN_QWEN_GQA2", "0")
+    assert attnknobs.kv_cores(spec, 16, 8, 128, 4, 4) == 0
+
+    monkeypatch.setenv("ATTN_QWEN_GQA2", "1")
+    assert DR.probe_env() == {"ATTN_QWEN_GQA2": "1"}
+    assert attnknobs.kv_cores(spec, 16, 8, 128, 4, 4) == 1
+    assert attnknobs.kv_cores(spec, 16, 8, 128, 4, 0) == 0
+    assert attnknobs.kv_cores(spec, 16, 8, 64, 4, 4) == 0
+
+
 def test_attn_fast_is_a_probe_variable(monkeypatch):
     """It changes the compiled kernel, so the build key has to see it (OPEN-BUILD-CACHE)."""
     assert "ATTN_FAST" in DR.PROBE_VARS

@@ -30,8 +30,8 @@ ATTN = HERE.parent / "attn"
 sys.path.insert(0, str(HERE.parent.parent))
 sys.path.insert(0, str(HERE))
 from ironutil import Pipeline, include_dirs  # noqa: E402
-from layout import (AA_BYTES, AA_HP, AA_KVN, AA_OG, AA_OUT, AA_QG, AA_RES, AA_ROUT, AA_XM, AA_XN,  # noqa: E402
-                    CA_BYTES, CA_LNW, CA_META, CA_POSTLN, CA_RW, CA_SGW, KV_BYTES, KV_ROW, POOL_BYTES,
+from layout import (AA_BYTES, AA_H, AA_HP, AA_KVN, AA_OG, AA_OUT, AA_OUT2, AA_QG, AA_RES, AA_ROUT, AA_XM, AA_XN,  # noqa: E402
+                    CA_BYTES, CA_LNW, CA_META, CA_POSTLN, CA_RW, CA_SGW, ELN, KV_BYTES, KV_ROW, POOL_BYTES,
                     PTAB_BYTES, PTAB_ROW, R, SPEC)
 import xcommon as X  # noqa: E402
 import xlayer as XL  # noqa: E402
@@ -39,9 +39,10 @@ import vrows as V  # noqa: E402
 from vrows import NR  # noqa: E402
 
 D = R.attn
-if D is None or X.KIND != "moe" or D.XN_F32 or D.KV_PAIR:
-    sys.exit("vax.py: the verify twin of the MoE full-attention layer (ax.py, not the dense or paired-KV paths)")
-if "attn" not in X.Q8:
+DENSE = X.KIND == "dense"
+if D is None or D.XN_F32 or D.KV_PAIR:
+    sys.exit("vax.py: verification requires BF16 attention input and the ordinary KV route")
+if not DENSE and "attn" not in X.Q8:
     sys.exit("vax.py: built for q8 projections (the probed shape)")
 HID = X.HID
 HD = D.HD
@@ -53,6 +54,8 @@ ACORES, NHL = XL.ACORES, XL.NHL
 ACT_T = NR * AA_BYTES
 XRES_T = NR * HID
 PART = int(os.environ.get("VAX_PART", 0))
+if DENSE and (PART or X.LN_SPLIT or X.DOWN_SPLIT or X.MIXED or X.T2):
+    sys.exit("vax.py: dense verification requires the ordinary norm and unsplit Q4 or Q8 projections")
 bt = X.bt
 X.ROLLED = True     # band loops keep one call site, as in vlx.py
 
@@ -67,7 +70,7 @@ def twice(body):
 @iron.jit(aiecc_flags=["--alloc-scheme=basic-sequential"])
 def vax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, part: CompileTime[int] = 0,
         srchash: CompileTime[int] = 0):
-    t = X.types()
+    t = V.verifier_types()
     tl = X.ln_types()
     a = XL.attn_types()
     pool_ty = np.ndarray[(POOL_BYTES,), np.dtype[np.uint8]]
@@ -79,17 +82,28 @@ def vax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, p
 
     inc = include_dirs() + [str(GEMV), str(ATTN), str(X.LN), str(X.LINL), str(X.RT), str(HERE.parent / "moe_experts")]
     K = X.kernels(inc, t)
+    down_kernels = V.wide_down_kernels(t, inc)
     L = X.ln_kernels(inc, tl)
     afns = XL.attn_kernels(inc, a)
 
-    of_w, of_y, of_x = XL.main_fifos(t)
-    w_src = XL.weight_ring(of_w, t, XL.X_WRING_AX)   # OPEN-DECODE-STREAM-LX
+    # The paired dense preparation only acquires one activation element at a time.
+    of_w, of_y, of_x = XL.main_fifos(t, x_depth=1 if DENSE else 2)
+    w_src = of_w if DENSE else XL.weight_ring(of_w, t, XL.X_WRING_AX)
     of_lni, of_lno = XL.ln_fifos(tl)
     of_ain, of_aout, of_og = XL.attn_fifos(a)
 
     def main_body(win, xin, yout, tab1, *args):
+        ms1, args = (args[0], args[1:]) if DENSE else (None, args)
+        down, args = (args[:3], args[3:]) if V.DOWN_K else ((), args)
         B, K = X.unpack_args(args)
         tab0 = B["tab"]
+        if DENSE:
+            V.dense_prep2(xin, tab0, tab1, K["prep"], HID, D.XN_ELEMS)
+            V.role_gemv2(win, yout, tab0, tab1, K, "attn", 2 * Q_PC + 2 * KV_PC, HID)
+            V.dense_prep2(xin, tab0, tab1, K["prep"], O_K, D.OG_ELEMS)
+            V.role_gemv2(win, yout, tab0, tab1, K, "attn", O_PC, O_K)
+            V.dense_ffn2(win, xin, yout, tab0, tab1, B["ms"], ms1, K, down)
+            return
         V.prep2(xin, tab0, tab1, [K["prep2048"]])
         V.role_gemv2(win, yout, tab0, tab1, K, "attn", 2 * Q_PC + 2 * KV_PC, HID)   # q | gate | k | v
         V.prep2(xin, tab0, tab1, [K["prep4096a"], K["prep4096b"]])
@@ -111,11 +125,24 @@ def vax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, p
     for c in range(1, ACORES):
         attn_workers.append(Worker(twice(make_attn_body(c)), fn_args=[of_ain.cons(), of_og[c - 1].prod()] + abufs(c) + afns,
                                    tile=Tile(2 + c, 3), stack_size=XL.STACK))
-    workers = ([Worker(V.ln_router2, fn_args=[of_lni.cons(), of_lno.prod(), Buffer(tl["xb"], name="rxs"),
+    if DENSE:
+        norm = Worker(V.ln_dense2, fn_args=[of_lni.cons(), of_lno.prod(), L["ln_nr"], L["ln_y"], L["ln_xn"]],
+                      tile=Tile(0, 3), stack_size=XL.STACK)
+    else:
+        norm = Worker(V.ln_router2, fn_args=[of_lni.cons(), of_lno.prod(), Buffer(tl["xb"], name="rxs"),
                                               Buffer(tl["racc"], name="racc"), Buffer(tl["xb"], name="rxs1"),
                                               Buffer(tl["racc"], name="racc1"), L["ln_nr"], L["ln"], L["rcopy"],
-                                              L["racc"], L["rfin"]], tile=Tile(0, 3), stack_size=XL.STACK)]
-               + XL.main_workers(main_body, of_w, of_x, of_y, t, K, extra=lambda c: [Buffer(t["tab"], name=f"tabr{c}")])
+                                              L["racc"], L["rfin"]], tile=Tile(0, 3), stack_size=XL.STACK)
+
+    def extra(c):
+        buffers = [Buffer(t["tab"], name=f"tabr{c}")]
+        if DENSE:
+            buffers.append(Buffer(t["ms"], name=f"msr{c}"))
+        if down_kernels:
+            buffers.extend((Buffer(t["down"], name=f"down{c}"), *down_kernels))
+        return buffers
+
+    workers = ([norm] + XL.main_workers(main_body, of_w, of_x, of_y, t, K, extra=extra)
                + attn_workers)
 
     def y2(off, n):
@@ -124,10 +151,11 @@ def vax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, p
     def front(a_pool, c_xres, a_consts, a_kv, a_act, a_ptab, lni, lno, w_prods, x_prod, y_conss, ain_p, aout_c, og_cs):
         # both rows' entry norms
         tg = TaskGroup()
+        ln_width = ELN if DENSE else ELEM
         for r in range(NR):
             lni.fill(c_xres, tap=bt(XRES_T, r * HID, HID), wait=True, group=tg)
-            lni.fill(a_consts, tap=bt(CA_BYTES, CA_LNW, ELEM), wait=True, group=tg)
-            lno.drain(a_act, tap=bt(ACT_T, r * AA_BYTES + AA_XN, ELEM), wait=True, group=tg)
+            lni.fill(a_consts, tap=bt(CA_BYTES, CA_LNW, ln_width), wait=True, group=tg)
+            lno.drain(a_act, tap=bt(ACT_T, r * AA_BYTES + AA_XN, ln_width), wait=True, group=tg)
         # q | gate | k | v for both rows: one weight pass
         pw, py, px = Pipeline(3), Pipeline(3), Pipeline(3)
         # only three transfers a channel before xn: a fourth would wait (Pipeline) on q's, which waits on xn
@@ -138,7 +166,7 @@ def vax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, p
                 py.drain(y_conss[c], a_act, y2(off, n))
         tg.finish()                                      # xn of both rows is in DDR
         for r in range(NR):
-            px.fill(x_prod, a_act, bt(ACT_T, r * AA_BYTES + AA_XN, ELEM))
+            px.fill(x_prod, a_act, bt(ACT_T, r * AA_BYTES + AA_XN, D.XN_ELEMS * ELEM if DENSE else ELEM))
         for c in range(N_CORES):
             pw.fill(w_prods[c], a_pool, bt(POOL_BYTES, *XL.w_regions(c)[3]))
             py.drain(y_conss[c], a_act, y2(*XL.y_regions(c)[3]))
@@ -168,6 +196,13 @@ def vax(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, p
         for r in range(NR):
             px.fill(x_prod, a_act, bt(ACT_T, r * AA_BYTES + AA_OG, QW * 2))
         py.finish()                                      # out of both rows is in DDR
+        if DENSE:
+            V.dense_ffn_sequence(pw, px, py, a_pool, a_act, a_consts, c_xres, w_prods, x_prod,
+                                 y_conss, lni, lno, AA_BYTES, CA_BYTES, AA_OUT, AA_RES,
+                                 AA_XM, AA_H, AA_OUT2, AA_XN, CA_POSTLN)
+            pw.finish()
+            px.finish()
+            return
         # the residual + post-attention norm of both rows, then one router pass for both
         V.ln2_router2(lni, lno, [((c_xres, bt(XRES_T, r * HID, HID)), (a_act, bt(ACT_T, r * AA_BYTES + AA_OUT, HID * 4)),
                                   (a_act, bt(ACT_T, r * AA_BYTES + AA_RES, HID * 4)), (a_act, bt(ACT_T, r * AA_BYTES + AA_XM, ELEM)),

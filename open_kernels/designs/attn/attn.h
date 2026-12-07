@@ -151,7 +151,7 @@
 // exactly as reduce_add does (i with i + half, halving), so every score is the same sum
 // in the same order: bit-identical. On with the block-only path; 0 = the path every other
 // family compiles, byte for byte.
-#define ATTN_TREE ATTN_BLOCK_ONLY
+#define ATTN_TREE (ATTN_BLOCK_ONLY && ATTN_NHL == 4)
 #endif
 #if ATTN_BLOCK_ONLY && (ATTN_RB < 2 || !ATTN_VEXP)
 #error "attn.h: ATTN_BLOCK_ONLY needs the block kernel (ATTN_RB > 1) on the vector-softmax path (ATTN_VEXP)"

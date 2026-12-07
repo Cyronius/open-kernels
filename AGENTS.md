@@ -70,6 +70,11 @@ show each of these items with measurements:
 
 If an item is not done, the PR stays a draft and lists the item.
 
+Fix known release-blocking memory, performance, and correctness issues before
+running the production benchmark matrix. Use focused diagnostics to isolate and
+verify each fix. Record production benchmarks once the model is usable and the
+runtime configuration is settled, so the results apply to the build we ship.
+
 Track each top-tier model's progress (OFLM #240) in `RECOMMENDED_MODELS.md`.
 
 ## Research and optimization

@@ -23,17 +23,23 @@ struct RgbImage {
     std::vector<uint8_t> rgb;
 };
 
-/// One image as the tower takes it: [grid_h * grid_w, patch_dim] f32 in Qwen2VLImageProcessor's order
-/// (merge block major, then the merge^2 patches, each patch as channel, temporal copy, row, column).
+/// One image or one temporal video group as the tower takes it: [grid_h * grid_w, patch_dim] f32,
+/// merge block first, then the merge^2 patches as channel, temporal slice, row, column.
 struct PromptImage {
     int grid_h = 0, grid_w = 0;
     std::vector<float> patches;
+    bool video = false;
     size_t tokens(int merge) const { return static_cast<size_t>(grid_h) * grid_w / (merge * merge); }
 };
 
 /// Normalise ((x / 255 - mean) / std per channel) and cut into patches; a still image is repeated over the
 /// temporal patch, as the processor does.
 PromptImage patchify(const VitConfig& cfg, const RgbImage& im, const float mean[3], const float stdv[3]);
+
+/// Same-sized RGB frames in playback order, one result per temporal patch. A final short
+/// group repeats its last frame. The caller places each result in a timestamped video-token run.
+std::vector<PromptImage> patchify_video(const VitConfig& cfg, const std::vector<RgbImage>& frames,
+                                       const float mean[3], const float stdv[3]);
 
 /// The processor's resize target for an image of w x h (Qwen2-VL smart_resize with factor patch * merge):
 /// both sides multiples of the factor, the pixel count in [min_pixels, max_pixels], aspect kept.
@@ -44,8 +50,9 @@ struct ImagePrefillStats {
     size_t image_tokens = 0;
 };
 
-/// Prefill `ids` from the core's position. Every image_token_id run in ids belongs to the next image of
-/// `images` and must hold exactly its tokens(). block = the MoE layer-major route
+/// Prefill `ids` from the core's position. Each visual token run belongs to the next entry of
+/// `images` and must hold its modality's token and exact token count. Video groups must be
+/// separated by their pretokenized timestamp and vision delimiters. block = the layer-major route
 /// (Core::step_gemm_prompt_mrope); else one step a row. The M-RoPE counter continues from where it is.
 ImagePrefillStats prefill_images(Core& core, const VitConfig& cfg, const VitWeights& w, const std::vector<int>& ids,
                                  const std::vector<PromptImage>& images, bool block, bool want_logits);

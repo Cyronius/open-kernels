@@ -1023,18 +1023,26 @@ int main(int argc, char** argv) {
             const size_t P = a.ids.size(), nv = core.logits().size(), N = static_cast<size_t>(a.mtp_accept);
             std::vector<int> seq(a.ids.begin(), a.ids.end()), draft(P + N + 2, -1);
             size_t drafted = 0, hit = 0;
-            double mtp_ms = 0;
+            double draft_ms = 0, warm_ms = 0, target_ms = 0;
+            size_t drafts = 0, warmed = 0;
             for (size_t i = 0; i < P + N; ++i) {
                 if (i >= P && draft[i] >= 0) { ++drafted; hit += draft[i] == seq[i]; }
                 core.step(seq[i], true);
+                if (i >= P) target_ms += core.last_timing().total_ms;
                 const auto h = core.hidden_row(false, 0);
                 if (i + 1 >= seq.size()) seq.push_back(argmax_bf16(core.logits(), nv));
                 const auto tm = std::chrono::steady_clock::now();
-                draft[i + 2] = core.mtp_step(seq[i + 1], h.data(), static_cast<int>(i), i + 1 >= P);
-                mtp_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm).count();
+                const bool wants_draft = i + 1 >= P;
+                draft[i + 2] = core.mtp_step(seq[i + 1], h.data(), static_cast<int>(i), wants_draft);
+                const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm).count();
+                if (wants_draft) { draft_ms += elapsed; ++drafts; }
+                else { warm_ms += elapsed; ++warmed; }
             }
+            const double acceptance = drafted ? static_cast<double>(hit) / drafted : 0.0;
             std::printf("MTP acceptance %zu of %zu (%.1f %%), MTP step %.1f ms mean\n", hit, drafted,
-                        drafted ? 100.0 * hit / drafted : 0.0, mtp_ms / (P + N));
+                        100.0 * acceptance, (draft_ms + warm_ms) / (P + N));
+            std::printf("MTP timing: target %.2f ms (%zu), draft with logits %.2f ms (%zu), prompt warm %.2f ms (%zu)\n",
+                        target_ms / N, N, draft_ms / drafts, drafts, warmed ? warm_ms / warmed : 0.0, warmed);
             std::string out;
             for (size_t i = P; i < seq.size(); ++i) out += std::to_string(seq[i]) + " ";
             std::printf("tokens: %s\n", out.c_str());

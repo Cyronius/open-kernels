@@ -12,7 +12,8 @@ merge. Fifo A (the group's first memtile) carries dims 0-127 of every row block,
 128-255, both broadcast to the 16 cores: a chunk's K half then its V half on each, so both streams work during
 both products. L3 -> memtile moves [64, 128] row blocks; the memtile emits each as four [64, 32] head-dim pieces
 in mmul block order. The pass's record and Q ride both fifos ahead of the keys; each core keeps its own rows.
-Group g takes kv head g (GQA 8): query heads 8g .. 8g+7, one pass each.
+Each group takes a consecutive range of query heads, one pass each. With four KV heads, each group
+switches to its second KV head halfway through that range.
 
 Buffers (the engine's argument order):
   Q   bf16 [heads][64 + 256][256]: per head the record rows (p0, the block's first position, as the int32 at
@@ -70,8 +71,8 @@ def q_head_elems() -> int:
 
 
 def check_shape(L: int, heads: int, kv_heads: int, max_rows: int | None = None) -> str | None:
-    if L <= 0 or L % 256 or heads % N_GROUPS or heads % kv_heads or kv_heads != N_GROUPS:
-        return (f"attn_fa256 needs positive L % 256, heads % {N_GROUPS}, {N_GROUPS} kv heads "
+    if L <= 0 or L % 256 or kv_heads not in (2, 4) or heads <= 0 or heads % kv_heads:
+        return (f"attn_fa256 needs positive L divisible by 256 and query heads divisible by 2 or 4 KV heads "
                 f"(got L={L} heads={heads} kv_heads={kv_heads})")
     if max_rows is not None and L > max_rows:
         return f"attn_fa256: window L={L} is past the cache's {max_rows} rows"
@@ -89,6 +90,7 @@ def attn_fa256(Q: In, KV: In, O: Out, *, L: CompileTime[int], heads: CompileTime
     why = check_shape(L, heads, kv_heads, max_rows)
     assert why is None, why
     hpg = heads // N_GROUPS
+    queries_per_kv = heads // kv_heads
     qw = heads * HD
     qh_elems = q_head_elems()
     n_chunks = L // LKP
@@ -238,8 +240,9 @@ def attn_fa256(Q: In, KV: In, O: Out, *, L: CompileTime[int], heads: CompileTime
                 count = min(64, n_chunks - chunk0)
                 ts = TaskGroup()
                 for g in range(N_GROUPS):
-                    kv_fill(a_prods[g], kv, g * HD, chunk0, count, ts, wait=True)
-                    kv_fill(b_prods[g], kv, g * HD + HALF, chunk0, count, ts, wait=True)
+                    kv_head = (g * hpg + k) // queries_per_kv
+                    kv_fill(a_prods[g], kv, kv_head * HD, chunk0, count, ts, wait=True)
+                    kv_fill(b_prods[g], kv, kv_head * HD + HALF, chunk0, count, ts, wait=True)
                 pending.append(ts)
                 if len(pending) == 2:
                     pending.pop(0).finish()

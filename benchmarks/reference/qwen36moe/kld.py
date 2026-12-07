@@ -26,31 +26,50 @@ def base_logp(rec, n_vocab):
     return scale * rec[4:4 + n_vocab].astype(np.float64) + mn
 
 
+def position_bounds(arg):
+    try:
+        start, stop = map(int, arg.split(":"))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected START:STOP") from error
+    return start, stop
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["ids", "score"])
     ap.add_argument("--base", required=True)
     ap.add_argument("--dir", required=True, help="ids: where chunk<k>.txt go; score: dump dir with chunk<k>_p<pos>.bin")
     ap.add_argument("--chunks", type=int, default=0)
+    ap.add_argument("--positions", type=position_bounds, metavar="START:STOP",
+                    help="score only these positions (exclusive stop); ids emits a prefix and suffix")
     ap.add_argument("--json")
     a = ap.parse_args()
     n_ctx, n_vocab, n_chunk, tokens, recs, first = read_base(a.base)
     nc = min(a.chunks or n_chunk, n_chunk)
+    start, stop = a.positions or (first, n_ctx - 1)
+    if not (first <= start < stop <= n_ctx - 1):
+        ap.error(f"positions must lie inside [{first}, {n_ctx - 1})")
     d = Path(a.dir)
     if a.mode == "ids":
         d.mkdir(parents=True, exist_ok=True)
         for k in range(nc):
-            (d / f"chunk{k}.txt").write_text(",".join(map(str, tokens[k])))
-        print(f"{nc} chunks of {n_ctx} tokens, vocab {n_vocab}, scored positions {first}..{n_ctx - 2}")
+            if a.positions:
+                (d / f"chunk{k}.txt").write_text(",".join(map(str, tokens[k, :start])), encoding="ascii")
+                (d / f"chunk{k}-suffix.txt").write_text(",".join(map(str, tokens[k, start:stop])), encoding="ascii")
+            else:
+                (d / f"chunk{k}.txt").write_text(",".join(map(str, tokens[k])), encoding="ascii")
+        print(f"{nc} chunks of {n_ctx} tokens, vocab {n_vocab}, scored positions {start}..{stop - 1}")
         return
     kls, same, nll_e, nll_b = [], 0, [], []
     for k in range(nc):
-        for i in range(n_ctx - 1 - first):
-            pos = first + i
-            x = np.fromfile(d / f"chunk{k}_p{pos}.bin", "<f4").astype(np.float64)[:n_vocab]
+        for pos in range(start, stop):
+            path = d / f"chunk{k}_p{pos}.bin"
+            x = np.fromfile(path, "<f4", count=n_vocab).astype(np.float64)
+            if x.size != n_vocab or not np.isfinite(x).all():
+                raise ValueError(f"invalid engine logits in {path}")
             lse = x.max() + np.log(np.exp(x - x.max()).sum())
             lp = x - lse
-            lb = base_logp(np.asarray(recs[k, i]), n_vocab)
+            lb = base_logp(np.asarray(recs[k, pos - first]), n_vocab)
             keep = lb > -16
             kls.append(float((np.exp(lb[keep]) * (lb[keep] - lp[keep])).sum()))
             same += int(lb.argmax() == x.argmax())
