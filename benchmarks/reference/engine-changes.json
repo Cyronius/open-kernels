@@ -1319,6 +1319,28 @@
         "src/open_qwen36/core.cpp": "06fbd589d12f2a24348d2e71cdb7879928f577ffb8524697c02f800e42b2eb59",
         "src/open_qwen36/pools.cpp": "45f823a8a0d861fbf3b0abf8ec6eccc6171da7ee24c272e7b4f17d8a0f1f4b9c"
       }
+    },
+    {
+      "id": "integrate-main-2026-12-07",
+      "origin": "open-kernels: the merge of Inkling 2 Mini, Qwen3.5 4B / 9B (qwen35-combined), Ternary Bonsai 2 / 2.5 (bonsai-verify-12c) and Gemma 4 E2B / E4B (gemma4e-e2b-58) onto main; the verify passes of several widths beside the verify image and its decode taps, the KV-shared and 8-bit cache layers beside the tap ring, the Q4_0 head beside the Q4_K / Q5_K pack paths",
+      "files": {
+        "src/open_qwen36/CMakeLists.txt": "ee22c5d4cbd94a7351d12cb72211e8c79c6f332fabf870e14221180c57a7cb85",
+        "src/open_qwen36/block_host.cpp": "7f674eaf59ce88b55c067f07392325b0c1778a12496e42ee027daa970cc67838",
+        "src/open_qwen36/block_host.hpp": "4b8639694cc1b228c09833562180468182ebaa8abfb559d9c4fc7a73bff8480a",
+        "src/open_qwen36/block_host_test.cpp": "f9ec90319d458ac0faf3f542dc366aa7e22742896150e9f18a82eb459ef1f7ef",
+        "src/open_qwen36/build.cmd": "65d251cc8aed568962af7d7d578d43a463582886721e407ee5514d913bdfee94",
+        "src/open_qwen36/cli.cpp": "17e54080b31f305c752fcbe8db53ecd3998e7753ae7f6745b21ae52fef75e9dc",
+        "src/open_qwen36/core.cpp": "07b91a4f9e8780ebe7425a5d78a668e8a6fdc3ba76edc96c1b03b9975d4cc310",
+        "src/open_qwen36/core.hpp": "2d51a5c3c07d17c79b90d3771f690eac47fb5f3ac903e9434a9620443eab58fa",
+        "src/open_qwen36/engine.cpp": "62a624384529e6b02769a37116e707504edb857b29b80fdbf565127da0786ba5",
+        "src/open_qwen36/engine.hpp": "8e8b6f920e3aa2dcba25293602eef001032ab4eab15c4e793a2cae425e81cca1",
+        "src/open_qwen36/gguf_pack_test.cpp": "dc24155e8bfb8956025afb285087b625eb78bb149caa688ba2a1fc46161d1f0a",
+        "src/open_qwen36/inkling2_wide_attention.hpp": "ade477183d91f4df37b81d36db1d8df93401e5eb500cce577fc96963dea45737",
+        "src/open_qwen36/manifest.cpp": "10c4748b1f3f790c8a5efdb2c292841dd5c9d4137835f237b944cb3251d8532d",
+        "src/open_qwen36/manifest.hpp": "7051c632af18b52062721553672bd2b59144bb66901a4d4cdb4e96b7b7c9290c",
+        "src/open_qwen36/manifest_test.cpp": "c39e5baf0b6261c81574bbd000fb658c8ce78128120f0a2ba3cad5c509134aaa",
+        "src/open_qwen36/pools.cpp": "c6be01a19d23a9d7a2ef200ef8baf8febac7bbe76e871566cfd703d070135fc0"
+      }
     }
   ]
 }
