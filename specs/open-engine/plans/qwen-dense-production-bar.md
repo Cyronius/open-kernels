@@ -25,7 +25,7 @@ The model cards give native capacities of 32,768 and 262,144 tokens respectively
 | Device coverage and host costs | Prefill host stages and decode overhead measured | Prefill host stages, decode overhead and host vision cost measured | NPU language projections and decode. Host prefill preparation, DeltaNet recurrence and decode overhead profiled. Host vision timed on the earlier Windows media build | NPU language projections and decode. Host prefill preparation, DeltaNet recurrence and decode overhead profiled. Host vision timed on the earlier Windows media build |
 | Speculative decoding | Four-row lookup passes Phlegm parity, 0.93–1.47× on sliced KV; opt-in | Both-order MTP parity passes, 0.96–1.14×; opt-in | **Prompt lookup by default**. Combined set selects 2- or 4-row verify per cycle. All four CLI prompt pairs matched output. Code copy 85 → 59 ms/token, text copy 85 → 42 ms/token. MTP opt-in | **Prompt lookup by default**. Combined set selects 2- or 4-row verify per cycle. All four CLI prompt pairs matched output. Code copy 131 → 91 ms/token, text copy 131 → 68 ms/token. MTP opt-in |
 | GGUF pack, numerical and quality gates | Same-GGUF wider check +0.60% fresh and −0.61% cached PPL | −0.13% fresh and −1.42% cached | Unsloth Q4_K_S. Combined verify and block-to-decode exactness pass. Earlier same-GGUF check: −0.81% fresh and +3.39% cached PPL against CPU | Unsloth Q4_K_S. Combined verify and block-to-decode exactness pass. Earlier same-GGUF check: +0.46% fresh and −0.73% cached PPL against CPU |
-| Phlegm run, serve and bench | Rebuilt grouped default passes short run, HTTP serve and tagged v0.1.0 benchmark validation at 512–4,096 | Short run and HTTP serve pass, tagged v0.1.0 benchmark validated at 512–4,096 | Combined Linux development build passes CLI and streamed HTTP smoke. Combined-set benchmark pending | Combined Linux development build passes CLI and streamed HTTP smoke. Combined-set benchmark pending |
+| Phlegm run, serve and bench | Rebuilt grouped default passes short run, HTTP serve and tagged v0.1.0 benchmark validation at 512–4,096 | Short run and HTTP serve pass, tagged v0.1.0 benchmark validated at 512–4,096 | Combined Linux development build passes CLI and streamed HTTP smoke. [32K bridge result](#linux-combined-set-development-benchmarks) 290.63 prefill / 7.32 decode tok/s. Standard Phlegm benchmark pending | Combined Linux development build passes CLI and streamed HTTP smoke. Combined-set benchmark pending |
 | Model features in Phlegm | Reasoning and tool round trip pass | Reasoning, tool round trip, PNG/JPEG/WebP and timestamped video pass | Reasoning and tools qualified on the earlier Linux build. PNG/JPEG/WebP and timestamped frames qualified on the earlier Windows media build. Qwen3.5 media serving open on the combined build | Reasoning and tools qualified on the earlier Linux build. PNG/JPEG/WebP and timestamped frames qualified on the earlier Windows media build. Qwen3.5 media serving open on the combined build |
 
 The 4B and 9B rows use the [combined Linux results](#linux-update-2026-12-07-the-verify-set-and-the-decode-at-depth-set-combined)
@@ -2501,6 +2501,29 @@ this branch. The Windows image and video qualification used a separate media
 adapter. Its companion patch needs to be rebased because both versions
 modify the bridge and server media handling. The combined Linux HTTP checks
 and host tower timings are open.
+
+## Linux combined-set development benchmarks
+
+Linux Strix Halo (Ryzen AI MAX+ 395, amdxdna in Linux 7.2.15-4-omarchy).
+Phlegm `05193a7`, open-kernels engine `2bdbfa1`, and the combined Unsloth
+Q4_K_S sets. Results are from a shared machine.
+
+The depth sweep invokes the same reference bridge trial used by Phlegm Bench,
+with the benchmark corpus extended to 32,768 input tokens. Each length has one
+warmup and one measured sample. Each sample generates 128 greedy output tokens
+and records the first token in the prefill timer. The bridge selected the
+layer-major prefill route, with a 36,864-token capacity and 32 OpenMP threads.
+
+| Model | Prompt tokens | Prefill tok/s | Decode tok/s |
+|---|---:|---:|---:|
+| 4B | 512 | 297.33 | 11.64 |
+| 4B | 2,048 | 315.58 | 11.33 |
+| 4B | 8,192 | 325.49 | 10.23 |
+| 4B | 32,768 | 290.63 | 7.32 |
+
+The 4B depth sweep ran in NPU `performance` mode. Raw samples are in
+`.plans/qwen35-combined-evidence/4b-depth.jsonl` (SHA-256
+`c762deca2bc8b503be1c30ae94c6f80d268633bcf2dd1c5c56cb7d736401b532`).
 
 ## Validation order
 
