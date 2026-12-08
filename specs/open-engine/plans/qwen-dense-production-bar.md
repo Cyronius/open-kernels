@@ -25,7 +25,7 @@ The model cards give native capacities of 32,768 and 262,144 tokens respectively
 | Device coverage and host costs | Prefill host stages and decode overhead measured | Prefill host stages, decode overhead and host vision cost measured | NPU language projections and decode. Host prefill preparation, DeltaNet recurrence and decode overhead profiled. Host vision timed on the earlier Windows media build | NPU language projections and decode. Host prefill preparation, DeltaNet recurrence and decode overhead profiled. Host vision timed on the earlier Windows media build |
 | Speculative decoding | Four-row lookup passes Phlegm parity, 0.93–1.47× on sliced KV; opt-in | Both-order MTP parity passes, 0.96–1.14×; opt-in | **Prompt lookup by default**. Combined set selects 2- or 4-row verify per cycle. All four CLI prompt pairs matched output. Code copy 85 → 59 ms/token, text copy 85 → 42 ms/token. MTP opt-in | **Prompt lookup by default**. Combined set selects 2- or 4-row verify per cycle. All four CLI prompt pairs matched output. Code copy 131 → 91 ms/token, text copy 131 → 68 ms/token. MTP opt-in |
 | GGUF pack, numerical and quality gates | Same-GGUF wider check +0.60% fresh and −0.61% cached PPL | −0.13% fresh and −1.42% cached | Unsloth Q4_K_S. Combined verify and block-to-decode exactness pass. Earlier same-GGUF check: −0.81% fresh and +3.39% cached PPL against CPU | Unsloth Q4_K_S. Combined verify and block-to-decode exactness pass. Earlier same-GGUF check: +0.46% fresh and −0.73% cached PPL against CPU |
-| Phlegm run, serve and bench | Rebuilt grouped default passes short run, HTTP serve and tagged v0.1.0 benchmark validation at 512–4,096 | Short run and HTTP serve pass, tagged v0.1.0 benchmark validated at 512–4,096 | Combined Linux development build passes CLI and streamed HTTP smoke. [32K bridge result](#linux-combined-set-development-benchmarks) 290.63 prefill / 7.32 decode tok/s. Standard Phlegm benchmark pending | Combined Linux development build passes CLI and streamed HTTP smoke. Combined-set benchmark pending |
+| Phlegm run, serve and bench | Rebuilt grouped default passes short run, HTTP serve and tagged v0.1.0 benchmark validation at 512–4,096 | Short run and HTTP serve pass, tagged v0.1.0 benchmark validated at 512–4,096 | Combined Linux CLI and streamed HTTP smoke pass. Development bench at 512–4,096: 302.43–335.71 prefill / 10.93–11.63 decode tok/s. 32K bridge trial: 290.63 prefill / 7.32 decode tok/s | Combined Linux CLI and streamed HTTP smoke pass. Development bench at 512–4,096: 170.47–183.34 prefill / 7.32–7.63 decode tok/s. 32K bridge trial: 170.57 prefill / 5.53 decode tok/s
 | Model features in Phlegm | Reasoning and tool round trip pass | Reasoning, tool round trip, PNG/JPEG/WebP and timestamped video pass | Reasoning and tools qualified on the earlier Linux build. PNG/JPEG/WebP and timestamped frames qualified on the earlier Windows media build. Qwen3.5 media serving open on the combined build | Reasoning and tools qualified on the earlier Linux build. PNG/JPEG/WebP and timestamped frames qualified on the earlier Windows media build. Qwen3.5 media serving open on the combined build |
 
 The 4B and 9B rows use the [combined Linux results](#linux-update-2026-12-07-the-verify-set-and-the-decode-at-depth-set-combined)
@@ -2508,6 +2508,27 @@ Linux Strix Halo (Ryzen AI MAX+ 395, amdxdna in Linux 7.2.15-4-omarchy).
 Phlegm `05193a7`, open-kernels engine `2bdbfa1`, and the combined Unsloth
 Q4_K_S sets. Results are from a shared machine.
 
+The optimized `phlegm bench --development` reports label the build
+`05193a7-dirty`. Both reports passed `phlegm bench validate`. Each input
+length has one warmup and one measured trial, 128 greedy output tokens,
+32 OpenMP threads and layer-major prefill. NPU power mode was `performance`.
+
+| Model | Prompt tokens | Prefill tok/s | Decode tok/s |
+|---|---:|---:|---:|
+| 4B | 512 | 302.43 | 11.63 |
+| 4B | 1,024 | 319.89 | 11.53 |
+| 4B | 2,048 | 333.08 | 11.32 |
+| 4B | 4,096 | 335.71 | 10.93 |
+| 9B | 512 | 170.47 | 7.63 |
+| 9B | 1,024 | 178.25 | 7.59 |
+| 9B | 2,048 | 182.12 | 7.50 |
+| 9B | 4,096 | 183.34 | 7.32 |
+
+Raw, validated reports under `.plans/qwen35-combined-evidence/`:
+
+- `4b-bench.json` (SHA-256 `2def575dc17cd3b593ec5bcfa78bd1dc1c387e8709adc912986427717e67bc8c`)
+- `9b-bench.json` (SHA-256 `b09e7e496b31ec18115f290dfbd6053a048b20640794e437844d59e919e50dde`)
+
 The depth sweep invokes the same reference bridge trial used by Phlegm Bench,
 with the benchmark corpus extended to 32,768 input tokens. Each length has one
 warmup and one measured sample. Each sample generates 128 greedy output tokens
@@ -2520,10 +2541,16 @@ layer-major prefill route, with a 36,864-token capacity and 32 OpenMP threads.
 | 4B | 2,048 | 315.58 | 11.33 |
 | 4B | 8,192 | 325.49 | 10.23 |
 | 4B | 32,768 | 290.63 | 7.32 |
+| 9B | 512 | 171.22 | 7.63 |
+| 9B | 2,048 | 182.00 | 7.49 |
+| 9B | 8,192 | 181.56 | 7.00 |
+| 9B | 32,768 | 170.57 | 5.53 |
 
-The 4B depth sweep ran in NPU `performance` mode. Raw samples are in
-`.plans/qwen35-combined-evidence/4b-depth.jsonl` (SHA-256
-`c762deca2bc8b503be1c30ae94c6f80d268633bcf2dd1c5c56cb7d736401b532`).
+Both depth sweeps ran in NPU `performance` mode. Raw samples are under
+`.plans/qwen35-combined-evidence/`:
+
+- `.plans/qwen35-combined-evidence/4b-depth.jsonl` (SHA-256 `c762deca2bc8b503be1c30ae94c6f80d268633bcf2dd1c5c56cb7d736401b532`).
+- `9b-depth.jsonl` (SHA-256 `bb1da00510ec6af7878d873f56b865fb9e2a462a774094bbbe38f4d416557585`).
 
 ## Validation order
 
