@@ -469,6 +469,12 @@ Gates:
 - E2B 32K needle through `phlegm serve` on `open_kernels_q40bfp2` (Phlegm `phlegm-gemma4e` built on this
   branch): exact ("silver,green,violet", 32,736 prompt tokens), 128 s; request sha256 f776e77deec16724.
 
+**Decision (owner, 2026-12-07): the Q4_0 head ships on E2B only.** E2B runs `open_kernels_q40bfp2`
+(+0.25 % perplexity for 3.6 ms at 32K). E4B stays on `open_kernels_q40bfp` (q4_1 head): it meets the goal
+there (102 ms, 1.48x), and the Q4_0 head would cost it 0.9 % for 4 ms. The file stores the head as Q6_K; both
+sets requantize it at load, to Q4_0 (E2B) or q4_1 (E4B). `~/models/gemma-4-E4B-it-NPU2/open_kernels_q40bfp2`
+is kept for A/B only.
+
 The head stage (dispatch, logits read-back and softcap) is 4.3 ms for 226 MB. The old 4-core head image ran
 5.3 ms for 252 MB, and an 8-core build of it 5.1 ms. Not done: the per-layer input projection and the 35
 per-layer `ple_in` syncs stay on the host (0.75 ms a token, `embed_ms`).
