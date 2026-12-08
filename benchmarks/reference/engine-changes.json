@@ -270,6 +270,14 @@
         "src/open_qwen36/manifest.hpp": "365b286bfb98341c285620a746982c519986f52394b24ce190e3d06f72163a8d",
         "src/open_qwen36/kvbfp_host.hpp": "aa08857c725fb597cfdc433b51ed71177a94bcf6998d7295e6883f0b999c45bc"
       }
+    },
+    {
+      "id": "gemma4e-head-fold",
+      "origin": "open-kernels: Gemma 4 E-series final norm and head as a stream of the layer image (gx.py part head): the head requantized from Q6_K into the Q4_0-native law with a least-squares block scale, and the tail's first dispatch queued behind the last layer at level 1 when it runs in the same hardware context",
+      "files": {
+        "src/open_qwen36/core.cpp": "06fbd589d12f2a24348d2e71cdb7879928f577ffb8524697c02f800e42b2eb59",
+        "src/open_qwen36/pools.cpp": "45f823a8a0d861fbf3b0abf8ec6eccc6171da7ee24c272e7b4f17d8a0f1f4b9c"
+      }
     }
   ]
 }

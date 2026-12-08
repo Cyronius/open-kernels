@@ -3440,11 +3440,11 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
         // closed below; the others were closed at the top of the next iteration.
         profile_pending_ = l;
     }
-    // The tail's norm reads the same xres, from its own hardware context, so only level 2
-    // queues it behind the last layer.
+    // The tail's first dispatch reads the same xres: level 1 queues it behind the last layer only from the
+    // same hardware context (gemma4e's folded head), level 2 from any.
     Inflight tail0;
-    if (want_logits && submit_ahead_ >= 2 && tail_in.active() && !w_->tail.empty() &&
-        w_->tail.front().op == "run") {
+    if (want_logits && tail_in.active() && !w_->tail.empty() && w_->tail.front().op == "run" &&
+        (submit_ahead_ >= 2 || (submit_ahead_ >= 1 && kerns_.at(w_->tail.front().kernel).ctx == tail_in.k->ctx))) {
         tail0 = start_run(kerns_.at(w_->tail.front().kernel), w_->tail.front().args, 0);
         timing_.dispatch_ms += tail0.submit_ms;
     }

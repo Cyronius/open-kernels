@@ -62,7 +62,19 @@ def wq(spec: ModelSpec) -> str:
 
 
 def head_pool_bytes(spec: ModelSpec, max_ctx: int = 4096) -> int:
+    if head_fold(spec):
+        return roundup(D.lm_rows(spec) // D.BAND_ROWS * D.band_bytes(spec.hidden, "q4_0"), MB)
     return D.layout(replace(sub_spec(spec, kinds(spec)[0]), quant="q4_1"), max_ctx).LMHEAD_POOL_BYTES
+
+
+def head_fold(spec: ModelSpec) -> bool:
+    """G4E_HEAD=1: the final norm and the head as a fifth stream of gx.py's image (part `head`), so a decode step
+    never leaves the layer context (R-0008: entering the 16-core image after the head cost about 2 ms a token). The
+    head is then Q4_0, requantized from the file's Q6_K, on the layer cores' chunk law."""
+    return os.environ.get("G4E_HEAD", "0") == "1" and wq(spec) == "q4_0"
+
+
+HEAD_SCRATCH = 256 * 1024      # past the logits in the head's act buffer: its xn and the idle stages' dummy traffic
 
 
 def weight_ring() -> int:
@@ -176,6 +188,8 @@ def probe_env() -> dict[str, str]:
         e["G4E_KVB_SPLIT"] = "1"
     if os.environ.get("G4E_HI", "1") != "1":
         e["G4E_HI"] = "0"
+    if os.environ.get("G4E_HEAD", "0") == "1":
+        e["G4E_HEAD"] = "1"
     return e
 
 
@@ -335,7 +349,7 @@ def _check(spec: ModelSpec) -> None:
 
 def _part() -> str | None:
     p = os.environ.get("G4_PART")
-    if p and p not in PART.values():
+    if p and p not in PART.values() and p != "head":
         raise OpRangeError(f"G4_PART={p!r} (one of {sorted(PART.values())})")
     return p
 
@@ -404,7 +418,8 @@ def pack_plan(spec: ModelSpec) -> dict:
         # the head is the tied embedding (token_embd), re-quantized to q4_1 when the file is not 4-bit
         "lm_head": {"pool_bytes": head_pool_bytes(spec),
                     "ops": [{"op": "std_perm_gguf", "tensor": T_EMBED, "dst": 0,
-                             "nch": q4_chunks(D.lm_rows(spec), hid), "in_dim": hid}]},
+                             "nch": q4_chunks(D.lm_rows(spec), hid, "q4_0" if head_fold(spec) else "q4_1"),
+                             "in_dim": hid}]},
         "embed": {"tensor": T_EMBED, "dim": hid, "scale": hid ** 0.5},
         "norm": {"tensor": T_NORM, "bytes": hid * 2},
     }
@@ -519,6 +534,13 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
                     "xresf": spec.hidden * 4, "hn": spec.hidden * 2, "logits": D.lm_rows(spec) * 4,
                     "lmpool": head_pool_bytes(spec, max_ctx)},
     }
+    if head_fold(spec):                    # gx.py part `head`: [pool xres consts kv act ptab] as below
+        out["contexts"] = {}
+        out["kernels"] = {"dx_head": {"context": "dx", "insts": "dx_head/insts.bin", "build": "dx_head"}}
+        out["tail"] = [{"op": "run", "kernel": "dx_head", "args": ["lmpool", "xres", "normw", "zero", "logits", "zero"]}]
+        out["globals"]["logits"] = D.lm_rows(spec) * 4 + HEAD_SCRATCH
+        for g in ("xresf", "hn"):
+            del out["globals"][g]
     for k in kinds(spec):
         s = sub_spec(spec, k)
         L, G = kind_layout(spec, k, max_ctx), geometry(s)
@@ -575,10 +597,18 @@ def builds(spec: ModelSpec) -> dict[str, dict]:
     n = D.cores_for(spec)
     tag = (("gxp_" if ple_on_npu() else "gx_") + ("q40_" if wq(spec) == "q4_0" else "")
            + ("kvs_" if kvslice(spec, DENSE) else "") + (f"grb{global_rb()}_" if global_rb() != 4 else "")
-           + ("nog5_" if not g5() else "") + ("nokvp_" if not kv_pair() else "") + (("bfps_" if kvb_split() else "bfp_") if kvbfp() else ""))
+           + ("nog5_" if not g5() else "") + ("nokvp_" if not kv_pair() else "") + (("bfps_" if kvb_split() else "bfp_") if kvbfp() else "")
+           + ("hd_" if head_fold(spec) else ""))
     b = {f"dx_{PART[k]}": {"design": "dense/gx.py",
                            "build_dir": f"dense/build_gemma4e_h{spec.hidden}_{tag}{PART[k]}",
                            "env": {"G4_PART": PART[k], "G4_WRING": str(weight_ring())}} for k in kinds(spec)}
+    if head_fold(spec):
+        b["dx_head"] = {"design": "dense/gx.py", "build_dir": f"dense/build_gemma4e_h{spec.hidden}_{tag}head",
+                        "env": {"G4_PART": "head", "G4_WRING": str(weight_ring())}}
+        r = gemm_route(spec)
+        if r:
+            b.update(r["builds"])
+        return b
     b["ln"] = {"design": "ln/ln.py", "build_dir": f"ln/build_{spec.hidden}_{spec.norm_eps:g}",
                "env": {"LN_N": str(spec.hidden), "LN_EPS": f"{spec.norm_eps:g}"}}
     b["lm_head_q4"] = {"design": "lm_head_q4/lm_head_q4.py", "build_dir": f"lm_head_q4/build_{D.lm_rows(spec)}",
@@ -596,7 +626,8 @@ def manifest_layout(spec: ModelSpec, max_ctx: int) -> dict:
     return {"hidden": spec.hidden, "vocab": D.lm_rows(spec), "real_vocab": spec.real_vocab,
             "chunk_bytes": D.chunk_bytes(wq(spec)), "pool_bytes": pool_bytes(spec, max_ctx),
             "lmhead_pool_bytes": head_pool_bytes(spec, max_ctx),
-            **({"lmhead_pack_chunk_bytes": CHUNK} if wq(spec) == "q4_0" else {}),
+            **({"lmhead_pack_chunk_bytes": D.chunk_bytes("q4_0") if head_fold(spec) else CHUNK}
+               if wq(spec) == "q4_0" else {}),
             "kv_row": L.KV_ROW, "ptab_row": L.PTAB_ROW, "rotary_dim": s.rotary_dim, "rope_theta": spec.rope_theta,
             "rope_inv_freq": [spec.rope_local_theta ** (-2.0 * i / s.rotary_dim) for i in range(s.rotary_dim // 2)],
             "final_logit_softcapping": spec.final_softcap}

@@ -1524,7 +1524,9 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
         // The Q4_0-native law stores d alone and the cores take m = -8 d: only a Q4_0 block
         // has that min, so anything else (Q4_1, or a tensor requantized with its own min) is refused.
         const bool q40_law = ch == Q40_CHUNK;
-        if (q40_law && (kq || t.type != GgufFile::Type::Q4_0))
+        // a head (real_vocab) may requantize into the Q4_0 law: gx.py's folded head runs on the layer cores
+        const bool q40_head = q40_law && kq && real_vocab;
+        if (q40_law && !q40_head && (kq || t.type != GgufFile::Type::Q4_0))
             fail("std_perm_gguf " + name + " is " + GgufFile::type_name(t.type) +
                  "; the Q4_0-native pool (4608-B chunks) holds Q4_0 tensors only (export the kernels with G4_Q40=0)");
         const bool f32_law = ch == GGUF_CHUNK;
@@ -1619,11 +1621,41 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
                             lo = std::min(lo, v[i]);
                             hi = std::max(hi, v[i]);
                         }
-                        const float mraw = lo, draw = (hi - lo) / 15.f;
+                        float mraw = lo, draw = (hi - lo) / 15.f;
+                        if (q40_head) {                          // Q4_0, m = -8 d: the least-squares d of 21 code sets
+                            const float amax = std::max(std::fabs(lo), std::fabs(hi));
+                            const float mx = std::fabs(lo) == amax ? lo : hi;
+                            draw = mx / -8.f;
+                            double best = 0.0;
+                            bool have = false;
+                            for (int is = -10; mx != 0.f && is <= 10; ++is) {
+                                const float id = (-8.f + 0.1f * is) / mx;
+                                double slx = 0.0, sll = 0.0;
+                                for (size_t i = 0; i < 32; ++i) {
+                                    const int l = std::clamp(static_cast<int>(std::lround(v[i] * id)), -8, 7);
+                                    slx += static_cast<double>(v[i]) * l;
+                                    sll += static_cast<double>(l) * l;
+                                }
+                                if (sll <= 0.0) continue;
+                                const double dd = slx / sll, err = -slx * slx / sll;   // SSE minus the constant sum v^2
+                                if (!have || err < best) {
+                                    have = true;
+                                    best = err;
+                                    draw = static_cast<float>(dd);
+                                }
+                            }
+                            mraw = -8.f * draw;
+                        }
                         ud = f32_to_fp16(draw);
                         um = f32_to_fp16(mraw);
-                        const float df = fp16_to_f32(ud), mf = fp16_to_f32(um);
-                        const float inv = df > 0.f ? 1.f / df : 0.f;
+                        float df = fp16_to_f32(ud), mf = fp16_to_f32(um);
+                        if (q40_head) {                          // the codes against the bf16 d the core reads
+                            const uint16_t db = bf16_rne(df);
+                            uint32_t u = static_cast<uint32_t>(db) << 16;
+                            std::memcpy(&df, &u, 4);
+                            mf = -8.f * df;
+                        }
+                        const float inv = (q40_head ? df != 0.f : df > 0.f) ? 1.f / df : 0.f;
                         put_scales(d, kb * 32 + r, df, mf);
                         // codes: value i at nibble (kb*32+i, r), i+16 at (p0+256)
                         uint8_t nib[16];

@@ -70,9 +70,13 @@ if SPEC.q8_roles or SPEC.quant == "q4_1_f32":
 KINDS = G4.kinds(SPEC)
 PART = os.environ.get("G4_PART") or G4.PART[KINDS[0]]
 KIND_OF = {v: k for k, v in G4.PART.items()}
-if PART not in KIND_OF or KIND_OF[PART] not in KINDS:
+HEAD = G4.head_fold(SPEC)                                    # part `head`: the final norm and the head (recipes: G4E_HEAD)
+HEAD_IX = 99
+if PART == "head" and not HEAD:
+    sys.exit("gx.py: G4_PART=head needs G4E_HEAD=1 and the Q4_0 layer law")
+if PART != "head" and (PART not in KIND_OF or KIND_OF[PART] not in KINDS):
     sys.exit(f"gx.py: G4_PART={PART!r}, the spec's kinds are {[G4.PART[k] for k in KINDS]}")
-PART_IX = KINDS.index(KIND_OF[PART])
+PART_IX = HEAD_IX if PART == "head" else KINDS.index(KIND_OF[PART])
 HID, PLE_D = SPEC.hidden, SPEC.ple_dim
 N = G4.image_cores(SPEC)
 GEOS = [G4.image_geometry(SPEC, k) for k in KINDS]            # (layout, geometry) per kind
@@ -143,6 +147,12 @@ _SZ = PLES if PLE else [L for L, _ in GEOS]
 TOT = {"pool": max(p.POOL_BYTES for p in _SZ), "act": max(p.AD_BYTES for p in _SZ),
        "consts": max(p.CD_BYTES for p in _SZ), "kv": max(L.KV_BYTES for L, _ in GEOS),
        "ptab": max(L.PTAB_BYTES for L, _ in GEOS)}
+if HEAD:
+    V = D.lm_rows(SPEC)
+    HB = V // BAND_ROWS // N                                     # head bands a main core
+    assert V // BAND_ROWS == HB * N, "gx.py head: the vocabulary's bands do not split evenly over the main cores"
+    TOT["pool"] = max(TOT["pool"], G4.head_pool_bytes(SPEC))
+    TOT["act"] = max(TOT["act"], V * 4 + G4.HEAD_SCRATCH)
 OS = ["-Os"]
 WRING = int(os.environ.get("G4_WRING", "0"))                   # memtile weight ring depth (the recipe's builds set it)
 assert WRING <= 24, "gx: a memtile ring deeper than 24 does not fit one BD pool"
@@ -300,8 +310,62 @@ def gx(pool: In, xres: InOut, consts: In, kv: InOut, act: InOut, ptab: In, *, pa
         pw.finish()
         tg_x.finish()
 
+    def head_sequence(a_pool, c_xres, a_consts, a_act, lni, lno, w_prods, x_prod, y_conss):
+        # hn = final_norm(xres) on the norm helper, then the head as q|k|v-like bands on every main core (logits at
+        # act 0). The rest of a layer's program runs on dummy traffic: no weights where the RTP group counts are 0,
+        # junk in and out of the scratch past the logits, so every worker ends its body where a layer would.
+        L = GEOS[0][0]
+        ELN, YB = L.ELN, BAND_ROWS * 4
+        P_B, A_B, C_B = TOT["pool"], TOT["act"], TOT["consts"]
+        words = dict(G4.rtp_words(SPEC, KINDS[0]))
+        words.update(qkv_bands=HB, og_elems=0, o_groups=0, up_bands=0, h_elems=0, down_groups=0)
+        for c in range(N):
+            for name, j in W.items():
+                rtp[c][j] = words[name]
+        bb_h, bb_p = D.band_bytes(HID, QU), D.band_bytes(PLE_D, QU) if PLE_D else 0
+        XN_AT = V * 4
+        DUM = XN_AT + XN_ELEMS * ELEM
+        # the norm helper's stages after the entry norm: (elements in, elements out)
+        assert G0.SANDWICH and FULL_PLE, "gx.py head: the dummy norm traffic is the E-series layer's"
+        n_in, n_out = 3 + 5 + 3 + 5 + 1 + 3 + 5, 2 + 3 + 2 + 2 + 1 + 2 + 2
+        assert DUM + max(n_in * ELN, XM_ELEMS * ELEM, Y_ELEMS * ELEM) <= A_B
+        tg_ln = TaskGroup()
+        lni.fill(c_xres, tap=bt(HID, 0, HID), wait=True, group=tg_ln)
+        lni.fill(a_consts, tap=bt(C_B, 0, ELN), wait=True, group=tg_ln)
+        lno.drain(a_act, tap=bt(A_B, XN_AT, ELN), wait=True, group=tg_ln)
+        pw, py = Pipeline(3), Pipeline(3)
+        for c in range(N):
+            pw.fill(w_prods[c], a_pool, bt(P_B, c * HB * bb_h, HB * bb_h))
+            py.drain(y_conss[c], a_act, bt(A_B, c * HB * YB, HB * YB))
+        tg_ln.finish()                                                # hn is in DDR
+        tg_x = TaskGroup()
+        x_prod.fill(a_act, tap=bt(A_B, XN_AT, XN_ELEMS * ELEM), wait=True, group=tg_x)
+        tg_l = TaskGroup()
+        lni.fill(a_act, tap=bt(A_B, DUM, n_in * ELN), wait=True, group=tg_l)
+        lno.drain(a_act, tap=bt(A_B, DUM, n_out * ELN), wait=True, group=tg_l)
+        for c in range(N):                                            # o: no groups
+            py.drain(y_conss[c], a_act, bt(A_B, DUM, O_PC * YB))
+        x_prod.fill(a_act, tap=bt(A_B, DUM, XM_ELEMS * ELEM), wait=True, group=tg_x)
+        for c in range(N):                                            # down: no groups
+            py.drain(y_conss[c], a_act, bt(A_B, DUM, DOWN_PC * YB))
+        x_prod.fill(a_act, tap=bt(A_B, DUM, Y_ELEMS * ELEM), wait=True, group=tg_x)
+        for c in range(PG_BANDS):                                     # the per-layer gate's bands
+            pw.fill(w_prods[c], a_pool, bt(P_B, 0, bb_h))
+            py.drain(y_conss[c], a_act, bt(A_B, DUM, YB))
+        x_prod.fill(a_act, tap=bt(A_B, DUM, ELEM), wait=True, group=tg_x)
+        for c in range(N):                                            # the projection's bands
+            pw.fill(w_prods[c], a_pool, bt(P_B, 0, PP_PC * bb_p))
+            py.drain(y_conss[c], a_act, bt(A_B, DUM, PP_PC * YB))
+        tg_l.finish()
+        py.finish()
+        pw.finish()
+        tg_x.finish()
+
     def sequence(a_pool, c_xres, a_consts, a_kv, a_act, a_ptab, lni, lno, w_prods, x_prod, y_conss, ain_ps, aout_cs, og_cs,
                  *kw_all):
+        if part == HEAD_IX:
+            head_sequence(a_pool, c_xres, a_consts, a_act, lni, lno, w_prods, x_prod, y_conss)
+            return
         L, G = GEOS[part]
         P = PLES[part]
         words = G4.rtp_words(SPEC, KINDS[part])
