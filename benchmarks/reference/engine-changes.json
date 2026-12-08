@@ -241,6 +241,129 @@
       }
     },
     {
+      "id": "qwen35-gguf-q5k",
+      "origin": "open-kernels: Qwen3.5 Q4_K_S GGUFs contain Q5_K projections. The q35 pack operations decode the fifth bit and per-block scales before packing in the selected pool format. The native test compares Q8 pool values with the independent GGUF row decoder.",
+      "files": {
+        "src/open_qwen36/pools.cpp": "da9bf15425ceb38232de820cbc3e511a70e64955776693af5246a4913935540f",
+        "src/open_qwen36/gguf_pack_test.cpp": "dcb38717c6de6d54bbe8bdf8617e8528e42488fdfb32846b9eef87c78666b7d5"
+      }
+    },
+    {
+      "id": "qwen35-dense-mtp-input",
+      "origin": "open-kernels: the dense Qwen3.5 MTP graph applies nextn.hnorm to the target pre-output-norm state. The established MoE transform is kept for Qwen3.6-MoE.",
+      "files": {
+        "src/open_qwen36/core.cpp": "dbb99d0c146c8bde57f9ca4ea6534fb998282d7b82ed0492661dd82a293ffc94"
+      }
+    },
+    {
+      "id": "dense-gguf-q4k-codes",
+      "origin": "open-kernels: dense std_perm_gguf maps Q4_K sub-block scales and original codes into both supported affine Q4 pools. The native test checks both layouts against GGUF row decoding with input and pack-operation folds.",
+      "files": {
+        "src/open_qwen36/pools.cpp": "f3cf3a3c71c514f97db5262e00341f2769246a8095e13b588557ca668e0f8168",
+        "src/open_qwen36/gguf_pack_test.cpp": "d60dee94575517889946bbf9fec0ba81466a2de6ff88acf0f2f7ebdc1835e8a7"
+      }
+    },
+    {
+      "id": "qwen3-gguf-prompt-flash-probe",
+      "origin": "open-kernels: optional Qwen3 GGUF manifest tiers run whole-prefix causal dit_fa from position zero using the dense staged route's prepared Q and its KV cache. Cached prefixes and longer prompts use the existing score and value products.",
+      "files": {
+        "src/open_qwen36/core.cpp": "22af7089ef8366469e388cf5bdf1cf9f2696ce11ca764e31b9743a53e8f415df",
+        "src/open_qwen36/core.hpp": "890fc00359256631735a020f57587d813a3a33ef6b1188d5823608e5278be48b",
+        "src/open_qwen36/manifest.cpp": "bd3aea56489e442d5d21aa511e2b0e2fcb0278b3aeac24b3c73820574baf22aa",
+        "src/open_qwen36/manifest.hpp": "681109e3d84dac99ae30251a44e65e6ed2dd49d1d9e486b8a135804e46b9ac0e"
+      }
+    },
+    {
+      "id": "dense-mtp-probe-costs",
+      "origin": "open-kernels: the MTP acceptance probe times generation's target step, draft with logits, and prompt-cache warmup separately to estimate the verifier budget.",
+      "files": {
+        "src/open_qwen36/cli.cpp": "a0d36a76dbe452b19ebaf17626ee1b16d8ef23440fc5321a060be737b1dda831"
+      }
+    },
+    {
+      "id": "dense-qwen-long-prefill-memory",
+      "origin": "open-kernels: keep two staged DeltaNet normalization blocks live and provide recurrent-only snapshots for serving marks when the KV cache stays resident.",
+      "files": {
+        "src/open_qwen36/core.cpp": "681836fed8680e4a2a41266d068c966c6d86457c267c2db707c7e68422751a8c",
+        "src/open_qwen36/core.hpp": "cfbe7d07e19d065a165a359f58740f16e1c1a7e10565c0b0dc63eabe25c7617d"
+      }
+    },
+    {
+      "id": "dense-qwen-layer-major-profiler",
+      "origin": "open-kernels: the two dense layer-major schedulers emit the same opt-in per-layer JSONL as the hybrid scheduler, and profile request rows include the starting token position.",
+      "files": {
+        "src/open_qwen36/core.cpp": "75081cd7767992cde5811d327fd827d3cbe7da95950d5cd4c0b25fe1b38565a0",
+        "src/open_qwen36/core.hpp": "f1e4ca8ee70cef178f4fa26cf3d5e7537ed212dc94a7e63f04a16de5b2206fc7"
+      }
+    },
+    {
+      "id": "qwen35-video-temporal-patches",
+      "origin": "open-kernels: patchify consecutive video frames into temporal groups, pad an incomplete group with the final frame, and route timestamp-delimited video placeholders through the existing Qwen vision and M-RoPE prefill.",
+      "files": {
+        "src/open_qwen36/core.cpp": "85b259e05b5363e8ee454f4a394c0ffb0cf01227b2d79bbdeba98d2364950651",
+        "src/open_qwen36/core.hpp": "26174b80f092441c9c8f6d266e5d8f36338aaed5321941bdd6c489ef9807301b",
+        "src/open_qwen36/vision/prompt.cpp": "bb86bc8de0da940642257bf5a83bd9fd13cbb16e6437c7bb72edbf74d306d78c",
+        "src/open_qwen36/vision/prompt.hpp": "826aad1d769f8fdfb1211e1e5a4bc65398b8b6a9a3f0a6d5dbb508e583add784"
+      }
+    },
+    {
+      "id": "qwen35-flash-prefill-reuse-query-scratch",
+      "origin": "open-kernels: stage-major flash attention reuses its host query allocation for the attention output after packing the block into the device input buffer.",
+      "files": {
+        "src/open_qwen36/core.cpp": "1dffb8685aa56a3cd4e057604640944ab318568faa0a6cae09bad12f721cf27e"
+      }
+    },
+    {
+      "id": "qwen35-prefill-bounded-ffn-scratch",
+      "origin": "open-kernels: keep only 16 activation blocks live in the stage-major dense Qwen3.5 FFN when the two projection programs share their GEMM context.",
+      "files": {
+        "src/open_qwen36/core.cpp": "4238b00a3e325a1fa9c8efd76352d6e7e4d04842e75656abf3716bd779c57b0f"
+      }
+    },
+    {
+      "id": "qwen35-prefill-inplace-ffn-residual",
+      "origin": "open-kernels: stage-major dense Qwen3.5 prefill updates its residual in place and computes the FFN normalization in one temporary block.",
+      "files": {
+        "src/open_qwen36/core.cpp": "1e6205de4a8278a2872a131e295dcaee621894f21f860f58a035dcef0cd87f14",
+        "src/open_qwen36/core.hpp": "a81782c30324cdab33b61ec3bb5d38490918a28da6d6e02a6f4615439ad75fe8"
+      }
+    },
+    {
+      "id": "qwen35-ffn-active-kernel-manifest",
+      "origin": "open-kernels: resolve the stage-major FFN projection contexts through the active weight-format manifest. GGUF block GEMMs are absent from the legacy kernel map.",
+      "files": {
+        "src/open_qwen36/core.cpp": "fd2725304487ef2e2b731944b38352f36efd532a2b36656d12b9e5207e40be63"
+      }
+    },
+    {
+      "id": "qwen35-one-row-kv-address-fixtures",
+      "origin": "open-kernels: test exact address patches and DMA byte counts for the pinned dense Qwen3.5 one-row KV slice geometry at the native context boundary.",
+      "files": {
+        "src/open_qwen36/kvslice_patch_test.cpp": "175ab22ff2227b692c63b4fdfd5438986945ca81d02c109acfe37c5164f7b0da"
+      }
+    },
+    {
+      "id": "kernel-path-native-separators",
+      "origin": "open-kernels: use native separators when opening manifest-relative instruction streams and xclbins, including under Windows verbatim roots returned by Phlegm.",
+      "files": {
+        "src/open_qwen36/core.cpp": "77249ad30d81d675d180b4bdeba40be8d865a6e21694b8d83c02a4be1a57f40e"
+      }
+    },
+    {
+      "id": "qwen35-fresh-prefill-staging-cap",
+      "origin": "open-kernels: bound the Qwen3.5 GGUF attention and DeltaNet staging buffers during fresh prompts while preserving absolute positions and pipelined projection blocks.",
+      "files": {
+        "src/open_qwen36/core.cpp": "553cbb3288dc335ffe68e24afb19338a24136c8c332f0bf089187a649ab64c48"
+      }
+    },
+    {
+      "id": "qwen35-compact-prefill-weight-sub-buffers",
+      "origin": "open-kernels: bind page-aligned dense Qwen3.5 GGUF Q4 GEMM weights from the resident decode buffers on Windows.",
+      "files": {
+        "src/open_qwen36/core.cpp": "9390d5d84cca1af27ba681c7c78eec06b73ec290f023ebb051970b5b1f93c6bc"
+      }
+    },
+    {
       "id": "granite-staged-prefill",
       "origin": "open-kernels: accept explicit block prefill for fused GLU manifests by passing real token rows to the staged path, include that path in per-layer prefill accounting, select attention windows from real token positions, and resolve manifest artifacts under extended Windows paths",
       "files": {
@@ -1062,6 +1185,26 @@
       "origin": "open-kernels: keep quiet-machine three-thread polling for decode-style dispatches, with full-team polling off by default after the dev-21 prefill controls. INKLING2_TEST_TEAM_LEAD_US=400 restores the previous default and zero disables both team sizes",
       "files": {
         "src/open_qwen36/inkling2_npu.cpp": "f598cf35a56547af16b173aaa064e9e3eaea587913e2f464e46fbe357976b308"
+      }
+    },
+    {
+      "id": "qwen35-verify-wide-rows",
+      "origin": "open-kernels: a verify global named name@r:n is n rows from row r, so a pass wider than its two-row head can run the head once a row pair; --verify-check checks any width (keeping every row, then one fewer each cycle).",
+      "files": {
+        "src/open_qwen36/core.cpp": "8ad5aba1183e129c7c1d1101a68f255d42ea2477a511eaf466dacbe015e5c222",
+        "src/open_qwen36/cli.cpp": "65e61a3f4d22c674ea04fcc97c6df219f4114d722e54eac70a5e7bb19a62fa29"
+      }
+    },
+    {
+      "id": "qwen35-verify-narrow-passes",
+      "origin": "open-kernels: a kernel set may carry narrower verify passes beside the widest (layer type verify_narrow, manifest verify_narrow_tails) over the same buffers and state slots; step_verify takes the rows to run, verify_widths() lists them, and --verify-check cycles through every width.",
+      "files": {
+        "src/open_qwen36/core.cpp": "33703188bb987749accafe680e601c123ed3e99e6618e7ad0f0888be3a2cbf0e",
+        "src/open_qwen36/core.hpp": "145ef6178c3dad641299596a021f9b3d7b901017864f28c7d623cce1fbc61b70",
+        "src/open_qwen36/cli.cpp": "8d7453fe32659b7826fad28a6bd40693cee734186033751661eff8835d9f5dfd",
+        "src/open_qwen36/manifest.cpp": "7247d034f585ab0d49787be48ed189234fc987f8b3a19cf46328451d73e3d14c",
+        "src/open_qwen36/manifest.hpp": "f52eaa5212d519a986681cb1572da4f1d9028e6f6124e146733717bc888be2c2",
+        "src/open_qwen36/manifest_test.cpp": "50360aeeef1c872bd235a90ebf8c5cc227dc5384b1f944b736b3c4464eae7941"
       }
     }
   ]

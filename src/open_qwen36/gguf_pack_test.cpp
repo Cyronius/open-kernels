@@ -1341,6 +1341,8 @@ int main() {
             }
         }
         std::printf("ok    std_perm_gguf Q4_K preserves source codes and folded values in both layouts\n");
+    }
+
     // The dense Inkling path preserves signed GGUF scales and clamps the
     // nearest FP32 value below +2 instead of wrapping its int16 code.
     {
