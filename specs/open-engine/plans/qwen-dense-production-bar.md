@@ -30,7 +30,8 @@ The model cards give native capacities of 32,768 and 262,144 tokens respectively
 
 The 4B and 9B rows use the [combined Linux results](#linux-update-2026-12-07-the-verify-set-and-the-decode-at-depth-set-combined)
 where available. Decode replay ran on a shared Strix Halo at the default NPU
-power mode. The earlier Linux HTTP comparison labeled lookup ran plain decode
+power mode. Both attempts at a quiet replay were flagged as noisy for each
+model. The earlier Linux HTTP comparison labeled lookup ran plain decode
 in both arms.
 
 The Qwen3 and Qwen3.5 family results in [spec.md](../spec.md) establish earlier NPU
@@ -2568,6 +2569,29 @@ HTTP responses and per-fixture native timings are under
 
 - `4b-media.log` (SHA-256 `a3cccb761bb5ed6c7f58c99dc7fbc78b3f3152256401010736c95e1bfa70f2ae`)
 - `9b-media.log` (SHA-256 `ee445a41ad9821ac452ff9192afc3ad59c9911361f62ce797f564a49af2d5285`)
+
+## Linux combined-set quiet replay attempts
+
+Both models ran twice under Arbiter's whole-machine measurement reservation,
+with the native replay at positions 0, 8,192 and 32,512. Each position used
+four warmup and ten timed decode steps with synthetic KV history.
+NPU power mode stayed at `performance`. Arbiter flagged all four windows
+`NOISY`. The same `servoshell` process used up to 210% of one CPU core.
+The median wall times below are diagnostic. A clean replay is still open.
+
+| Model | Trial | Position 0 | Position 8,192 | Position 32,512 |
+|---|---|---:|---:|---:|
+| 4B | initial | 84.4 ms | 97.0 ms | 134.6 ms |
+| 4B | retry | 84.3 ms | 97.0 ms | 134.6 ms |
+| 9B | initial | 129.4 ms | 142.1 ms | 179.7 ms |
+| 9B | retry | 129.8 ms | 142.2 ms | 179.9 ms |
+
+Raw audits under `.plans/qwen35-combined-evidence/`:
+
+- `4b-replay.log` (SHA-256 `7fac3b9d8a733ce09be2e8a638ca41d7c95503d31197ad62a8b23f5b8eb66afc`)
+- `retry/4b-replay.log` (SHA-256 `5f10086edfc931d8e66b7a71d1d36356fae6f806def7a3b987bbef2d5ce4e780`)
+- `9b-replay.log` (SHA-256 `d457fc91f2a86f133c7f714d77008c2175c9a1a3df64269799be86b14767ca05`)
+- `retry/9b-replay.log` (SHA-256 `2ec31dcebd181d75734230aedef5476462b844b7db06ccd07b85c14a4155ca8e`)
 
 ## Validation order
 
