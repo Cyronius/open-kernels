@@ -22,11 +22,11 @@ The model cards give native capacities of 32,768 and 262,144 tokens respectively
 | Block prefill with release GGUF | NPU smoke at 300 and 4,097, schedule parity passes | NPU block smoke at 300 passes | Combined set: NPU block prefill at 300 and 2,100 tokens, with bit-identical logits to broadcast across 32 subsequent greedy tokens | Combined set: NPU block prefill at 300 and 2,100 tokens, with bit-identical logits to broadcast across 32 subsequent greedy tokens |
 | Profiled prefill and decode | Live 4K profile and grouped NPU curve through 32K. Vulkan decode 2.16× faster at 32K | Live 4K profile and matched release curve through 32K. Four-row candidate cuts the synthetic NPU step by 18.7% at 32K | Live 4K profile. Combined Linux replay goes from 84.2 ms at position 0 to 134.5 ms at 32,512 (213 ms on broadcast, 1.23× its stream floor). The hi/lo attention walk remains compute-bound | Live 4K profile. Combined Linux replay goes from 129.5 ms at position 0 to 179.6 ms at 32,512 (267 ms on broadcast, 1.20× its stream floor). The attention walk remains compute-bound |
 | Native context through serving | Rebuilt grouped default serves at 32,768 and reproduces all three codes from 32,704 uncached prompt tokens | Corrected bundle serves 262,144 and recalls all three codes from 262,112 prompt tokens | Exact 130,528-token recall on the combined Linux set (634 s). Earlier Linux set recalled all keys at 261,600 tokens (1,790 s) | Exact 32,736-token recall on the combined Linux set (192 s). Earlier Linux set recalled all keys at 130,528 and 261,600 tokens (969 and 2,430 s) |
-| Device coverage and host costs | Prefill host stages and decode overhead measured | Prefill host stages, decode overhead and host vision cost measured | NPU language projections and decode. Host prefill preparation, DeltaNet recurrence and decode overhead profiled. Host vision timed on the earlier Windows media build | NPU language projections and decode. Host prefill preparation, DeltaNet recurrence and decode overhead profiled. Host vision timed on the earlier Windows media build |
+| Device coverage and host costs | Prefill host stages and decode overhead measured | Prefill host stages, decode overhead and host vision cost measured | NPU language projections and decode. Host prefill preparation, DeltaNet recurrence and decode overhead profiled. Native Linux CLI host image tower 183–220 ms per 224×224 image | NPU language projections and decode. Host prefill preparation, DeltaNet recurrence and decode overhead profiled. Native Linux CLI host image tower 412–417 ms per 224×224 image
 | Speculative decoding | Four-row lookup passes Phlegm parity, 0.93–1.47× on sliced KV; opt-in | Both-order MTP parity passes, 0.96–1.14×; opt-in | **Prompt lookup by default**. Combined set selects 2- or 4-row verify per cycle. All four CLI prompt pairs matched output. Code copy 85 → 59 ms/token, text copy 85 → 42 ms/token. MTP opt-in | **Prompt lookup by default**. Combined set selects 2- or 4-row verify per cycle. All four CLI prompt pairs matched output. Code copy 131 → 91 ms/token, text copy 131 → 68 ms/token. MTP opt-in |
 | GGUF pack, numerical and quality gates | Same-GGUF wider check +0.60% fresh and −0.61% cached PPL | −0.13% fresh and −1.42% cached | Unsloth Q4_K_S. Combined verify and block-to-decode exactness pass. Earlier same-GGUF check: −0.81% fresh and +3.39% cached PPL against CPU | Unsloth Q4_K_S. Combined verify and block-to-decode exactness pass. Earlier same-GGUF check: +0.46% fresh and −0.73% cached PPL against CPU |
 | Phlegm run, serve and bench | Rebuilt grouped default passes short run, HTTP serve and tagged v0.1.0 benchmark validation at 512–4,096 | Short run and HTTP serve pass, tagged v0.1.0 benchmark validated at 512–4,096 | Combined Linux CLI and streamed HTTP smoke pass. Development bench at 512–4,096: 302.43–335.71 prefill / 10.93–11.63 decode tok/s. 32K bridge trial: 290.63 prefill / 7.32 decode tok/s | Combined Linux CLI and streamed HTTP smoke pass. Development bench at 512–4,096: 170.47–183.34 prefill / 7.32–7.63 decode tok/s. 32K bridge trial: 170.57 prefill / 5.53 decode tok/s
-| Model features in Phlegm | Reasoning and tool round trip pass | Reasoning, tool round trip, PNG/JPEG/WebP and timestamped video pass | Reasoning and tools qualified on the earlier Linux build. PNG/JPEG/WebP and timestamped frames qualified on the earlier Windows media build. Qwen3.5 media serving open on the combined build | Reasoning and tools qualified on the earlier Linux build. PNG/JPEG/WebP and timestamped frames qualified on the earlier Windows media build. Qwen3.5 media serving open on the combined build |
+| Model features in Phlegm | Reasoning and tool round trip pass | Reasoning, tool round trip, PNG/JPEG/WebP and timestamped video pass | Reasoning and tools passed on the earlier Linux build. Combined Linux HTTP rejects still images and ignores timestamped frames. Earlier Windows media adapter passed the image and video checks | Reasoning and tools passed on the earlier Linux build. Combined Linux HTTP rejects still images and ignores timestamped frames. Earlier Windows media adapter passed the image and video checks
 
 The 4B and 9B rows use the [combined Linux results](#linux-update-2026-12-07-the-verify-set-and-the-decode-at-depth-set-combined)
 where available. Decode replay ran on a shared Strix Halo at the default NPU
@@ -2494,14 +2494,6 @@ Same machine and stack, shared machine, NPU power mode `default`.
 `~/code/phlegm-qwen35-v4` build (`KDIR`, `PHLEGM_TREE` override). Evidence:
 `/tmp/claude-1000/s/632198032703/scratchpad/qc/` and `.../qf/g/comb3`.
 
-The pinned combined Phlegm source (`05193a7`) advertises an image placeholder
-only from its Inkling bridge session. The Qwen3.5 bridge handler has no media
-prefill command, and the server has no timestamped `video_frames` parser on
-this branch. The Windows image and video qualification used a separate media
-adapter. Its companion patch needs to be rebased because both versions
-modify the bridge and server media handling. The combined Linux HTTP checks
-and host tower timings are open.
-
 ## Linux combined-set development benchmarks
 
 Linux Strix Halo (Ryzen AI MAX+ 395, amdxdna in Linux 7.2.15-4-omarchy).
@@ -2551,6 +2543,31 @@ Both depth sweeps ran in NPU `performance` mode. Raw samples are under
 
 - `.plans/qwen35-combined-evidence/4b-depth.jsonl` (SHA-256 `c762deca2bc8b503be1c30ae94c6f80d268633bcf2dd1c5c56cb7d736401b532`).
 - `9b-depth.jsonl` (SHA-256 `bb1da00510ec6af7878d873f56b865fb9e2a462a774094bbbe38f4d416557585`).
+
+## Linux combined-set media checks
+
+`phlegm serve` at `05193a7` returned HTTP 400 and “this model does not accept
+images” for both 224×224 color fixtures in PNG, JPEG and WebP on each model.
+The timestamped `video_frames` requests returned HTTP 200 with 30 prompt tokens
+in both color orders. The server consumed the text and ignored the frames.
+The Windows media qualification used a separate adapter. Its companion patch
+needs to be rebased against the current Phlegm bridge and server media handling.
+
+The Linux native CLI on the same combined kernel sets loaded the BF16 mmproj
+and correctly identified both 224×224 RGB stills on each model. Each image
+contributed 49 tokens to the 75-token prompt. The times exclude projector
+load. The host vision tower ran with 16 OpenMP threads on shared Strix Halo.
+
+| Model | Host tower, red / blue | NPU block prefill, red / blue |
+|---|---:|---:|
+| 4B | 183 / 220 ms | 919 / 920 ms |
+| 9B | 412 / 417 ms | 1,589 / 1,589 ms |
+
+HTTP responses and per-fixture native timings are under
+`.plans/qwen35-combined-evidence/`:
+
+- `4b-media.log` (SHA-256 `a3cccb761bb5ed6c7f58c99dc7fbc78b3f3152256401010736c95e1bfa70f2ae`)
+- `9b-media.log` (SHA-256 `ee445a41ad9821ac452ff9192afc3ad59c9911361f62ce797f564a49af2d5285`)
 
 ## Validation order
 
