@@ -416,6 +416,63 @@ bf16-cache floor; against the 8-bit cache's own bytes the 32K floor would be low
 - E4B 131K on `open_kernels_q40bfp`: exact (131,040 prompt tokens), 959 s, bridge peak RSS 23.3 GB; request
   sha256 341a377ad98d7463.
 
+### Final norm and head on the layer image (2026-12-07, branch `gemma4e-e2b-58`)
+
+Goal: E2B decode at 32K at 1.7x its 34.1 ms floor or less (58 ms). **Reached: 56.4 ms (1.65x).**
+
+The profile showed layer 0 costing 2.0 ms more than the other sliding layers at every context: entering the
+16-core layer image after the head's own image (R-0008). The final norm was a third image (0.2 ms). `G4E_HEAD=1`
+puts both on `gx.py` as a fifth stream (part `head`), so a decode step stays in one context:
+- The norm helper computes the final norm. Every main core then runs 512 of the head's 4,096 bands with the
+  q|k|v GEMV call. The rest of a layer's program runs on dummy traffic: RTP group counts of 0 where it takes
+  weights, junk to and from scratch past the logits. Every worker ends its body where a layer would. No core
+  program changed (program memory as before, 14.3 of 16 KB).
+- The head moves to the layer cores' Q4_0 law: `token_embd` (Q6_K) requantized at load with a least-squares
+  block scale over 21 code sets (`pools.cpp`). The plain max rule cost E2B 0.8 % perplexity at 8K, the search 0.25 %.
+  The head pool shrinks from 252 to 226 MB (E4B 419 to 377 MB).
+- The tail's dispatch queues behind the last layer at submit-ahead level 1 (`core.cpp`), as same-context
+  layers already do.
+
+Kernel sets (`--max-ctx 131072`, `G4E_KVBFP=1 G4E_HEAD=1`): `~/models/gemma-4-E{2,4}B-it-NPU2/open_kernels_q40bfp2`.
+Measured with the CLI, `OFLM_OPEN_PROFILE` median of the decode steps:
+
+| E2B decode, ms a token | 27 | 2,098 | 8,018 | 32,018 |
+|---|---|---|---|---|
+| `open_kernels_q40bfp` | 34.5 | 41.5 | 45.0 | 60.0 |
+| `open_kernels_q40bfp2` | **30.9** | **37.9** | **41.8** | **56.4** |
+| floor (q4_1 head) | 25.0 | 25.9 | 27.5 | 34.1 |
+| ratio | 1.24x | 1.46x | 1.52x | **1.65x** |
+
+The 32K pair ran back to back under `arbiter run --measure`. It reported NOISY because a browser was using two
+cores; the earlier 60 ms figure had the same noise. Per step at 32K the head is 5.7 -> 4.3 ms and the
+own-cache sliding layers 11.3 -> 9.1 ms (layer 0's switch); the other kinds are unchanged. The floors still count
+the q4_1 head. With the Q4_0 head's bytes they are 0.5 ms lower, and 32K would be 1.68x.
+
+E4B (CLI wall, busy machine): 27 tokens 62 -> 57 ms, 2,098 tokens 72 -> 67 ms, 8,018 tokens 77 -> 74 ms.
+E4B at 32,018 under `--measure` (NOISY, the same browser): 98.4 ms (1.42x its 69.1 ms floor), against 102 ms
+on `open_kernels_q40bfp`; head 7.0 ms.
+
+Gates:
+- Greedy tokens against `open_kernels_q40bfp`: E2B identical at 27 (64 tokens), 2,098 (32) and 32,018 (48);
+  E4B identical at 27 and 2,098 (32 each). E2B at 8,018 changes at the first token, where the old set's top
+  two logits are 0.108 apart (1109 against 236761, "." ). The new set picks the other one and continues
+  with the same text one token later.
+- Logits at the first step, 2K: cosine 0.997-0.9997 against the q4_1 head.
+- Perplexity at 8K (`--logit-stats`, 4,095 positions; the essay windows above):
+
+| model | llama.cpp | q4_1 head (`q40bfp`) | Q4_0 head (`q40bfp2`) | top-1 agree |
+|---|---|---|---|---|
+| E2B | 32.74 | 32.84 | 32.92 | 97.1 % |
+| E4B | 21.83 | 21.57 | 21.77 | 98.3 % |
+
+  E4B loses 0.9 % to the Q4_0 head; it stays below llama.cpp's figure on the same tokens.
+- E2B 32K needle through `phlegm serve` on `open_kernels_q40bfp2` (Phlegm `phlegm-gemma4e` built on this
+  branch): exact ("silver,green,violet", 32,736 prompt tokens), 128 s; request sha256 f776e77deec16724.
+
+The head stage (dispatch, logits read-back and softcap) is 4.3 ms for 226 MB. The old 4-core head image ran
+5.3 ms for 252 MB, and an 8-core build of it 5.1 ms. Not done: the per-layer input projection and the 35
+per-layer `ple_in` syncs stay on the host (0.75 ms a token, `embed_ms`).
+
 ## Spec impact
 
 New requirements (names provisional):
