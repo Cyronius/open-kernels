@@ -18,7 +18,7 @@ Update this file in the same commit as the evidence. Each model's full audit is 
 |---|---|---|---|---|---|---|---|
 | flux2-klein:4b | n/a | done | n/a | done | n/a | done (Q8_0) | **passes** (Linux GGUF run open) |
 | Granite 4.2 3B | done (`attn_fa` to 131,072) | done (decode 1.08x / 1.21x / 1.25x measured floor at 8k / 32k / 129k; long prefill profiled) | done (131,072 real tokens and overflow rejected) | done (host stages named) | done (lookup) | done (IBM Q4_1 GGUF) | **passes on the tested Windows NPU stack** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-GRANITE) |
-| Gemma 4 E2B / E4B | done for E4B text (#238); E2B not rerun | open (unprofiled; prefill fell 85 to 62 tok/s) | open (32k once, not repeated) | open (towers refused) | open (Unsloth MTP, prompt lookup) | open (Google QAT Q4_0; Unsloth reason to record) | [planned](specs/open-engine/plans/gemma4e-production-bar.md); vision, video, audio not open |
+| Gemma 4 E2B / E4B | done (256-token blocks; host attention to 4,096, `fa_wide` past it) | open (decode at a short prompt 1.18x / 1.40x the stream floor: E4B 60 ms against 50.7, E2B 35 ms against 25.0, Q4_0-native pools; at 32K E4B 135 ms (1.95x) and E2B 77 ms (2.26x) with per-core KV slices and the G5 scorer on bf16 q and p on the global layers, which were 3.5x / 5.2x before; the window walk is now bound by its one stream a kind, about 12 GB/s; with the 8-bit global cache (`open_kernels_q40bfp`, `G4E_KVBFP=1`) E4B 102 ms (1.48x) and E2B 60 ms (1.76x) at 32K; with the head on the layer image (`open_kernels_q40bfp2`, `G4E_HEAD=1`, Q4_0 head) E2B 56.4 ms (1.65x) at 32K; recommended sets: E2B `open_kernels_q40bfp2`, E4B `open_kernels_q40bfp` (q4_1 head; the Q4_0 head costs E4B 0.9 % perplexity, owner decision 2026-12-07); 2K/8K E4B 71/77 and E2B 42/45, 32K prefill back on `fa_wide` through a bf16 copy kept for the prompt) | E4B and E2B recall exact at the model's full context: three keys from 130,528 prompt tokens through `phlegm serve` (E4B 924 s, E2B 648 s, bf16-cache sets; E2B again on its shipping set `open_kernels_q40bfp2`, 131,040 tokens, 615 s, bridge peak 9.3 GB); 32K needle exact (360 s) | done for text (embedding lookups and short-prompt attention on the host); towers left out | lookup opt-in: output identical, slower without an L-row pass (scoped: a `gx.py` rows image is days of work) | Google QAT Q4_0 (Unsloth KL not measured) | [in development on Linux](specs/open-engine/plans/gemma4e-production-bar.md#production-bar-2026-12-06-linux-strix-halo-development-build) (branch `gemma4e-production-bar`); vision, video, audio left out |
 | BERT embeddings (bge x3, minilm, nomic, gte) | done (MiniLM and the three BGE models in one fused dispatch at all lengths; GTE fused to 2,048 and Nomic to 512, device QKV and GEMM streams above) | done (resident Phlegm routes at batch one: Nomic 246 ms at 2,048, both models 508–532 ms at 4,096 and 1.22–1.27 s at 8,192) | done (MiniLM 256, BGE 512, Nomic and GTE 8,192 through Phlegm) | done (all encoder layers on NPU; host input preparation, rotary tables, binding, synchronization and pooling measured by tier) | n/a (encoder) | done (publisher or community Q8_0 GGUF for all six; owner chose Nomic Q8_0; Q4 rejected at cosine 0.861–0.985) | [passes on the tested Windows NPU stack](specs/open-engine/bert-embeddings-production-bar.md) |
 | whisper-v3:turbo | ? | ? | ? | open (decoder on host) | ? | ? | not started |
 | qwen3.6-moe:35b-a3b | done (layer-major block route; image prompts too) | done (decode 71.3 ms a step, 1.27x its 56 ms stream floor, on one context; prefill 334 tok/s at 8k: experts at 16 tokens a visit, MoE pipelined, DeltaNet fused, `attn_fa256`) | done (needle at 262,000, also through `phlegm serve` in 36 min; `attn_fa256` 6x at 262k) | done (host stages named; vision tower on the host) | done (MTP head + two-row verify, exact; 1.24-1.40x Strix Point; on Strix Halo's faster one-context decode 1.05x on code, cost-aware fallback elsewhere) | done (Unsloth UD-Q4_K_S, q8 projections kept, the Q6_K head on its own codes) | **passes** ([audit](specs/open-engine/spec.md), OPEN-FAMILY-QWEN36MOE-GGUF); benches are development runs |
@@ -78,10 +78,28 @@ Kernel-side production-bar work merged in [open-kernels #4](https://github.com/C
 ### Gemma 4 E2B / E4B
 
 Plan: [gemma4e-production-bar.md](specs/open-engine/plans/gemma4e-production-bar.md) (2026-11-18).
-The text work is in OFLM draft #238 and is not in this repo yet. The model is not on #240's list yet.
+The text work from OFLM draft #238 is imported on branch `gemma4e-production-bar`. The model is not on #240's list yet.
 
+- 2026-12-06 (Linux Strix Halo, development build): #238's text imported onto main (branch
+  `gemma4e-production-bar`). E4B and E2B match llama.cpp CPU on 32 of 32 greedy ids; `phlegm run` and
+  `phlegm serve` pass plain, reasoning, tool call and tool result. `phlegm bench --development` (single run):
+  E4B 100-109 tok/s prefill, 7.7-8.8 tok/s decode; E2B 161-185 and 11.2-16.3 at 512-4,096 tokens.
+  Prompt lookup is opt-in: identical to plain decode but slower, because the set has no L-row verify
+  pass, and a `gx.py` rows image is days of work. Audit:
+  [production bar](specs/open-engine/plans/gemma4e-production-bar.md#production-bar-2026-12-06-linux-strix-halo-development-build).
 - Done (E4B, #238): block prefill, KV sharing, per-layer inputs on the NPU, `oflm serve` text.
-- Open: import #238; E2B on the NPU; 131,072 context; profile; drafter (Unsloth MTP); the vision
+- 2026-12-07 (branch `gemma4e-kvbfp-impl`): 8-bit global KV records with the bfp16 block scorer. Decode at 32K
+  E4B 135 -> 102 ms, E2B 77 -> 60 ms; the 32K needle passes through `phlegm serve` on E2B and E4B; greedy ids
+  diverge from the bf16 cache only at near ties. Prefill past 4,096 runs `fa_wide` over a bf16 copy kept for the
+  prompt (E2B 32K 285 -> 128 s); perplexity within 0.4 % of the bf16 cache; 131K needle exact on E4B (959 s).
+  [Results](specs/open-engine/plans/gemma4e-production-bar.md#results-2026-12-07-open_kernels_q40bfp-against-open_kernels_q40kv2).
+- 2026-12-07 (branch `gemma4e-e2b-58`): the final norm and the head as a stream of the layer image
+  (`G4E_HEAD=1`, `open_kernels_q40bfp2`), Q4_0 head requantized from Q6_K. Decode at 32K E2B 60.0 -> 56.4 ms
+  (1.65x the floor, under the 1.7x goal), E4B 102 -> 98.4 ms (1.42x); short prompts E2B 34.5 -> 30.9, E4B 62 -> 57.
+  Perplexity at 8K +0.25 % (E2B) and +0.9 % (E4B) against the q4_1 head; E2B 32K needle exact (128 s).
+  Ships on E2B only (owner decision 2026-12-07); E4B keeps `open_kernels_q40bfp` and its q4_1 head.
+  [Results](specs/open-engine/plans/gemma4e-production-bar.md#final-norm-and-head-on-the-layer-image-2026-12-07-branch-gemma4e-e2b-58).
+- Open: 131,072 context; profile the layer image; NPU attention below 4,096; an L-row pass or MTP drafter; the vision
   tower, video and the audio tower on the NPU from the mmproj GGUF.
 - OFLM side: registry entries with mmproj and drafter; video request shape; thinking-on answer
   lost to reasoning; tool calling on the open path; benchmark page.

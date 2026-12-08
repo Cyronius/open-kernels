@@ -33,6 +33,7 @@
 /// run once without --gemm-block, once with, then diff `_p<position>.bin`
 /// pairs (correlation / argmax / top-5).
 #include <algorithm>
+#include <numeric>
 #include <cctype>
 #include <stdexcept>
 #include <chrono>
@@ -149,6 +150,8 @@ struct Args {
     bool gemm_block = false;        // 0167/#32: prefill via step_gemm_block()
     bool block_major = false;       // --block-major: force the old block-at-a-time schedule
     bool prefill_logits = false;    // 0167/#32: logits (dump_pos) at every prefill position reached
+    std::string logit_stats;        // per-position next-token log-prob, argmax and top 8 from logit_stats_from on
+    size_t logit_stats_from = 0;
     std::string dump_act;           // bring-up: "<layer>:<off>:<bytes>:<path>"
     std::string dump_kv;            // bring-up: every attention layer's KV rows [0, pos) -> <prefix>_L<j>.bin
     int bench = 0;                  // --bench N[:LAYER]: time the route's dispatches instead of running a prompt
@@ -275,6 +278,8 @@ Args parse(int argc, char** argv) {
         else if (k == "--image-seq") a.image_seq = true;
         else if (k == "--block-major") a.block_major = true;
         else if (k == "--prefill-logits") a.prefill_logits = true;
+        else if (k == "--logit-stats") a.logit_stats = val();
+        else if (k == "--logit-stats-from") a.logit_stats_from = static_cast<size_t>(std::atoll(val().c_str()));
         else if (k == "--bench") {
             const std::string v = val();
             const size_t c = v.find(':');
@@ -724,12 +729,30 @@ std::vector<int> request(Core& core, const Args& a) {
         size_t GT = core.gemm_block_t();
         if (GT == 0) { std::fprintf(stderr, "ERROR: --gemm-block given but this kernel set has no gemm_block program\n"); std::exit(2); }
         core.set_block_logits_all(a.prefill_logits && !a.dump_prefix.empty());
+        std::FILE* ls = a.logit_stats.empty() ? nullptr : std::fopen(a.logit_stats.c_str(), "w");
         while (i < a.ids.size()) {
             size_t t_real = std::min(GT, a.ids.size() - i);
             std::vector<int> blk(a.ids.begin() + static_cast<long>(i), a.ids.begin() + static_cast<long>(i + t_real));
             blk.resize(GT, blk.empty() ? 0 : blk.back());
-            bool want = a.prefill_logits || (i + t_real == a.ids.size());
+            const bool stats = ls && i + t_real > a.logit_stats_from;
+            if (ls) core.set_block_logits_all(stats);
+            bool want = a.prefill_logits || stats || (i + t_real == a.ids.size());
             core.step_gemm_block(blk, t_real, want);
+            for (size_t t = 0; stats && t < core.block_logits().size(); ++t) {
+                const size_t p = i + t;
+                if (p < a.logit_stats_from || p + 1 >= a.ids.size()) continue;
+                const std::vector<float>& v = core.block_logits()[t];
+                double mx = -1e300, se = 0;
+                for (float x : v) mx = std::max(mx, static_cast<double>(x));
+                for (float x : v) se += std::exp(static_cast<double>(x) - mx);
+                const double lz = mx + std::log(se);
+                std::vector<int> top(v.size());
+                std::iota(top.begin(), top.end(), 0);
+                std::partial_sort(top.begin(), top.begin() + 8, top.end(), [&](int x, int y) { return v[x] > v[y]; });
+                std::fprintf(ls, "%zu %d %.6f", p, a.ids[p + 1], v[a.ids[p + 1]] - lz);
+                for (int j = 0; j < 8; ++j) std::fprintf(ls, " %d:%.5f", top[j], v[top[j]] - lz);
+                std::fprintf(ls, "\n");
+            }
             stages("gemm-block", i, i + GT, t_real);
             // every real position of the block, like the sequential path's --prefill-logits
             for (size_t t = 0; t < core.block_logits().size(); ++t)
@@ -739,6 +762,7 @@ std::vector<int> request(Core& core, const Args& a) {
             if (!a.dump_prefix.empty() && i + t_real == a.ids.size()) dump(a.dump_prefix, dumped++, core.logits());
             i += t_real;
         }
+        if (ls) std::fclose(ls);
     }
     if (!a.ids2.empty() && i < a.ids.size()) {
         std::fprintf(stderr, "ERROR: --ids2 needs --gemm-block on a layer-major kernel set\n");

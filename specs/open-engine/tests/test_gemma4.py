@@ -58,7 +58,8 @@ def test_the_new_fields_leave_every_other_spec_alone():
 
 
 def test_the_e_models_and_unbuilt_features_are_refused():
-    with pytest.raises(SpecError, match="E2B / E4B"):
+    # the E2B / E4B are family gemma4e (test_gemma4e.py); the 12B's tower under their model_type is not one
+    with pytest.raises(SpecError, match="per-layer inputs"):
         ModelSpec.from_hf_config({"model_type": "gemma4", "text_config": dict(TC, model_type="gemma4_text")})
     with pytest.raises(SpecError, match="num_kv_shared_layers"):
         ModelSpec.from_hf_config({"model_type": "gemma4_unified", "text_config": dict(TC, num_kv_shared_layers=20)})
@@ -455,17 +456,15 @@ def spec_26b():
     return ModelSpec.from_hf_config(HF_26B)
 
 
-def test_26b_derives_its_experts_and_the_e_models_stay_refused():
+def test_26b_derives_its_experts():
     s = spec_26b()
     assert s.family == "gemma4" and s.layer_types.count(DENSE) == 5 and s.layer_types[5] == DENSE
     assert (s.hidden, s.intermediate, s.num_experts, s.experts_per_tok, s.moe_intermediate) == (2816, 2112, 128, 8, 704)
     assert (s.global_head_dim, s.global_kv_heads, s.global_rotary_dim, s.num_kv_heads) == (512, 2, 128, 8)
     assert G4.is_moe(s) and not G4.is_moe(spec())
-    with pytest.raises(SpecError, match="E2B / E4B"):           # per-layer inputs: still refused
+    with pytest.raises(SpecError):           # experts plus per-layer inputs is neither the 26B nor an E model
         ModelSpec.from_hf_config({"model_type": "gemma4",
                                   "text_config": dict(TC_26B, hidden_size_per_layer_input=256)})
-    with pytest.raises(SpecError, match="E2B / E4B"):           # a dense gemma4_text: still refused
-        ModelSpec.from_hf_config({"model_type": "gemma4", "text_config": dict(TC_26B, enable_moe_block=False)})
 
 
 def test_26b_pads_the_dense_mlp_and_the_experts(unvalidated):

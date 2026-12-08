@@ -164,7 +164,7 @@ class Template:
 CATALOGUE: dict[str, Template] = {t.name: t for t in [
     Template("gemv_q4", "designs/gemv_q4/gemv_q4.h",
              {"K": values(1024, 2048, 3072, 3584, 3840, 4096, 2560, 5120, 6144, 8192, 9216, 9728, 10240,
-                          10752, 11264, 12288, 14336, 15360, 7168, 11776, 10496, 1536, 8960, 5376, 13824, 11520, 13312, 6912, 4608, 768),
+                          10752, 11264, 12288, 14336, 15360, 7168, 11776, 10496, 1536, 8960, 5376, 13824, 11520, 13312, 6912, 4608, 768, 11008),
                                                  # 2048 / 4096: the 27B layers; 2560 / 9728: Qwen3-4B;
                                                  # 14336: Llama 3.1 8B; 10240: Gemma 3 4B; 12288: Qwen3-8B;
                                                  # 6144: Qwen3-1.7B; 1024 / 3072: Qwen3-0.6B;
@@ -265,6 +265,15 @@ CATALOGUE: dict[str, Template] = {t.name: t for t in [
                   "(128, 16, 8) -- a GQA group of 2 at head dim 128 -- through silently, "
                   "because each value came from a different model. A new tuple needs a family "
                   "procedure run at exactly that configuration"),
+    # Gemma 4 E-series kinds: the 12B's knobs (ATTN_SCALE, ATTN_VNORM, ATTN_ROPE_PAIR) plus ATTN_KV_SHARED and one kv head
+    Template("attn_gemma4", "designs/attn/attn.h",
+             combos=(combination(
+                 # E4B's four kinds, 2026-10-16: the 6- and 30-layer slices and the whole model against the fp64 replica
+                 (256, 8, 2, 256, False), (512, 8, 2, 128, False), (256, 8, 2, 256, True), (512, 8, 2, 128, True),
+                 # E2B's four at one kv head, the same day: its 6- and 20-layer slices and the whole model
+                 (256, 8, 1, 256, False), (512, 8, 1, 128, False), (256, 8, 1, 256, True), (512, 8, 1, 128, True),
+                 keys=("head_dim", "num_heads", "num_kv_heads", "rotary_dim", "kv_shared")),),
+             note="OPEN-FAMILY-GEMMA4's procedure: the replica slice through these kinds"),
     Template("deltanet", "designs/layer_x/dnx.h",
              {"heads": values(16, 32, 48), "dim": values(128), "key_heads": values(16), "conv_kernel": values(4)},
              note="Qwen3-Next / 3.5 / 3.6 families only; heads/key_heads is the value heads per "

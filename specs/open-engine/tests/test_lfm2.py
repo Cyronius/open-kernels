@@ -208,6 +208,8 @@ def test_no_shipped_models_hash_moved():
         "llama3-8b.json": "sha256:1e654fbae88eee4af17d6f7a8e6c46ab632a5242b8ee200af94492602c2e4d2f",
         "nanbeige41-3b.json": "sha256:a65a02d9c89825b338e369726e0e449a7704394a5ad4cae756d6331930c1e127",
         "qwen25-it-1.5b.json": "sha256:85d4ad411ea47e3ea0070f6d2bd8c5509b7eae4b2ce42f2b0c605a35307c5bc1",
+        "gemma4-e4b.json": "sha256:575172a00b9408923ca1550d9532c37839a476a4d840f42ea717cd1c6b89c5dd",
+        "gemma4-e2b.json": "sha256:c0e310d4d7972ad07d2f9fd755f9ebcb759cbed9ecb01f6d10c8e3c5b40bc9b4",
     }
     specs = pathlib.Path(__file__).resolve().parents[3] / "open_kernels" / "recipes" / "specs"
     assert {p.name for p in specs.glob("*.json")} == set(frozen), "a new shipped spec wants a hash here"

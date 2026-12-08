@@ -36,6 +36,7 @@ of this repo. Both trees use the same paths, so a sync is a plain diff of these 
 | 2026-11-22 | Main through #234 (#228, #230, #231, #232, #234, #239), Phase 1 padded-tail fix, Phase 2 Python tools and recipes, Phase 3 native engine and ViT GGUF reader | `d7c145f55028c34321ccc78a4db35c026f2bc4dc` |
 | 2026-11-22 | #245 onboarding and operation gates, including the bias fixture and GGUF block-route guard | `8410c965315c6f38754c8adea446cd989faa3b53` |
 | 2026-12-06 | `feat/qwen35-27b` #161 engine half for Ternary Bonsai 2, ported by hand onto the GGUF route: the t2 chunk (`t2_chunk`, as the new `q35_t2` pack op), `rb_win` on attnpos kernels; q4nx-build's PrismML rules (`prism.py`) re-implemented in `GgufFile::prism_setup`. Not taken: the q4_1 container reading, `block_host`'s t2 GEMM, the verify image's `stateslot` patch | `28e09691` |
+| 2026-12-06 | PR #238 Gemma 4 E2B / E4B text (draft): its recipe / kernels / tests commit and its engine commit (`38a1a769`, `201599de`), cherry-picked with `-x` and resolved against main by hand; its AutoModel, server, oflm-add, docs and `.opencode` files are OFLM-only and not taken | `e23f4d3552b2986f7cefe26419f159dcb9d125b8` |
 
 ## Not pulled in yet
 

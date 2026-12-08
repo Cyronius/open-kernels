@@ -398,6 +398,16 @@ std::vector<uint8_t> bytes_of(const std::vector<T>& v) {
     return b;
 }
 
+float bf16f(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+uint16_t bf16_up(uint16_t b) { return static_cast<uint16_t>((b & 0x8000) ? (b == 0x8000 ? 0x0001 : b - 1) : b + 1); }
+uint16_t bf16_down(uint16_t b) { return static_cast<uint16_t>((b & 0x8000) ? b + 1 : (b == 0 ? 0x8001 : b - 1)); }
+using Tensor = SynthTensor;
+
 }  // namespace
 
 int main() {
@@ -1472,6 +1482,30 @@ int main() {
         if (bf16_to_f32(a[0]) != std::ldexp(1.0f, -14) || a[8] != 128 ||
             a[m * 8] != 32767 || a[m * 8 + 1] != 32768 || a[m * 8 + 8] != 0) return 1;
         std::printf("ok    Inkling Q8 split scales and direct FP32 activation packing\n");
+    }
+
+    // ---- the sandwich norms: a GGUF with post_attention_norm stores HF's post_attention_layernorm
+    // there and its pre_feedforward_layernorm as ffn_norm; a llama GGUF's ffn_norm is HF's
+    // post_attention_layernorm
+    {
+        auto norm_t = [](const std::string& name, float v) {
+            std::vector<uint8_t> b(8 * 4);
+            for (int i = 0; i < 8; ++i) std::memcpy(b.data() + 4 * i, &v, 4);
+            return Tensor{name, {8}, 0, b};
+        };
+        GgufFile gs(write_gguf_tensors(dir, "test-sandwich.gguf",
+                                       {norm_t("blk.0.attn_norm.weight", 1.f), norm_t("blk.0.post_attention_norm.weight", 2.f),
+                                        norm_t("blk.0.ffn_norm.weight", 3.f), norm_t("blk.0.post_ffw_norm.weight", 4.f)}));
+        GgufFile gl(write_gguf_tensors(dir, "test-llama-norms.gguf",
+                                       {norm_t("blk.0.attn_norm.weight", 1.f), norm_t("blk.0.ffn_norm.weight", 3.f)}));
+        const std::string pre = "model.layers.0.";
+        const bool ok = gs.bf16(pre + "input_layernorm.weight")[0] == 1.f &&
+                        gs.bf16(pre + "post_attention_layernorm.weight")[0] == 2.f &&
+                        gs.bf16(pre + "pre_feedforward_layernorm.weight")[0] == 3.f &&
+                        gs.bf16(pre + "post_feedforward_layernorm.weight")[0] == 4.f &&
+                        gl.bf16(pre + "post_attention_layernorm.weight")[0] == 3.f;
+        std::printf("%s sandwich-norm names resolve by what the GGUF holds\n", ok ? "ok   " : "FAIL");
+        if (!ok) return 1;
     }
 
     std::printf("GGUF-PACK OK\n");

@@ -344,6 +344,31 @@ void gguf_chunk(const GgufFile& g, const std::string& name, const GgufFile::Tens
             if (blk0 + kb >= nb) break;                  // padded columns stay zero
             // scales: fp16 d (and m) -> f32, plane index j = kb*32 + r
             uint16_t ud, um = 0;
+            if (kq && !f32_law) {
+                // OPEN-GGUF-BF16-POOL: requant_q4_1_chunks' law, m toward -inf and d toward +inf, so [m, m + 15d] covers the block
+                float vs[32];
+                const float* v = rd.data() + (blk0 + kb) * 32;
+                for (size_t i = 0; i < 32; ++i) vs[i] = fold ? v[i] * static_cast<float>(fold) : v[i];
+                float lo = vs[0], hi = vs[0];
+                for (size_t i = 0; i < 32; ++i) {
+                    lo = std::min(lo, vs[i]);
+                    hi = std::max(hi, vs[i]);
+                }
+                const uint16_t mu = bf16_floor(lo);
+                const float mf = bf16_to_f32(mu);
+                const uint16_t du = bf16_ceil((hi - mf) / 15.0f);
+                const float df = bf16_to_f32(du);
+                const float inv = df > 0.0f ? 1.0f / df : 0.0f;
+                std::memcpy(d + SD * (kb * 32 + r), &du, 2);
+                std::memcpy(d + M_OFF + SD * (kb * 32 + r), &mu, 2);
+                for (size_t i = 0; i < 32; ++i) {
+                    int q = static_cast<int>((vs[i] - mf) * inv + 0.5f);
+                    q = q < 0 ? 0 : q > 15 ? 15 : q;
+                    const size_t pp = rb * 4096 + (kb * 32 + i) * 16 + rl;
+                    d[CODES + (pp >> 1)] |= static_cast<uint8_t>((pp & 1) ? (q << 4) : q);
+                }
+                continue;
+            }
             if (kq) {
                 // re-quantize the block to the pool's q4_1 law (fp16 d/m, 4-bit codes)
                 float vs[32];
@@ -1993,7 +2018,9 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
         // The Q4_0-native law stores d alone and the cores take m = -8 d: only a Q4_0 block
         // has that min, so anything else (Q4_1, or a tensor requantized with its own min) is refused.
         const bool q40_law = ch == Q40_CHUNK;
-        if (q40_law && (kq || t.type != GgufFile::Type::Q4_0))
+        // a head (real_vocab) may requantize into the Q4_0 law: gx.py's folded head runs on the layer cores
+        const bool q40_head = q40_law && kq && real_vocab;
+        if (q40_law && !q40_head && (kq || t.type != GgufFile::Type::Q4_0))
             fail("std_perm_gguf " + name + " is " + GgufFile::type_name(t.type) +
                  "; the Q4_0-native pool (4608-B chunks) holds Q4_0 tensors only (export the kernels with G4_Q40=0)");
         const bool f32_law = ch == GGUF_CHUNK;
@@ -2086,9 +2113,40 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
                             lo = std::min(lo, v[i]);
                             hi = std::max(hi, v[i]);
                         }
-                        df = fp16_to_f32(f32_to_fp16((hi - lo) / 15.f));
-                        mf = fp16_to_f32(f32_to_fp16(lo));
-                        const float inv = df > 0.f ? 1.f / df : 0.f;
+                        float mraw = lo, draw = (hi - lo) / 15.f;
+                        if (q40_head) {                          // Q4_0, m = -8 d: the least-squares d of 21 code sets
+                            const float amax = std::max(std::fabs(lo), std::fabs(hi));
+                            const float mx = std::fabs(lo) == amax ? lo : hi;
+                            draw = mx / -8.f;
+                            double best = 0.0;
+                            bool have = false;
+                            for (int is = -10; mx != 0.f && is <= 10; ++is) {
+                                const float id = (-8.f + 0.1f * is) / mx;
+                                double slx = 0.0, sll = 0.0;
+                                for (size_t i = 0; i < 32; ++i) {
+                                    const int l = std::clamp(static_cast<int>(std::lround(v[i] * id)), -8, 7);
+                                    slx += static_cast<double>(v[i]) * l;
+                                    sll += static_cast<double>(l) * l;
+                                }
+                                if (sll <= 0.0) continue;
+                                const double dd = slx / sll, err = -slx * slx / sll;   // SSE minus the constant sum v^2
+                                if (!have || err < best) {
+                                    have = true;
+                                    best = err;
+                                    draw = static_cast<float>(dd);
+                                }
+                            }
+                            mraw = -8.f * draw;
+                        }
+                        df = fp16_to_f32(f32_to_fp16(draw));
+                        mf = fp16_to_f32(f32_to_fp16(mraw));
+                        if (q40_head) {                          // the codes against the bf16 d the core reads
+                            const uint16_t db = bf16_rne(df);
+                            uint32_t u = static_cast<uint32_t>(db) << 16;
+                            std::memcpy(&df, &u, 4);
+                            mf = -8.f * df;
+                        }
+                        const float inv = (q40_head ? df != 0.f : df > 0.f) ? 1.f / df : 0.f;
                         for (size_t i = 0; i < 32; ++i) {
                             const long q = std::lround((v[i] - mf) * inv);
                             codes[i] = static_cast<uint8_t>(std::clamp(q, 0L, 15L));
@@ -2726,6 +2784,11 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
             bounds(op, n, dst_bytes);
             std::memcpy(dst + op.dst, src, n);
         }
+    } else if (op.op == "put_f32") {
+        const std::vector<float> v = m.f32(with_layer(op.tensor, layer));
+        if (v.size() * 4 > op.cap) fail(op.tensor + " is " + std::to_string(v.size() * 4) + " B, its slot holds " + std::to_string(op.cap));
+        bounds(op, v.size() * 4, dst_bytes);
+        std::memcpy(dst + op.dst, v.data(), v.size() * 4);
     } else if (op.op == "lmhead_q8") {
         // 128-row supertile order. nk = K / 256 k-tiles, a band is 4 row quarters x nk k-tiles,
         // and the file holds chunk (rowblock32, ktile) at rowblock32 * nk + ktile:
@@ -3093,7 +3156,9 @@ void pack_consts(const Manifest& m, const LayerType& lt, const WeightFile& f, in
 
 void pack_lmhead(const Manifest& m, const WeightFile& f, uint8_t* out) {
     std::memset(out, 0, m.lmhead_pool_bytes);
-    for (const auto& op : m.lmhead_ops) apply_op(op, f, 0, out, m.lmhead_pool_bytes, m.chunk_bytes, m.real_vocab);
+    // A head on its own chunk law (Gemma 4 E-series: Q4_0-native layers, a q4_1 head requantized from Q6_K).
+    const size_t ch = m.lmhead_pack_chunk_bytes ? m.lmhead_pack_chunk_bytes : m.chunk_bytes;
+    for (const auto& op : m.lmhead_ops) apply_op(op, f, 0, out, m.lmhead_pool_bytes, ch, m.real_vocab);
 }
 
 // Which of (t, h, w) rotary pair i takes. transformers' apply_interleaved_mrope: every pair
@@ -3112,12 +3177,13 @@ static int mrope_axis(size_t i, const std::vector<int>& section, bool interleave
 void build_ptab_record(const Manifest& m, const RowGlobal& g, size_t row, const double pos[3],
                        const std::vector<int>& section, bool interleaved, uint8_t* r) {
     // RoPE over the first rotary_dim dims of a head, half-split pairs (i, i + rot/2), the recipe's theta:
-    // [i32 pos | i32 nf | cos f32[rot/2] @512 | sin f32[rot/2] right after] (attn.h reads [cos | sin] at +512)
+    // [i32 pos | i32 nf | cos f32[rot/2] @cs_off | sin f32[rot/2] right after] (attn.h ATTN_PTAB_CS_OFF, 512 by default)
     // the table's own pairs and record size (Gemma 4 has two tables of different widths);
     // a table that names neither is the layout's, which is every other family
     const size_t half = (g.rotary_dim ? g.rotary_dim : m.rotary_dim) / 2;
+    const size_t cs = static_cast<size_t>(g.cs_off);
     const size_t row_bytes = g.per_row ? g.per_row : m.ptab_row;
-    if (512 + 8 * half > row_bytes) fail("the rotary dim does not fit the position record");
+    if (cs + 8 * half > row_bytes) fail("the rotary dim does not fit the position record");
     std::memset(r, 0, row_bytes);
     uint64_t start, nf64;
     stream_patch::attn_window(row, g.window, &start, &nf64);
@@ -3131,8 +3197,8 @@ void build_ptab_record(const Manifest& m, const RowGlobal& g, size_t row, const 
     for (size_t i = 0; i < half; ++i) {
         double ang = pos[mrope_axis(i, section, interleaved)] * freq[i];
         float c = static_cast<float>(g.scale * std::cos(ang)), s = static_cast<float>(g.scale * std::sin(ang));
-        std::memcpy(r + 512 + 4 * i, &c, 4);
-        std::memcpy(r + 512 + 4 * half + 4 * i, &s, 4);
+        std::memcpy(r + cs + 4 * i, &c, 4);
+        std::memcpy(r + cs + 4 * half + 4 * i, &s, 4);
     }
 }
 
