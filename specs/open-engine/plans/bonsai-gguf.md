@@ -587,9 +587,85 @@ c18f2296...; this branch changes no engine code, so no new Phlegm build was need
   broadcast stream at 6 x 4 (about the old 19 ms a call), so each verify pass costs more than the tokens it accepts
   save. Bringing the two kv-slice streams and the 12 cores to `vux.py` is the follow-up. It needs the engine's
   per-position window patch (`attnposv`) to drive kv-slice fills, so it is an engine change too. Until then
-  speculation at long context should be off. (The CLI's `--spec-dflash2` prefills one token at a time, ~65 min at
+  speculation at long context should be off. (Superseded 2026-12-07: the 12-core verify below needed no engine
+patch change, and DFlash 2 stays on.) (The CLI's `--spec-dflash2` prefills one token at a time, ~65 min at
   32K, so the CLI cannot measure this.) Script: `scratchpad/d12/spec_long.{sh,py}`, results `sl-off.json` and
   `sl-dflash2.json`.
 
 Evidence: `/tmp/claude-1000/s/632198032703/scratchpad/d12/` (`p1*.log` to `p5.log`, `bdec-t-*.log`, `bdec-null12-32000.log`,
 `lg/` decode logits, `cmp.py`, `vcheck-*.log`, `v12_*.txt`, `export*.sh`).
+
+## 12-core verify 2026-12-07 (branch `bonsai-verify-12c`, kernel set `kernels-dec12v`)
+
+`kernels-dec12v` is the recommended Bonsai 2 / 2.5 kernel set: `kernels-dec12`'s decode image with the 12-core
+verify image (`~/models/Ternary-Bonsai-2-27B-NPU2/kernels-dec12v`).
+
+The verify image (`vux.py`) now uses decode's layout: 12 attention cores of 2 heads, with the window in whole
+kv-slice blocks. Before this change it used 6 cores of 4 heads on one broadcast stream, which made DFlash 2 0.78x
+plain decode at 32K. The verify rows stay bit-identical to decode.
+
+Design notes:
+- The verify image has one free shim fill (column 6), so the window cannot come in as decode's two slice streams.
+  It comes in as whole rows on one stream, broadcast to all 12 cores (depth `RB + 2` = 6, 24 KB of L1), and each
+  core reads only its own kv head. A memtile split cannot cut a row by slice: its parts must be contiguous, it takes
+  no input dims, and a forward plus a split puts one fifo in two links, which IRON refuses.
+- The per-query walk calls the same row kernel as decode (`attn_rowb_impl`): a whole-block call for the full blocks
+  and a masked call for the tail, so each query row does decode's arithmetic in decode's order. Each core keeps
+  only its own q heads (`ATTN_QLOCAL`). `attn.h` used to refuse `ATTN_QLOCAL` together with the G5 scorer; the G5
+  calls now index q by local head, and only `ATTN_TREE8` (which still indexes q by global head) is refused.
+- No engine patch change was needed. The engine fills the verify window once, padded to whole blocks
+  (`attnposv`, `rb_win = 4`), and that padding matches decode's kv-slice padding.
+- The output is gathered by two memtile joins (cores 0-5 at column 3, cores 6-11 at column 6).
+- Attention stack 0x1c00. At 0x1400 the compute path overflowed its stack and hung (ERT state 8 on the first layer
+  with work); the null-compute build passed, which pointed at the stack.
+- `VUX_ACORES=6` builds the old 6 x 4 layout as a fallback (built, not run). `VUX_ACORES` and `VUX_ASTACK` are in the
+  recipe's build key.
+- Program memory: the fullest `vax` core has 64 B free. Any change to the attention kernels must check this first.
+- `--verify-check` takes `--at-position`, so verify can be checked against decode deep in a window (the rows in
+  between are zeros). This is the only engine change (`cli.cpp`, `engine-changes.json` entry
+  `verify-check-at-position`).
+
+Verify pass, Bonsai 2, `open_qwen36_cli --verify-check 4 --at-position P` (4 rows a pass; ms per pass):
+
+| position | plain step (`kernels-dec12`) | verify, 6 x 4 (`kernels-dec12`) | verify, 12 x 2 (`kernels-dec12v`) |
+|---|---|---|---|
+| 2K | 152 | 284 | 273 |
+| 8K | 167 | 403 | 355 |
+| 32K | 227 | 882 | 677 |
+
+VERIFY CHECK PASS at all three positions, and on the chat prompt all 18 rows are identical to decode. A null-compute
+12-core build takes 407 ms at 32K, so verify is now limited by arithmetic: 4 query rows cost about 4x decode's
+attention. A kernel that scores several query rows in one pass over each K/V block is the next step.
+
+DFlash 2 against plain decode, `phlegm serve`, Bonsai 2, a copy task (twelve log lines copied out of a long prompt),
+128 greedy tokens, `kernels-dec12v`; text identical between the two modes at every depth:
+
+| prompt | off (ms a token) | DFlash 2 (ms a token) | speedup |
+|---|---|---|---|
+| 2K | 154.2 | 94.4 | 1.63x |
+| 8K | 169.7 | 118.3 | 1.43x |
+| 32K | 229.4 | 236.6 | 0.97x (was 0.78x) |
+
+DFlash 2 stays on at every depth (user decision, 2026-12-07): at 32K it is about even with plain decode (0.97x),
+and it wins clearly at 2K and 8K. A Phlegm cost guard that switched to plain decode where drafting measured slower
+was tried and dropped. Per-request timing showed the 32K loss is mostly the drafter's cold start (about 400 ms a
+token over the first ~13 tokens, while it takes in the prompt's tail). After that, drafting roughly breaks even. So
+any guard that judges from the first cycles pays the cold start and then gives up the break-even part: 0.90-0.92x
+at 32K against 0.97x unguarded. Short context kept its gain (1.65x at 2K, 1.39x at 8K) once the guard skipped the
+first drafting cycle after plain steps. The uncommitted guard is in the `phlegm-bonsai-guard` worktree (branch
+`bonsai-spec-guard`, `CostGuard` in `phlegm-core/src/speculative.rs`).
+
+Gates (`kernels-dec12v`; Phlegm from the guard worktree with this branch's engine, first guard version. The guard
+only chooses when to draft, so it changes speed, not output):
+- DFlash 2 parity, `phlegm run`, 128 greedy tokens: output byte-identical to speculation off on 2 prompts x 2
+  models (Bonsai 2 and 2.5). Wall times off -> DFlash 2: Bonsai 2 33.8 -> 25.9 s (code), 26.5 -> 25.3 s (chat);
+  Bonsai 2.5 34.1 -> 25.8 s and 26.2 -> 26.1 s. Files `g_{2,2.5}_p{1,2}_{off,dflash2}.txt`.
+- 32K recall, Bonsai 2.5, `phlegm serve --speculative auto`, `context_recall.py` seed 1: 32,224 prompt tokens,
+  all three keys exact, 192.6 s (`needlev-2.5-32256.json`).
+
+Next lever: verify is now limited by arithmetic (4 query rows cost about 4x decode's attention). A multi-query row
+kernel that scores all verify rows in one pass over each K/V block would cut the 32K verify pass toward the
+null-compute 407 ms. That would make DFlash 2 win at 32K too. The drafter's cold start at depth is the other cost.
+
+Evidence: `/tmp/claude-1000/s/632198032703/scratchpad/v12/` (`vc-*.log` verify passes, `sd-*.json` and
+`sd-serve-*.log` depth runs, `g_*.txt` parity, `needlev-*` recall, `phase1.log` to `phase3d.log`, `export*.sh`).

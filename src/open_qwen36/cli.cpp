@@ -1166,6 +1166,7 @@ int main(int argc, char** argv) {
             const size_t V = core.verify_rows();
             if (V < 2) { std::fprintf(stderr, "--verify-check: needs OFLM_OPEN_VERIFY=1 and a verify pass\n"); return 2; }
             const size_t P = a.ids.size(), nv = core.logits().size();
+            if (a.at_position > 0) core.seek(a.at_position);   // window size at depth; the rows in between are zeros
             for (size_t i = 0; i < P; ++i) core.step(a.ids[i], i + 1 == P);
             int t0 = argmax_bf16(core.logits(), nv);
             int fails = 0;

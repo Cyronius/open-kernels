@@ -1101,6 +1101,13 @@
       "files": {
         "src/open_qwen36/block_host.cpp": "fc77cce7d5cabb31abbd2468cc406c6e93e70974a290ecbb08fac1ca0968d132"
       }
+    },
+    {
+      "id": "verify-check-at-position",
+      "origin": "open-kernels: --verify-check honours --at-position, so verify rows are checked against decode at depth (Bonsai 12-core verify image, kernels-dec12v)",
+      "files": {
+        "src/open_qwen36/cli.cpp": "15fd3a1369a0e2a92d5293e943df721c3f767a75bb8827a1e3f4133830e79325"
+      }
     }
   ]
 }
