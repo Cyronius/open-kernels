@@ -455,7 +455,7 @@ on `open_kernels_q40bfp`; head 7.0 ms.
 Gates:
 - Greedy tokens against `open_kernels_q40bfp`: E2B identical at 27 (64 tokens), 2,098 (32) and 32,018 (48);
   E4B identical at 27 and 2,098 (32 each). E2B at 8,018 changes at the first token, where the old set's top
-  two logits are 0.108 apart (1109 against 236761, "." ). The new set picks the other one and continues
+  two logits are 0.108 apart (1109 against 236761, a full stop). The new set picks the other one and continues
   with the same text one token later.
 - Logits at the first step, 2K: cosine 0.997-0.9997 against the q4_1 head.
 - Perplexity at 8K (`--logit-stats`, 4,095 positions; the essay windows above):
