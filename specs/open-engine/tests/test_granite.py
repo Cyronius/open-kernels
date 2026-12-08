@@ -128,6 +128,13 @@ def test_the_3b_is_inside_every_validated_set():
     DR.recipe(ModelSpec.from_hf_config(HF_GRANITE_42_3B))
 
 
+def test_3b_attention_compile_flags():
+    spec = ModelSpec.from_hf_config(HF_GRANITE_42_3B)
+    flags = DR.attn_flags(DR.geometry(spec))
+    assert "-DATTN_NH=40" in flags
+    assert "-DATTN_ROT=64" in flags
+
+
 def test_3b_layout_and_manifest():
     spec = ModelSpec.from_hf_config(HF_GRANITE_42_3B)
     R = DR.recipe(spec)
@@ -200,10 +207,11 @@ def test_rope_is_the_plain_unscaled_table():
 def test_a_gguf_dirs_unfolded_config_derives_the_folded_spec(tmp_path):
     """OPEN-GGUF-GRANITE-FOLD: a GGUF model dir carries IBM's unfolded config.json; the engine folds at load."""
     import json
+    import struct
     from recipes.load import spec_from_model_dir
     raw = dict(HF_GRANITE_42_3B, attention_multiplier=0.015625)
     (tmp_path / "config.json").write_text(json.dumps(raw))
-    (tmp_path / "model.gguf").write_bytes(b"GGUF")
+    (tmp_path / "model.gguf").write_bytes(struct.pack("<4sIQQ", b"GGUF", 3, 0, 0))
     folded = ModelSpec.from_hf_config(HF_GRANITE_42_3B)
     assert spec_from_model_dir(tmp_path).spec_hash() == folded.spec_hash()
     (tmp_path / "model.gguf").unlink()

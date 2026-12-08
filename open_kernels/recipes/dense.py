@@ -662,43 +662,6 @@ def layout(spec: ModelSpec, max_ctx: int = 4096) -> DenseLayout:
     )
 
 
-def attn_flags(G: DenseGeometry, probe_env=()) -> list[str]:
-    """The compile-time macros attn.h is built with for this geometry.
-
-    One list, two callers: the layer design (designs/dense/dx.py) and the attention
-    gate (designs/attn/probe_dense.py) that validates a geometry without a model.
-    The gate has to build the SHIPPED kernel's configuration, so the flags live
-    here rather than in the design that happens to use them today -- a second copy
-    would drift, and a drifted gate validates a kernel nobody ships.
-
-    `probe_env` are the probe overrides (ATTN_NULL / ATTN_ABL / ...): they change
-    the compiled kernel, so they belong in the build key, not in a default.
-    """
-    flags = [f"-DATTN_NH={G.NH}", f"-DATTN_KVH={G.KVH}", f"-DATTN_HD={G.HD}", f"-DATTN_ROT={G.ROT}", "-DATTN_GATE=0",
-             f"-DATTN_QKNORM={1 if G.QKNORM else 0}", f"-DATTN_QKNORM_POST={1 if G.QKNORM_POST else 0}",
-             f"-DATTN_EPS={G.EPS:g}f", f"-DATTN_VEXP={G.VEXP}", f"-DATTN_NHL={G.NHL}"]
-    if G.RB > 1:                                           # attn.h defaults it to 1; adding the flag
-        flags.append(f"-DATTN_RB={G.RB}")                 # would change every other family's build line
-    if G.QKVB:                                            # same: only a family that has a bias sees the flag
-        flags.append("-DATTN_QKV_BIAS=1")
-    if G.ROPE_IL:                                         # same: interleaved RoPE pairs (the NORM archs)
-        flags.append("-DATTN_ROPE_IL=1")
-    if G.VNORM:                                           # Gemma 4 (OPEN-FAMILY-GEMMA4); same: only a family that has them sees these flags
-        flags.append("-DATTN_VNORM=1")
-    if G.SCALE:
-        flags.append(f"-DATTN_SCALE={G.SCALE!r}f")
-    if G.ROPE_PAIR:
-        flags.append(f"-DATTN_ROPE_PAIR={G.ROPE_PAIR}")
-    if G.QLOCAL:
-        flags.append("-DATTN_QLOCAL=1")
-    if G.PTAB_ELEMS > 1:                                 # the position record spans two elements
-        flags.append("-DATTN_PTAB_SPLIT=1")
-    for k, v in probe_env:
-        if k not in ("ATTN_RB", "ATTN_FAST"):             # RB is in the flags above via G.RB; FAST picks G itself.
-            flags.append(f"-D{k}={v}")                    # In the build key -- recipes/cache.py.
-    return flags
-
-
 def qkv_segments(G: DenseGeometry, L: DenseLayout, c: int, bb: int) -> list[tuple[int, int, int, int]]:
     """Main core c's q|k|v bands as (pool offset, bytes, act offset, bytes) runs in stream order; `bb` is
     one K = hidden band's bytes. Every kv width splits evenly over the cores, except Gemma 4 E2B's sliding
