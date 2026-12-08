@@ -506,7 +506,7 @@ def main() -> int:
     else:
         workers = max(1, min(a.jobs, len(names)))
         with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
-            futures = [ex.submit(_build_one, n, sets, spec_file, stage_root) for n in names]
+            futures = [ex.submit(_build_one, n, sets, spec_file, stage_root if stage_root.exists() else None) for n in names]
             for future in concurrent.futures.as_completed(futures):
                 n, bdir = future.result()
                 bdirs[n] = bdir

@@ -307,18 +307,22 @@ struct SynthTensor {
 };
 
 std::string write_gguf_tensors(const fs::path& dir, const std::string& file,
-                               const std::vector<SynthTensor>& ts) {
+                               const std::vector<SynthTensor>& ts, const std::string& arch = "qwen35moe",
+                               const std::vector<std::vector<uint8_t>>& extra_kv = {}) {
     std::vector<uint8_t> f;
     f.insert(f.end(), {'G', 'G', 'U', 'F'});
     put_u32(f, 3);
     put_u64(f, ts.size());
-    put_u64(f, 1);
-    put_kv_str(f, "general.architecture", "qwen35moe");
+    put_u64(f, 1 + extra_kv.size());
+    put_kv_str(f, "general.architecture", arch);
+    for (const auto& kv : extra_kv) f.insert(f.end(), kv.begin(), kv.end());
+    std::vector<size_t> off_at;
     for (const auto& t : ts) {
         put_str(f, t.name);
         put_u32(f, static_cast<uint32_t>(t.dims.size()));
         for (uint64_t d : t.dims) put_u64(f, d);
         put_u32(f, t.type);
+        off_at.push_back(f.size());
         put_u64(f, 0);                            // patched below
     }
     const auto align32 = [](size_t n) { return (n + 31) / 32 * 32; };
@@ -329,32 +333,7 @@ std::string write_gguf_tensors(const fs::path& dir, const std::string& file,
         offs.push_back(rel);
         rel = align32(rel + t.bytes.size());
     }
-    // walk the header to the offset field of each tensor info
-    size_t p = 4 + 4 + 8 + 8;
-    {
-        uint64_t ln;
-        uint32_t ty;
-        std::memcpy(&ln, f.data() + p, 8);
-        p += 8 + ln;
-        std::memcpy(&ty, f.data() + p, 4);
-        p += 4;
-        if (ty == 8) {
-            std::memcpy(&ln, f.data() + p, 8);
-            p += 8 + ln;
-        } else {
-            p += 4;
-        }
-    }
-    for (size_t i = 0; i < ts.size(); ++i) {
-        uint64_t ln;
-        uint32_t nd;
-        std::memcpy(&ln, f.data() + p, 8);
-        p += 8 + ln;
-        std::memcpy(&nd, f.data() + p, 4);
-        p += 4 + 8 * nd + 4;
-        std::memcpy(f.data() + p, &offs[i], 8);
-        p += 8;
-    }
+    for (size_t i = 0; i < ts.size(); ++i) std::memcpy(f.data() + off_at[i], &offs[i], 8);
     while (f.size() < data_off) f.push_back(0);
     for (size_t i = 0; i < ts.size(); ++i) {
         while (f.size() < data_off + offs[i]) f.push_back(0);
@@ -1287,6 +1266,131 @@ int main() {
             }
         }
         std::printf("ok    q35_q8 Q5_K against GGUF row decoding\n");
+    }
+
+    {
+        // Traces: OPEN-CONVERT-PRISM-TERNARY, OPEN-QUANT-T2
+        const unsigned rows = 64, cols = 512, groups = cols / 128;
+        std::vector<uint8_t> blocks(rows * groups * 34);
+        std::vector<uint8_t> codes(rows * cols);
+        std::vector<uint16_t> scales(rows * groups);
+        for (unsigned r = 0; r < rows; ++r)
+            for (unsigned g = 0; g < groups; ++g) {
+                uint8_t* b = blocks.data() + (r * groups + g) * 34;
+                const uint16_t h = f32_to_f16(0.25f * static_cast<float>(1 + rng() % 7));
+                scales[r * groups + g] = h;
+                std::memcpy(b, &h, 2);
+                for (unsigned w = 0; w < 8; ++w) {
+                    uint32_t word = 0;
+                    for (unsigned i = 0; i < 16; ++i) {
+                        const uint8_t c = static_cast<uint8_t>(rng() % 3);
+                        codes[r * cols + g * 128 + w * 16 + i] = c;
+                        word |= static_cast<uint32_t>(c) << (2 * i);
+                    }
+                    std::memcpy(b + 2 + 4 * w, &word, 4);
+                }
+            }
+        const std::string tensor = "blk.0.ffn_gate.weight";
+        GgufFile gguf(write_gguf_tensors(dir, "prism-pq2.gguf",
+                                        {{tensor, {cols, rows}, static_cast<uint32_t>(GgufFile::Type::PQ2_0), blocks}}));
+        PackOp op;
+        op.op = "q35_t2";
+        op.tensor = tensor;
+        op.nch = rows * cols / (32 * 256);
+        op.in_dim = cols;
+        op.chunk_bytes = 2176;
+        std::vector<uint8_t> pool(op.nch * 2176);
+        pools::apply(op, gguf, 0, pool.data(), pool.size(), 5120);
+        const size_t per_band = cols / 128;
+        for (size_t c = 0; c < op.nch; ++c) {
+            const uint8_t* t2 = pool.data() + c * 2176;
+            const size_t row0 = 64 * (c / per_band) + 32 * (c % 2), col0 = 256 * ((c % per_band) / 2);
+            for (unsigned r = 0; r < 32; ++r)
+                for (unsigned k = 0; k < 256; ++k) {
+                    uint16_t sb;
+                    std::memcpy(&sb, t2 + 2 * ((k / 128) * 32 + r), 2);
+                    const uint32_t sw = static_cast<uint32_t>(sb) << 16;
+                    float sf;
+                    std::memcpy(&sf, &sw, 4);
+                    const unsigned code = (t2[128 + (k >> 3) * 64 + (k & 7) * 8 + r % 8] >> (2 * (r / 8))) & 3u;
+                    const size_t sr = row0 + r, sc = col0 + k;
+                    const float want_s = fp16_to_f32(scales[sr * groups + sc / 128]);
+                    if (code != codes[sr * cols + sc] || std::fabs(sf - want_s) > want_s / 128) {
+                        std::printf("FAIL q35_t2 PQ2_0 at [%zu,%zu]: code %u want %u, scale %g want %g\n", sr, sc, code,
+                                    codes[sr * cols + sc], sf, want_s);
+                        return 1;
+                    }
+                }
+        }
+        std::printf("ok    q35_t2 PQ2_0 codes and scales into t2 chunks\n");
+    }
+
+    {
+        // Traces: OPEN-CONVERT-PRISM-TERNARY
+        const unsigned H = 1024, OG = 2048, FF = 3072;
+        std::vector<int32_t> sv;
+        for (unsigned i = 0; i < H + OG + FF; ++i) sv.push_back(rng() % 2 ? 1 : -1);
+        auto kv_u32 = [](const std::string& k, uint32_t v) { std::vector<uint8_t> b; put_kv_u32(b, k, v); return b; };
+        auto kv_arr = [](const std::string& k, uint32_t type, const std::vector<uint32_t>& v) {
+            std::vector<uint8_t> b;
+            put_str(b, k);
+            put_u32(b, 9);
+            put_u32(b, type);
+            put_u64(b, v.size());
+            for (uint32_t x : v) put_u32(b, x);
+            return b;
+        };
+        std::vector<uint32_t> raw(sv.begin(), sv.end());
+        std::vector<uint8_t> mode;
+        put_kv_str(mode, "prism.hadamard.sign_mode", "explicit");
+        const std::vector<std::vector<uint8_t>> kv{kv_u32("qwen35.embedding_length", H), kv_u32("qwen35.feed_forward_length", FF),
+                                                   kv_u32("prism.hadamard.block_size", 1024), mode,
+                                                   kv_arr("prism.hadamard.sign_widths", 4, {H, OG, FF}),
+                                                   kv_arr("prism.hadamard.sign_values", 5, raw)};
+        std::vector<uint8_t> emb(2 * (H / 128) * 34), gain(H * 4);
+        std::vector<float> code_row(H), gain_f(H);
+        for (unsigned r = 0; r < 2; ++r)
+            for (unsigned g = 0; g < H / 128; ++g) {
+                uint8_t* b = emb.data() + (r * (H / 128) + g) * 34;
+                const uint16_t h = f32_to_f16(0.5f);
+                std::memcpy(b, &h, 2);
+                for (unsigned w = 0; w < 8; ++w) {
+                    uint32_t word = 0;
+                    for (unsigned i = 0; i < 16; ++i) {
+                        const uint32_t c = rng() % 3;
+                        if (r == 1) code_row[g * 128 + w * 16 + i] = 0.5f * static_cast<float>(c) - 0.5f;
+                        word |= c << (2 * i);
+                    }
+                    std::memcpy(b + 2 + 4 * w, &word, 4);
+                }
+            }
+        for (unsigned i = 0; i < H; ++i) {
+            gain_f[i] = 0.25f + static_cast<float>(i % 7) / 8.f;
+            std::memcpy(gain.data() + 4 * i, &gain_f[i], 4);
+        }
+        GgufFile gguf(write_gguf_tensors(dir, "prism-folds.gguf",
+                                        {{"token_embd.weight", {H, 2}, static_cast<uint32_t>(GgufFile::Type::PQ2_0), emb},
+                                         {"blk.0.attn_norm.weight", {H}, 0, gain}},
+                                        "qwen35", kv));
+        if (!gguf.prism_setup()) {
+            std::printf("FAIL prism_setup did not find the PrismML metadata\n");
+            return 1;
+        }
+        std::vector<float> e(H), n(H);
+        gguf.embed_row("token_embd.weight", 1, H, e.data());
+        gguf.embed_row("blk.0.attn_norm.weight", 0, H, n.data());
+        for (unsigned i = 0; i < H; ++i) {
+            double want = 0;
+            for (unsigned j = 0; j < H; ++j)
+                want += (__builtin_popcount(i & j) % 2 ? -1.0 : 1.0) * code_row[j];
+            want *= sv[i] / 32.0;
+            if (std::fabs(e[i] - want) > 1e-4 || n[i] != gain_f[i] * static_cast<float>(sv[i])) {
+                std::printf("FAIL prism folds at %u: embedding %g want %g, norm %g want %g\n", i, e[i], want, n[i],
+                            gain_f[i] * static_cast<float>(sv[i]));
+                return 1;
+            }
+        }
+        std::printf("ok    PrismML sign folds and the un-rotated embedding\n");
     }
 
     {

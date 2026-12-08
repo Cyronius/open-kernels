@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 
 from . import gguf as GGUF
 from .catalogue import LIMITS, OpRangeError, check_buffer_args, require
-from .attnknobs import knobs as attn_knobs, probe_env as _attn_probe_env, qwen35_ax_kvslice
+from .attnknobs import knobs as attn_knobs, probe_env as _attn_probe_env, qwen35_ax_kvslice, qwen35_dux_kvslice, dux_acores
 from .spec import FULL, LINEAR, QUANT_FORMATS, ModelSpec
 
 
@@ -872,7 +872,8 @@ def _common_dense(spec: ModelSpec) -> Common:
 def ffn_geometry(spec: ModelSpec) -> Ffn:
     n = LIMITS["n_cols"]
     hid, ff = spec.hidden, spec.intermediate
-    fp32 = bool(down_split(spec)) and norm_split(spec)
+    # dux.py's t2 main core reads xn, og and xm in one element count, so t2 keeps the bf16 xm (OFLM #161)
+    fp32 = bool(down_split(spec)) and norm_split(spec) and spec.quant != "t2"
     return Ffn(
         FF=ff, UP_PC=ff // BAND_ROWS // n, DOWN_PC=hid // BAND_ROWS // n,
         MS_U=0, MS_G=BAND_ROWS, MS_FLOATS=FFN_MS_FLOATS,
@@ -1200,7 +1201,7 @@ def attn(spec: ModelSpec) -> Attn | None:
     qw, kvw, hd = spec.attn_q_width, spec.attn_kv_width, spec.head_dim
     e_a = kvw * 2                                 # one cache-row half, attn.h's fifo element
     hpe, hpo = e_a // (hd * 4), e_a // (hd * 2)   # f32 heads per q/k/v/gate element; bf16 heads per og element
-    A = attn_knobs(spec, spec.num_heads, hpo)
+    A = dux_acores(spec, attn_knobs(spec, spec.num_heads, hpo))
     paired = paired_attention(spec)
     if paired:
         if not A.VEXP or A.RB != 1 or A.BLOCK or A.NHL != 4:
@@ -1218,7 +1219,7 @@ def attn(spec: ModelSpec) -> Attn | None:
         XN_F32=attention_entry_fp32(spec),
         XN_ELEMS=roundup(spec.hidden * (4 if attention_entry_fp32(spec) else 2), ELEM) // ELEM,
         VEXP=A.VEXP, MLS=A.MLS, ACORES=A.ACORES, NHL=A.NHL, RB=A.RB, BLOCK=A.BLOCK,
-        KVSLICE=qwen35_ax_kvslice(spec, A, paired),
+        KVSLICE=qwen35_ax_kvslice(spec, A, paired) or qwen35_dux_kvslice(spec, A, paired),
     )
 
 

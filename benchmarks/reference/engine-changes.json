@@ -1206,6 +1206,88 @@
         "src/open_qwen36/manifest.hpp": "f52eaa5212d519a986681cb1572da4f1d9028e6f6124e146733717bc888be2c2",
         "src/open_qwen36/manifest_test.cpp": "50360aeeef1c872bd235a90ebf8c5cc227dc5384b1f944b736b3c4464eae7941"
       }
+    },
+    {
+      "id": "bonsai-prism-gguf",
+      "origin": "open-kernels: Ternary Bonsai 2 / 2.5 load PrismML's PQ2_0 GGUF directly (q4nx retired): PQ2_0 decode and prism.hadamard sign folds in GgufFile, the q35_t2 pack op (OFLM #161's t2 chunk), rb_win on attnpos kernels, t2_perm accepted in the manifest",
+      "files": {
+        "src/gguf/gguf_file.cpp": "c9c4ef281b3e001ef5cd7d87823bc697aeb01cf780a23c9ebd98169dd68b861b",
+        "src/gguf/gguf_file.hpp": "c29d55aa794ee621237bc86cde970c4993f170d3dddca90c3185052fb8d40bd2",
+        "src/open_qwen36/pools.cpp": "0cd3f91f759c9dd919d3e9c95cb23ba1ebc51a4e8492b63befe9dca657f4c874",
+        "src/open_qwen36/manifest.cpp": "0b4c8167b7fe715aad6e2306a7a605fc762767639e9dfce62b3caee6c9d8c05c",
+        "src/open_qwen36/manifest.hpp": "dc209231fbc651cb9e1f161a64efdddb765b5093dc310e932857a667b34a50e1",
+        "src/open_qwen36/core.cpp": "1ff887aa998622ba55771167ec48fbedf2436a0a80914f59b96690a6ad2c7aea",
+        "src/open_qwen36/gguf_pack_test.cpp": "1d226eaeb94c085e82808d7087b75c0af58a9cb63cb61878e28a7669d22dd4ca"
+      }
+    },
+    {
+      "id": "bonsai-dflash2-drafter",
+      "origin": "open-kernels: the DFlash 2 block-diffusion drafter (OPEN-DRAFT-DFLASH2) and decode taps on the target's device, ported from OFLM #201/#203; reads PrismML's un-rotated embedding",
+      "files": {
+        "src/open_qwen36/dflash2.cpp": "c318148cb13ae850fc052f88bb0c4457903654a5d91a7f0965ff4adceb76964b",
+        "src/open_qwen36/dflash2.hpp": "cd023bd57e8cd4a3598c8af108b8c5c0aee83a614a518bd35f945a1430a539fa",
+        "src/open_qwen36/dflash2_host.cpp": "6349affd221e5d8729520bc2e90f223d547438a1e3498ad74698a3847c2a9df8",
+        "src/open_qwen36/dflash2_host.hpp": "ec83f4a063e43070ae038363bfaf32ee7ada415fc1cd86dc8452a6baa9626602",
+        "src/open_qwen36/dflash2_pack.cpp": "83289708edb0e428d3e6195135196c599ca8617fbb4516ae2127ac259630357c",
+        "src/open_qwen36/dflash2_pack.hpp": "57126e4a26c1d49af7f9382658b2afa519dc5f5c047bf56cf861562b404ae90e",
+        "src/open_qwen36/dflash2_pack_test.cpp": "1b422f196dbb10202dcd952b3014a3a156344132b0aaaa47bdb26976231b10b7",
+        "src/open_qwen36/dflash2_test.cpp": "52a512f1351cf4db1a18bd9ae1f4825036624a251752270da4a3e16d22b94d4e",
+        "src/open_qwen36/tap_ring.hpp": "2660bd475757d965f3bc694b7a255b512c08b30c5852c79d0100ba3c1f414b17",
+        "src/open_qwen36/taps_test.cpp": "66c15f70d987ea12b3d69ddd8c6b88aad3262bff5240658b33e0494a2772e381",
+        "src/open_qwen36/CMakeLists.txt": "2e644b060b2853c8f9ff2ad9fc206ecc1128507f1487972d53d4c5594c7610f9"
+      }
+    },
+    {
+      "id": "bonsai-verify-image",
+      "origin": "open-kernels: the verify image's top-level manifest block (OPEN-DECODE-SPECULATIVE-VERIFY, vux.py) runs as each layer type's verify pass: slot-strided state ring, attnposv patches, widened act; --verify-check at any width; --spec-lookup-verify",
+      "files": {
+        "src/open_qwen36/manifest.cpp": "952029b8d5c0a59158eef901549b40c169e4c6de39c51f54224635260ad4d9f3",
+        "src/open_qwen36/manifest.hpp": "bc763eb687c093437992531aa04e1102403f1eff7a98fea9d686ed1220e82320",
+        "src/open_qwen36/core.cpp": "7c75b0a2610bbb2a022017ba3638cf232a6c1f17ab4fe70193886198f72ce92c",
+        "src/open_qwen36/core.hpp": "d5ca86fdd0454f3e178bda67aaf1bb2a9c70200bb8bf384ccce85435ddefb98f",
+        "src/open_qwen36/cli.cpp": "3c6453ab8ca0a1fa5516fbb34243fbdd2f4f28ca93ca5a85072fdf46b01f5f47",
+        "src/open_qwen36/manifest_test.cpp": "32e09f4706ced5436e09714ed403e69bd538347ba6a82bb75fc183582c3fcf97"
+      }
+    },
+    {
+      "id": "bonsai-t2-block",
+      "origin": "open-kernels: Ternary Bonsai's t2 block prefill route (OPEN-GEMM-T2) on the GGUF view: feat/qwen35-27b #161's Hadamard / bfp16 activation tiles and split_rows in block_host, gemm_run's rotated x and token-major y, stage-major too (gemm_phase tiles x rotated and reads token rows)",
+      "files": {
+        "src/open_qwen36/block_host.cpp": "77bc5f90897a2d3a8af4b431a6449c3ef5a47899476b0e96940796740262e055",
+        "src/open_qwen36/block_host.hpp": "8d455317c8cc078e3c701e97ac160d7a3f83662c0e04a9a8299945cbcddbaacb",
+        "src/open_qwen36/block_host_test.cpp": "43fc3a2604b62f2591da89786df7622ae8c1c06d73e89b9c2f210aefdc2b74ec",
+        "src/open_qwen36/core.cpp": "af4c3c4bf1a63cd10120973ad7f5d7d402ab0403f73721e5aa4fba6b955ce965",
+        "src/open_qwen36/core.hpp": "401e00c8fea4f99389979a9bfdc34c90ad245eda4bf1924b1576fb1f85558fed",
+        "src/open_qwen36/manifest.cpp": "f4c2342f0f7b3d317f90cba2b704053221a4715f85e25441841bb3a3e94f8471",
+        "src/open_qwen36/manifest.hpp": "ad707261b2c882bb52a5a416536835a83f78c512ea83591851e156ed9b962d3c"
+      }
+    },
+    {
+      "id": "t2-ab-rows",
+      "origin": "open-kernels: OPEN-GEMM-T2-AB, the linear layer's alpha / beta projections as 8 ternary planes in the t2 qkv|z block GEMM (pools q35_t2ab, gemm_block ab_planes / ab_lanes, deltanet_block sums the planes instead of its Wa / Wb products)",
+      "files": {
+        "src/open_qwen36/block_host.cpp": "b0d22504c0266f2f5a74146ec2870f720477173ad91c3bb93accac701c79c865",
+        "src/open_qwen36/block_host.hpp": "2af860f8f7d42df9c36962f4652c1d9d052d70f2f3b9dc3e369ad0d3e93c01c3",
+        "src/open_qwen36/block_host_test.cpp": "4c75aa1bb238f51bb862ca29b8fad9e940cb6722b8688d4e3620c8cac9ab714e",
+        "src/open_qwen36/core.cpp": "ffa1cfc49343da1783f28f7dbef368dc8ef7941241def3c038b633ad49456a27",
+        "src/open_qwen36/manifest.cpp": "97a8c23ecef8f6d81431ecc88ced746348d56bd9cd494efea560c164e680842b",
+        "src/open_qwen36/manifest.hpp": "70e60e3695280c1751b8a638349bf8bba25c4128a7bb84e67d1a9d8d5f0714e1",
+        "src/open_qwen36/pools.cpp": "8413a06445c1bb1a88b65ec29f45ed1c163a49afe2eaec1150f1e7d6baa411c7"
+      }
+    },
+    {
+      "id": "dn-chunk-probe",
+      "origin": "open-kernels: OPEN_DN_CHUNK_PROBE, a probe-only chunked (WY / UT) delta rule with bf16-rounded operands in deltanet_block, to gate an NPU port's arithmetic on the real model; off unless the variable is set",
+      "files": {
+        "src/open_qwen36/block_host.cpp": "fc77cce7d5cabb31abbd2468cc406c6e93e70974a290ecbb08fac1ca0968d132"
+      }
+    },
+    {
+      "id": "verify-check-at-position",
+      "origin": "open-kernels: --verify-check honours --at-position, so verify rows are checked against decode at depth (Bonsai 12-core verify image, kernels-dec12v)",
+      "files": {
+        "src/open_qwen36/cli.cpp": "15fd3a1369a0e2a92d5293e943df721c3f767a75bb8827a1e3f4133830e79325"
+      }
     }
   ]
 }

@@ -67,3 +67,31 @@ def test_verify_off_and_unsupported(monkeypatch):
     monkeypatch.delenv("OPEN_LAYER_VERIFY")
     # no rotated ternary head in the layers' chunk law: no in-layer tail, so no verify image
     assert "verify" not in manifest(_bonsai(lm_head=None), key="k")
+
+
+# Traces: OPEN-GEMM-T2
+def test_bonsai_t2_flash_view_carries_attn_fa256_to_native_context(monkeypatch):
+    monkeypatch.delenv("QWEN35_PRISM_BLOCK", raising=False)
+    monkeypatch.setenv("QWEN35_GGUF_FLASH", "1")
+    monkeypatch.setenv("QWEN35_GGUF_FLASH_MAX_CTX", "262144")
+    m = manifest(_bonsai(), key="k", max_ctx=262144)
+    gb = m["gguf"]["layer_types"]["full_attention"]["gemm_block"]
+    assert gb["attn_block"]["l_max"] == 4096 and gb["attn_fa"]["l_max"] == 262144
+    assert gb["x_bfp"] and gb["weights"]
+    env = m["builds"]["fa262144"]["env"]
+    assert (env["AF_HEADS"], env["AF_KV_HEADS"], env["AF_MAX_ROWS"]) == ("24", "4", "262144")
+    monkeypatch.setenv("QWEN35_PRISM_BLOCK", "0")
+    m = manifest(_bonsai(), key="k", max_ctx=262144)
+    assert "gemm_block" not in m["gguf"]["layer_types"]["full_attention"]
+
+
+# Traces: OPEN-ATTN-KVSLICE
+def test_bonsai_t2_decode_ax_streams_two_window_slices(monkeypatch):
+    monkeypatch.delenv("DUX_KVSLICE", raising=False)
+    m = manifest(_bonsai(), key="k")
+    assert m["kernels"]["ax"]["kvslice"] == 4 and "rb_win" not in m["kernels"]["ax"]
+    # the verify image keeps the broadcast window in whole blocks
+    assert m["kernels"]["vax"]["rb_win"] == 4 and "kvslice" not in m["kernels"]["vax"]
+    monkeypatch.setenv("DUX_KVSLICE", "0")
+    off = manifest(_bonsai(), key="k")
+    assert off["kernels"]["ax"]["rb_win"] == 4 and "kvslice" not in off["kernels"]["ax"]

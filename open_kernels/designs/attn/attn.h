@@ -413,10 +413,9 @@ static inline unsigned attn_kvb(int h0) {
 #if ATTN_G5 && !(ATTN_KVS && ATTN_NHL <= 5 && ATTN_NHL <= ATTN_NH / ATTN_KVH && ATTN_EXP32 && !ATTN_TREE8)
 #error "attn.h ATTN_G5: up to 5 heads a core, all on one kv head of a KVSLICE window, with ATTN_EXP32 and without ATTN_TREE8"
 #endif
-// phlegm: the ATTN_TREE8 and ATTN_G5 block scorers postdate ATTN_QLOCAL's upstream base and
-// still index q by global head; refused together until one of them needs local q heads.
-#if ATTN_QLOCAL && (ATTN_TREE8 || ATTN_G5)
-#error "attn.h ATTN_QLOCAL: the ATTN_TREE8 and ATTN_G5 scorers index q by global head"
+// phlegm: the ATTN_TREE8 block scorer postdates ATTN_QLOCAL's upstream base and still indexes q by global head
+#if ATTN_QLOCAL && ATTN_TREE8
+#error "attn.h ATTN_QLOCAL: the ATTN_TREE8 scorer indexes q by global head"
 #endif
 // The head offset is a kernel ARGUMENT only when attention is actually split.
 // Leaving an unused one in the signature is not free: it perturbs codegen, and
@@ -1478,9 +1477,9 @@ __attribute__((noinline)) inline void attn_rowb_impl(const bfloat16 *const *__re
 #elif ATTN_G5
 #if ATTN_G5_MMUL
   // the token's first block: m is still attn_init's -1e30 (compared as bits: scalar float is a software call here)
-  if (reinterpret_cast<const int32_t *>(ml)[0] == static_cast<int32_t>(0xF149F2CAu)) attn_g5_qt(qs + (unsigned)h0 * kHD);
+  if (reinterpret_cast<const int32_t *>(ml)[0] == static_cast<int32_t>(0xF149F2CAu)) attn_g5_qt(qs + ATTN_QH((unsigned)h0, 0u) * kHD);
 #endif
-  attn_g5_score(Kb, qs + (unsigned)h0 * kHD, attn_kvh((unsigned)h0) - attn_kvb(h0), sv);
+  attn_g5_score(Kb, qs + ATTN_QH((unsigned)h0, 0u) * kHD, attn_kvh((unsigned)h0) - attn_kvb(h0), sv);
 #else
 #if ATTN_NHL < 8
   // the padding lanes [kNHL, kNL) of every row: -1e30 never wins a max and exponentiates to 0

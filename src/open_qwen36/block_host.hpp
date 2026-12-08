@@ -37,7 +37,19 @@ struct TransposePart {
 void transpose_parts(const float* y, size_t T, const TransposePart* parts, size_t n_parts);
 /// x [T, K] fp32 -> the GEMM's tiled bf16 activation layout ([K, T] "k,n" order, 64 x 32
 /// tiles of 8 x 8 MAC sub-tiles, gemm_q4_prefill.py); out holds K * T bf16 bits.
-void tile_x(const float* x, size_t T, size_t K, uint16_t* out);
+void tile_x(const float* x, size_t T, size_t K, uint16_t* out, size_t tk = 64);
+/// The same ranges out of a token-major y [T, N] (a GQP_YT GEMM, OPEN-GEMM-T2): row copies.
+void split_rows(const float* y, size_t T, size_t N, const TransposePart* parts, size_t n_parts);
+/// OPEN-HADAMARD: each `block`-wide run of each row of x [T, K] becomes H(signs * run) / sqrt(block) in place.
+void hadamard_rows(float* x, size_t T, size_t K, size_t block, const float* signs);
+/// hadamard_rows on a copy of x then tile_x, bit-identical, without the copy.
+void hadamard_tile_x(const float* x, size_t T, size_t K, size_t block, const float* signs, uint16_t* out,
+                     size_t tk = 64);
+/// hadamard_tile_x of h = silu(g) * u, u = ug[t * ld + j], g = ug[t * ld + ff + j].
+void hadamard_tile_swiglu(const float* ug, size_t T, size_t ff, size_t ld, size_t block, uint16_t* out, size_t tk);
+/// The two above as the GQP_XBFP GEMM's bfp16ebs8 activation tiles (128-k x 32-token, 4608 B each).
+void hadamard_tile_x_bfp(const float* x, size_t T, size_t K, size_t block, const float* signs, uint8_t* out);
+void hadamard_tile_swiglu_bfp(const float* ug, size_t T, size_t ff, size_t ld, size_t block, uint8_t* out);
 /// The gated FFN in two halves, so the first can run while the up projection does:
 /// act[i] = silu(gate[i]) or gelu_tanh(gate[i]) in fp64, over n elements in any layout ...
 void act_fp64(const float* gate, size_t n, bool gelu_tanh, double* act);
@@ -93,6 +105,10 @@ struct DeltaGeom {
     size_t lanes = 0;       ///< columns of the packed alpha / beta projection (the value heads, padded)
     size_t s_rows = 0;      ///< rows of one head's S in the state buffer (head_dim real, the rest zero)
     double eps = 1e-6;      ///< the gated norm's eps
+    /// OPEN-GEMM-T2-AB: alpha / beta logits from the GEMM, token t's at ab + t * ab_ld as ab_planes
+    /// planes of [ab_lanes alpha | ab_lanes beta] that sum to them; null = the host's own Wa / Wb products
+    const float* ab = nullptr;
+    size_t ab_ld = 0, ab_planes = 0, ab_lanes = 0;
 };
 
 /// What one verify block's DeltaNet produced per token, enough to put the layer's state back

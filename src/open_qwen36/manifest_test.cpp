@@ -1112,6 +1112,50 @@ int main(int argc, char** argv) {
                      [](json& e) { e["verify_narrow_tails"]["two"] = e["verify_narrow_tails"]["2"]; });
     }
 
+    // OPEN-DECODE-SPECULATIVE-VERIFY: the verify image's top-level block becomes each layer type's verify pass
+    {
+        json j;
+        std::ifstream(argv[1]) >> j;
+        j.erase("verify_tail");
+        for (auto& [n, lt] : j["layer_types"].items()) lt.erase("verify");
+        const uint64_t lin = j["layer_types"]["linear_attention"]["buffers"]["state"]["bytes"].get<uint64_t>();
+        const uint64_t slot = (lin + 4095) / 4096 * 4096;
+        j["contexts"]["verify"] = "vlx/final.xclbin";
+        j["kernels"]["vlx"] = {{"context", "verify"}, {"insts", "vlx/insts.bin"}, {"patch", "stateslot"}};
+        j["kernels"]["vax"] = {{"context", "verify"}, {"insts", "vax/insts.bin"}, {"patch", "attnposv"}, {"rb_win", 4}};
+        j["kernels"]["vax2"] = {{"context", "verify"}, {"insts", "vax2/insts.bin"}, {"patch", "attnposv"}, {"nq", 2}};
+        j["kernels"]["vlm"] = {{"context", "verify"}, {"insts", "vlm/insts.bin"}};
+        j["globals"]["vxres"] = 4 * 2048 * 4;
+        j["globals"]["vlogits"] = 4 * 1024 * 4;
+        const json va = {"pool", "vxres", "consts", "state", "act", "ptab"};
+        j["verify"] = {{"width", 4}, {"slot_bytes", slot}, {"act_bytes", 1000}, {"xres", "vxres"}, {"logits", "vlogits"},
+                       {"programs", {{"linear_attention", {{{"op", "run"}, {"kernel", "vlx"}, {"args", va}}}},
+                                     {"full_attention", {{{"op", "run"}, {"kernel", "vax"}, {"args", va}}}}}},
+                       {"tail", {{{"op", "run"}, {"kernel", "vlm"}, {"args", {"vxres", "vlogits"}}}}}};
+        try {
+            const Manifest v = Manifest::parse(j, "verify image");
+            const auto& lv = v.layer_types.at("linear_attention").verify;
+            const auto& fv = v.layer_types.at("full_attention").verify;
+            check(lv.rows == 4 && lv.state_slots == 5 && lv.slot_bytes == slot && lv.shared_act && lv.act_bytes == 4000,
+                  "verify image: a linear layer gets width rows, width + 1 slots at slot_bytes, a widened act");
+            check(fv.rows == 4 && fv.state_slots == 0 && fv.slot_bytes == 0 && fv.program.front().kernel == "vax",
+                  "verify image: an attention layer gets its own program and no slots");
+            check(v.verify_tail.size() == 1 && v.verify_tail[0].kernel == "vlm", "verify image: the tail is the verify tail");
+            check(v.kernels.at("vax2").nq == 2 && v.kernels.at("vax").nq == 0, "verify image: attnposv nq is read");
+        } catch (const std::exception& e) {
+            check(false, std::string("verify image: ") + e.what());
+        }
+        refused_json(j, "slot_bytes is smaller", "verify image: slots narrower than the state are refused",
+                     [&](json& e) { e["verify"]["slot_bytes"] = lin - 1; });
+        refused_json(j, "full_attention", "verify image: a layer type without a verify program is refused",
+                     [](json& e) { e["verify"]["programs"].erase("full_attention"); });
+        refused_json(j, "already has a verify pass", "verify image: a second verify pass for a layer type is refused",
+                     [](json& e) {
+                         e["layer_types"]["linear_attention"]["verify"] = {
+                             {"rows", 2}, {"act", 8}, {"state_slots", 3}, {"program", json::array()}};
+                     });
+    }
+
     std::printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }

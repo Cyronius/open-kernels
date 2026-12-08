@@ -1157,7 +1157,8 @@ of 16384 B. Decode step minimum 155.8 -> 154.4 ms (same-window A/B, 3 rounds). H
 ### OPEN-QUANT-T2: ternary projections stream as 2-bit codes
 **Applies to:** openflowlm-next (`open_kernels/designs/gemv_q4/gemv_t2.h`, `recipes/qwen36moe.py`,
 `recipes/qwen35.py`, `recipes/catalogue.py`, `designs/layer_x/xcommon.py`, `gen_kernels.py`,
-`src/open_qwen36/pools.cpp`, `manifest.cpp`, `open_kernels/t2_pack.py`)
+`src/open_qwen36/pools.cpp`, `manifest.cpp`, `open_kernels/t2_pack.py`; open-kernels `src/open_qwen36/pools.cpp` `q35_t2` / `t2_chunk`,
+`manifest.cpp` `rb_win`)
 **Verification:** test (recipe geometry, pack plan, packing against PrismML's decode) and manual
 (the kernel and the whole model on the NPU)
 **Tests:** `tests/test_ternary_hadamard.py`, `src/open_qwen36/pools_test.cpp` (`t2_stride_tests`, `t2_head_tests`)
@@ -1293,6 +1294,9 @@ same toolchain, have byte-identical insts.bin and xclbins that differ only in th
   GQP_XBFP=1, GQP_IDQ=1` and `_t2kyxi` build directories, its `gemm_block`s carry `y_tn: true`, `x_tile_k: 128`
   and `x_bfp: true`, and its `gemm_x_k{K}` globals hold K x T x 9 / 8 bytes. A q4_1 spec's GEMM
   builds carry exactly `GQP_N, GQP_K, GQP_T`, with no `y_tn` and the default 64-k tiles.
+- With `QWEN35_GGUF_FLASH=1` (and `QWEN35_GGUF_FLASH_MAX_CTX`), a PrismML t2 set's GGUF view also carries
+  `attn_fa` (`attn_fa256`, every tier to the max) next to `attn_block`, so a window past 4,096 rows stays
+  on the NPU; `QWEN35_PRISM_BLOCK=0` still drops the route (`tests/test_verify_image.py`).
 - A t2 route's GEMM weights are `from: pack` runs of `t2_perm` ops at their `chunk_bytes` stride
   (the engine accepts `t2_perm` in a packed weight, one op kind per weight, and sizes it by that
   stride).
@@ -1343,15 +1347,34 @@ same toolchain, have byte-identical insts.bin and xclbins that differ only in th
   tokens, the GEMM stage 3.78-3.86 -> 3.39-3.44 s, the host's transform-and-tile stage 434-440 ->
   493-503 ms; decode unchanged at 177 ms/token.
 
-### OPEN-CONVERT-PRISM-TERNARY: q4nx-build converts PrismML's ternary GGUF
-**Applies to:** openflowlm-next (`utilities/q4nx-build/q4nx/prism.py`, `models/qwen35.py`,
-`safetensors_stream.py`)
-**Verification:** test (the head's bands and the output_norm fold) and manual (the converter's
-validation against the GGUF reference)
-**Tests:** `tests/test_ternary_hadamard.py`
+### OPEN-CONVERT-PRISM-TERNARY: the engine reads PrismML's ternary GGUF
+**Applies to:** open-kernels (`src/gguf/gguf_file.cpp` `prism_setup` / `embed_row`, `src/open_qwen36/pools.cpp`
+`q35_t2`, `open_kernels/recipes/load.py` `prism_gguf_config`, `recipes/qwen35.py` `gguf_view`); historically
+openflowlm-next (`utilities/q4nx-build/q4nx/prism.py`, `models/qwen35.py`, `safetensors_stream.py`)
+**Verification:** test (PQ2_0 to t2 chunks, the sign folds and the un-rotated embedding) and manual (greedy
+tokens against PrismML llama.cpp on the same GGUF)
+**Tests:** `src/open_qwen36/gguf_pack_test.cpp` (`q35_t2 PQ2_0 ...`, `PrismML sign folds ...`); historically
+`tests/test_ternary_hadamard.py` in openflowlm-next
 
-q4nx-build shall read a `qwen35` GGUF carrying `prism.hadamard.*` metadata and PQ2_0 (type 142)
-tensors, and write an exact-ternary q4_1 container:
+**Since 2026-12-06 q4nx is retired for this family.** A model directory holding PrismML's `model.gguf`
+(`qwen35`, `prism.hadamard.*`, PQ2_0 projections) and no `model.q4nx` loads the GGUF directly:
+- The recipe reads the GGUF header (`prism_gguf_config`) and derives `prism_hadamard` itself: the
+  attention-output-width signs become `og_signs`, `lm_head` is `"rotated"`, the embedding `"unrotated"`.
+- `GgufFile::prism_setup()` applies the rules below at read time: the hidden signs scale
+  `attn_norm` / `post_attention_norm` / `output_norm` and alpha / beta's columns, the ffn signs flip
+  `ffn_up`'s rows (code to 2 - code), and the PQ2_0 embedding row comes back as s_hidden * H(row) / 32
+  per 1024 block.
+- The GGUF view packs every projection and the head with `q35_t2`: the exact q4_1 chunk of the codes
+  (`q = code`, `d = s`, `m = -s`), then its 2176 B t2 chunk (OPEN-QUANT-T2). A non-ternary chunk is refused.
+- `ssm_out`'s columns keep their grouped value-head order (`gdn_v_grouped`).
+- The view keeps the t2 block route (OPEN-GEMM-T2): each GEMM weight is a `pack` buffer of `q35_t2` ops, and
+  `Core::gemm_run` takes the Hadamard transform and the signs from `GgufFile` (`prism_block`,
+  `prism_og_signs`). `QWEN35_PRISM_BLOCK=0` at export drops `gemm_block` (step prefill only). In this repo
+  the host copies the token-major y's parts out (`host::split_rows`) instead of reading them at y's row
+  stride, and a linear layer's state buffer may run past S (the t2 DeltaNet's DMA tail).
+
+The rules, as the retired q4nx-build wrote them into its container (a `qwen35` GGUF carrying
+`prism.hadamard.*` metadata and PQ2_0 (type 142) tensors into an exact-ternary q4_1 container):
 - **Projections:** each one is written as q4_1 with `q = code`, `d = s`, `m = -s` (ssm_out
   included, at q4_1 rather than q8).
 - **Sign folds:** the 5120-wide signs fold into `attn_norm` / `post_attention_norm` / `output_norm`
@@ -8468,9 +8491,9 @@ projection, in one visit to the attention context per layer instead of two
 context changes per block. DeltaNet still runs block by block in position order,
 and each block's attention window is explicit, so every block's arithmetic is
 unchanged and the output is **byte-identical** to the block-at-a-time
-layer-major order. `OFLM_OPEN_STAGE_MAJOR=0` keeps that order, for the A/B. A rotated-basis
-(OPEN-HADAMARD) or token-major (OPEN-GEMM-T2) route never runs stage-major: `gemm_phase` tiles x
-plainly and reads y N-major, and those routes' transforms live in `gemm_run`.
+layer-major order. `OFLM_OPEN_STAGE_MAJOR=0` keeps that order, for the A/B. In this repo a rotated-basis
+(OPEN-HADAMARD) or token-major (OPEN-GEMM-T2) route runs stage-major too: `gemm_phase` tiles x as `gemm_run`
+does and hands its stages token rows (`y_rows_`).
 
 **Acceptance criteria (unit):**
 - The 35B emission as `test_prefill_batch.py` asserts it: `linear` runs `gemm_n12288_k2048` (qkv|z, pool ops 5 and 6) then `gemm_n2048_k4096` (out, consts op 10); `full` runs `gemm_n9216_k2048` (q, k, v, gate: pool ops 5-8) then `gemm_n2048_k4096` (o, pool op 9); one context `gemm` for every GEMM shape, plus `mx`; kernels `mx_linear` / `mx_full` with the moeroute2 patch; globals `gemm_x_k{K}` = KÂ·TÂ·2 and `gemm_y_n{N}` = NÂ·TÂ·4 bytes. A spec with `attn`, `linear` and `linear_out` at q8 (the published 35B container) emits, as its `lean` variant (OPEN-PREFILL-MODE), the route with `gqkvz_w`, `gqkvg_w`, `go_w` and `gout_w` as hi-then-lo split packs of the same tensors the sequential kernels read as `q8_perm` (half the q8 op's half-tile count, the fused `q_proj`'s gate half keeping its chunk offset), the steps on `gemm_n24576_k2048`, `gemm_n18432_k2048` and `gemm_n4096_k4096` with `split: true` (the out step via `out_split`), and the shared expert's q4_1 weights unchanged; a weight mixing q8 and q4_1 ops is refused. A q4_1 spec emits no `split` anywhere, and its manifest is byte-identical to the one before splits existed apart from the build key.
@@ -10729,7 +10752,7 @@ dominates); per-position cost stays above the 20-25 ms the four-token tile would
 History: `plans/archive/bonsai2-speculative.md`.
 
 ### OPEN-DECODE-TAPS: the target's residual at declared layers, kept for the drafter
-**Applies to:** openflowlm-next (`src/open_qwen36/core.cpp` `set_taps()` / `tap_row()` and the hooks in `step_impl`, `verify`, `accept`, `step_gemm_prompt`, `step_block_moe`; `src/open_qwen36/tap_ring.hpp`; `cli.cpp` `--taps` / `--taps-out`)
+**Applies to:** open-kernels (`src/open_qwen36/core.cpp` `set_taps()` / `tap_row()` and the hooks in `step_impl`, `step_verify`, `verify_commit`, `restore`, `step_gemm_prompt`, `step_gemm_block`; `src/open_qwen36/tap_ring.hpp`; `cli.cpp` `--taps` / `--taps-out`)
 **Verification:** test (the ring, `src/open_qwen36/taps_test.cpp`, ctest `OPEN-DECODE-TAPS`, run by `build.cmd`) + manual (the three routes on the NPU, below)
 **Tests:** `src/open_qwen36/taps_test.cpp`
 
@@ -10749,7 +10772,7 @@ layers 6, 20, 34, 48, 62, which is the same tensor). The residual is the engine'
   place, so a tap is a host copy between two dispatches. A step or verify pass therefore queues no
   dispatch behind a tap layer (the next layer would overwrite the residual) and waits for it, reads the
   residual back and copies it out; with taps off the walk is the one it always was and the kernel set is
-  untouched.
+  untouched. A decode step keeps its pipeline: only the dispatch after a tap layer waits for that layer.
 - **A verify row is a step's.** Row j of `verify(ids, n)` holds, byte for byte, the taps a `step()` at that
   position holds (the pass is bit-identical, OPEN-DECODE-SPECULATIVE-VERIFY). `accept(m)` takes back rows
   m.. of the last verify pass: `tap_row` of those positions is nullptr until a later pass writes them.
@@ -11247,7 +11270,7 @@ replayed silently under the first version's at-least-this-big size checks.
   missing directory, each with its reason.
 
 ### OPEN-DRAFT-DFLASH2: the DFlash 2 block drafter runs on the NPU
-**Applies to:** openflowlm-next (`src/open_qwen36/dflash2.{hpp,cpp}` (`Drafter`, and `Proposer`, its `spec::Drafter`),
+**Applies to:** open-kernels (`src/open_qwen36/dflash2.{hpp,cpp}` (`Drafter`, and `Proposer`, its `spec::Drafter`),
 `dflash2_host.{hpp,cpp}`, `engine.cpp`, `cli.cpp` `--draft` / `--spec-method dflash2`,
 `open_kernels/designs/gemv_t2n/`, `open_kernels/recipes/dflash2.py`, `utilities/dflash2_ref.py`)
 **Verification:** manual (the drafts against the reference); the walk and the GEMV tables have their own
@@ -11374,26 +11397,23 @@ are partial sums the host adds.
 scales up to e^+-3 apart), `run_kernel.exe test/run.cfg`, `make_test.py --compare`: cosine above 0.99999 on
 every row against the fp64 product of the table's own values, at every shape the drafter runs.
 
-### OPEN-CONVERT-DFLASH2: q4nx-build converts the ternary DFlash 2 drafter
-**Applies to:** openflowlm-next (`utilities/q4nx-build/q4nx/dflash2.py`, `cli.py` `--dflash2-drafter`)
+### OPEN-CONVERT-DFLASH2: the engine reads the ternary DFlash 2 drafter from its GGUF
+**Applies to:** open-kernels (`src/open_qwen36/dflash2_pack.{hpp,cpp}`, `dflash2.cpp` `Drafter::Drafter` / `pack` / `load_weights`)
 **Verification:** test
-**Tests:** `utilities/q4nx-build/tests/test_dflash2.py`
+**Tests:** `src/open_qwen36/dflash2_pack_test.cpp` (set `DFLASH2_GGUF` to also check the published drafter)
 
-`q4nx-build -i <drafter.gguf> --dflash2-drafter --target-gguf <target PQ2_0.gguf> [--drafter-codes <ckpt.pt>]
--o <dir>` shall write `model.q4nx` and `config.json` (model_type `dflash2`): fc and every layer's q, k, v, o,
-gate, up, down and both conv_proj as exact-ternary q4_1 in the Hadamard basis (q = code, d = s, m = -s, the
-converter's own chunk layout), norms and conv_base as f32, the selector tables as bf16, and the target's
-5120-wide signs folded into the output norm and the selector gate's columns (the borrowed head reads
-H(s * hn), the gate reads hn). The codes come from the trainer's checkpoint when given (checked against the
-GGUF), else from the GGUF's bf16 weights, whose W Hn recovers them; a GGUF that is not ternary in that basis
-is refused. `target_layer_ids` is the tap convention (the output of 0-based layer L), one less than the
-layer numbers llama.cpp's GGUF lists.
+Changed 2026-12-06: q4nx is retired; the engine loads the published PrismML GGUF
+(`Cyronius/Qwen3.8-27B-DFlash2-Bonsai2-ternary`, arch `dflash`, PQ2_0 projections with `prism.hadamard`
+folded, all drafter signs +1) directly. Each PQ2_0 projection goes straight into gemv_t2n's 2176 B t2 chunks in
+std_perm band order: the 2-bit codes keep their value law ((code - 1) * scale), the fp16 block scale rounds to
+bf16; a code of 3 is refused. The config comes from the GGUF's `dflash.*` keys; `target_layer_ids` is one less
+than `dflash.target_layers`. The target's 5120-wide `prism.hadamard` signs (from the target GGUF) fold into the
+output norm and the selector gate's columns; a drafter with signs other than +1 is refused.
 
 **Acceptance criteria:**
-- `pack_q4_1` gives byte for byte what the converter's `_pack_q4nx` gives for the same (d, -d, codes), and
-  decodes by the pool law (`(r >> 4) * 4096 + k * 16 + (r & 15)`, d at g * 32 + r, m = d with the sign bit
-  flipped).
-- bf16(((codes - 1) s) Hn) gives back the codes and the bf16 scales exactly; a dense matrix is refused.
+- Every element of a packed PQ2_0 tensor reads back from the pool as (code - 1) * bf16(scale), and within 0.4%
+  of the fp16 value (synthetic 128 x 1024, and the published drafter's `blk.0.attn_k` / `attn_conv_proj`).
+- Bonsai 2's 5120-wide signs are read from its GGUF header (2,639 negative); the drafter's are all +1.
 
 **Result 2026-10-12:** `make_test.py --n 6144 --k 5120` (10 items over 3 K slices): cosine 1.000000000, maxrel
 2.55e-6, the argmax of every row equal; one core program of 4,240 of 16,384 B serves all eight shapes (the eight

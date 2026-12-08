@@ -47,6 +47,7 @@
 #include "open_qwen36/manifest.hpp"
 #include "open_qwen36/pools.hpp"
 #include "open_qwen36/q4nx_file.hpp"
+#include "open_qwen36/tap_ring.hpp"
 #include "open_qwen36/weight_file.hpp"
 #include "stream_patch.hpp"
 
@@ -401,6 +402,16 @@ public:
 
     const WeightFile& file() const { return *file_; }
 
+    // ---- DFlash 2 drafter hook (OPEN-DECODE-TAPS): the drafter borrows the device, the head pool and the taps.
+    xrt::device& device() { return *dev_; }
+    xrt::bo& global_bo(const std::string& name) { return globals_.at(name); }
+    /// Keep the residual after each of `layers` (0-based) for the last `window` positions; empty = off.
+    void set_taps(const std::vector<int>& layers, size_t window = 2048);
+    size_t tap_width() const { return tap_ring_.width(); }
+    /// Position `pos`'s taps (f32, valid until the next pass), or nullptr.
+    const float* tap_row(long pos) const { return tap_ring_.row(pos); }
+    void clear_taps() { tap_ring_.clear(); }
+
 private:
     struct Kern {
         std::string name;
@@ -413,6 +424,7 @@ private:
         size_t slots = 0;                            ///< moebatch: expert slots the stream carries
         std::vector<stream_patch::AttnPatch> attn;
         std::vector<stream_patch::AttnRowPatch> attn_rows;   ///< attnrows: the L-row pass's sites
+        std::vector<stream_patch::AttnPatchV> attnv;         ///< attnposv: one window per verify position
         stream_patch::AttnGeometry geom;     ///< attnpos: the manifest's rows plus this kernel's window
         /// gxexpert (OPEN-PREFILL-GPTOSS): every buffer-0 address word of the stream, compiled for
         /// expert 0, and its compiled offset -- set to offset + e * stride to run expert e
@@ -429,6 +441,8 @@ private:
     Manifest man_;
     const Manifest* w_ = nullptr;              ///< the weights view (man_ or man_.gguf.get())
     bool gguf_ = false;                        ///< the weights are a GGUF (model.gguf)
+    size_t had_block_ = 0;                     ///< OPEN-HADAMARD: PrismML's rotation block; 0 = none
+    std::vector<float> had_og_;                ///< the attention-output-wide signs the GEMM input takes first
     std::unique_ptr<WeightFile> file_;
     int nl_ = 0;
     std::vector<const LayerType*> types_;      ///< per layer
@@ -459,6 +473,12 @@ private:
     xrt::bo lora_none_;                         ///< what the verify stream's unused LoRA argument binds to
     size_t noise_high_ = 0;                     ///< the LoRA's uno_noise_high; 0 = the whole vocab
     std::map<std::string, xrt::bo> globals_;              ///< the manifest's globals (xres, ptab, lmpool, gact, ...)
+    // ---- taps (OPEN-DECODE-TAPS); the routes call tap_layer() after each layer's residual is on the host
+    std::vector<int> tap_layers_, tap_index_;
+    TapRing tap_ring_;
+    bool tap_on(int l) const { return !tap_index_.empty() && tap_index_[l] >= 0; }
+    void tap_rows(int l, const double* x, size_t n, long pos0);
+    void tap_rows(int l, const float* x, size_t n, long pos0);
     bool weights_loaded_ = false;
     int pos_ = 0;
     /// Dispatch bookkeeping, for the intermittent dx timeout. A failure needs to say
@@ -793,6 +813,7 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
     size_t verify_last_rows_ = 0;              ///< rows of the last step_verify, what verify_commit may keep
     // a linear layer's state_ is a view of its ring at state_base_: a commit moves the view, not the state
     static constexpr size_t kStateRing = 16;
+    static uint64_t slot_stride(const LayerType& lt) { return lt.verify.slot_bytes ? lt.verify.slot_bytes : lt.state_bytes; }
     std::vector<xrt::bo> state_ring_;          ///< per layer: the kStateRing-slot parent, empty when not a ring
     size_t state_base_ = 0;
     std::vector<xrt::bo> vact_;                ///< per layer: the verify pass's [row][act] scratch

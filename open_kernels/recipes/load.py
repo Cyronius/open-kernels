@@ -141,11 +141,33 @@ def granite_gguf_config(cfg: dict) -> dict:
                 logits_scaling=1.0)
 
 
+def prism_gguf_config(cfg: dict, gguf: Path) -> dict:
+    """OPEN-CONVERT-PRISM-TERNARY for a GGUF model dir: PrismML's prism.hadamard.* metadata as the
+    prism_hadamard block q4nx-build used to write. The engine folds the other signs at load."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from gguf_pool import read_gguf
+    md, _, _ = read_gguf(str(gguf))
+    if "prism.hadamard.block_size" not in md:
+        return cfg
+    a = md["general.architecture"]
+    hidden, ffn = md[f"{a}.embedding_length"], md[f"{a}.feed_forward_length"]
+    values, off, og = md["prism.hadamard.sign_values"], 0, None
+    for w in md["prism.hadamard.sign_widths"]:
+        if w not in (hidden, ffn):
+            og = values[off:off + w]
+        off += w
+    return dict(cfg, prism_hadamard={"block_size": md["prism.hadamard.block_size"], "og_signs": og,
+                                     "lm_head": "rotated", "embedding": "unrotated"})
+
+
 def spec_from_model_dir(model_dir: Path) -> ModelSpec:
     cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     if (cfg.get("model_type") == "granite" and (model_dir / "model.gguf").is_file()
             and not (model_dir / "model.q4nx").is_file()):
         cfg = granite_gguf_config(cfg)
+    if (model_dir / "model.gguf").is_file() and not (model_dir / "model.q4nx").is_file() and "prism_hadamard" not in cfg:
+        cfg = prism_gguf_config(cfg, model_dir / "model.gguf")
     rv = tokenizer_vocab(model_dir / "tokenizer.json")
     spec = ModelSpec.from_hf_config(cfg, real_vocab=rv)
     spec = dataclasses.replace(spec, quant=quant_for(spec, Path(model_dir)))

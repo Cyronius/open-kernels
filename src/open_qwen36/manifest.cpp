@@ -64,6 +64,7 @@ PackOp parse_op(const json& j, const std::string& where) {
     p.cols = j.value("cols", 0ull);
     p.elem = j.value("elem", 0ull);
     p.dst_rows = j.value("dst_rows", 0ull);
+    p.planes = j.value("planes", 0ull);
     p.split = j.value("split", "");
     p.via = j.value("via", "");
     p.fold = j.value("fold", 1.0);
@@ -117,8 +118,10 @@ PackOp parse_op(const json& j, const std::string& where) {
         p.op == "transpose" || p.op == "transpose_banked" || p.op == "gx_q8" || p.op == "gx_down" ||
         p.op == "gx_down_mx4" || p.op == "gx_lmhead" || p.op == "gp_bfp16" ||
         p.op == "q35_mat" || p.op == "q35_q8" || p.op == "q35_bf16" || p.op == "q35_lmhead" || p.op == "q35_lmhead6" || p.op == "q35_t" ||
-        p.op == "q35_vec" || p.op == "q35_conv") {
+        p.op == "q35_vec" || p.op == "q35_conv" || p.op == "q35_t2" || p.op == "t2_perm") {
         if (p.tensor.empty()) fail(where, p.op + " without a tensor");
+    } else if (p.op == "q35_t2ab") {
+        if (p.tensor.empty() || p.up.empty()) fail(where, "q35_t2ab without its alpha tensor and its beta (up)");
     } else if (p.op == "expert_stripes" || p.op == "expert_stripes_gguf" || p.op == "q35_stripes" || p.op == "gx_ug" || p.op == "gx_ug_mx4") {
         if (p.up.empty() || p.gate.empty()) fail(where, p.op + " without up / gate");
     } else if (p.op == "gp_mx4") {
@@ -142,6 +145,9 @@ PackOp parse_op(const json& j, const std::string& where) {
     else if (p.op == "lmhead_q8") need_all({{"chunk_bytes", p.chunk_bytes}, {"in_dim", p.in_dim}});
     else if (p.op == "conv_transpose") need_all({{"taps", p.taps}, {"groups", p.groups}, {"width", p.width}});
     else if (p.op == "q35_mat" || p.op == "q35_q8" || p.op == "q35_bf16") need_all({{"nch", p.nch}, {"in_dim", p.in_dim}});
+    else if (p.op == "q35_t2" || p.op == "t2_perm") need_all({{"nch", p.nch}, {"in_dim", p.in_dim}, {"chunk_bytes", p.chunk_bytes}});
+    else if (p.op == "q35_t2ab")
+        need_all({{"nch", p.nch}, {"in_dim", p.in_dim}, {"chunk_bytes", p.chunk_bytes}, {"rows", p.rows}, {"planes", p.planes}});
     else if (p.op == "q35_stripes") need_all({{"stripe_bytes", p.stripe_bytes}, {"stripes", p.stripes}, {"experts", p.experts}});
     else if (p.op == "q35_down") need_all({{"expert_bytes", p.expert_bytes}, {"experts", p.experts}});
     else if (p.op == "q35_lmhead") need_all({{"in_dim", p.in_dim}});
@@ -323,6 +329,12 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
         d.patch = v.value("patch", "");
         d.window = v.value("window", 0ull);
         d.rb = v.value("rb", 1ull);
+        d.rb_win = v.value("rb_win", 1ull);
+        if (d.rb_win != 1 && d.rb_win != 2 && d.rb_win != 4)
+            fail(where, "kernel " + k + ": rb_win " + std::to_string(d.rb_win) + " is not 1, 2 or 4");
+        if (d.rb_win > 1 && d.patch != "attnpos" && d.patch != "attnposv")
+            fail(where, "kernel " + k + ": rb_win " + std::to_string(d.rb_win) + " needs the attnpos patch table");
+        d.nq = v.value("nq", 0ull);
         d.kv_row = v.value("kv_row", static_cast<uint64_t>(m.kv_row));
         d.ptab_row = v.value("ptab_row", static_cast<uint64_t>(m.ptab_row));
         if (!d.kv_row || !d.ptab_row) fail(where, "kernel " + k + ": a zero kv_row / ptab_row");
@@ -344,7 +356,7 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
                             " needs 2, 4 or 8 rows, the attnpos or attnrows patch table and rb 1");
         if (!m.contexts.count(d.context)) fail(where, "kernel " + k + " names unknown context " + d.context);
         if (!d.patch.empty() && d.patch != "moeroute2" && d.patch != "attnpos" && d.patch != "moebatch" &&
-            d.patch != "attnrows" && d.patch != "gxexpert")
+            d.patch != "attnrows" && d.patch != "gxexpert" && d.patch != "stateslot" && d.patch != "attnposv")
             fail(where, "kernel " + k + ": unknown patch " + d.patch);
         if ((d.patch == "moeroute2" || d.patch == "moebatch") && !m.has_moe)
             fail(where, "kernel " + k + " wants " + d.patch + " but layout.moe is absent");
@@ -516,6 +528,16 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
             if (g.t == 0) fail(gw, "t must be > 0 when gemm_block is present");
             g.kind = gj.value("kind", "dense");
             g.eps = get<double>(gj, "eps", gw);
+            g.y_tn = gj.value("y_tn", false);
+            g.x_tile_k = gj.value("x_tile_k", uint64_t{64});
+            g.x_bfp = gj.value("x_bfp", false);
+            g.ab_planes = gj.value("ab_planes", uint64_t{0});
+            g.ab_lanes = gj.value("ab_lanes", uint64_t{0});
+            if (g.ab_planes && (g.kind != "linear" || !g.ab_lanes || !g.y_tn))
+                fail(gw, "ab_planes is the token-major linear route's (OPEN-GEMM-T2-AB), with ab_lanes");
+            if (g.x_tile_k != 64 && g.x_tile_k != 128) fail(gw, "x_tile_k must be 64 or 128");
+            if (g.y_tn && g.kind == "dense") fail(gw, "y_tn is the linear / full route's");
+            if (g.x_bfp && (!g.y_tn || g.x_tile_k != 128)) fail(gw, "x_bfp is the token-major, 128-k tiled GEMM's (OPEN-GEMM-T2)");
             g.program = parse_program(need(gj, "program", gw), gw + ".program");
             for (const auto& s : g.program) {
                 check_step(m, s, gw, "gemm_block.program");
@@ -536,11 +558,11 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
                         const std::string& kind = w.pack.front().op;
                         for (const auto& o : w.pack)
                             if (o.op != "std_perm" && o.op != "bf16_gemm" && o.op != "bfp16_dit" && o.op != "bfp16_gemm" &&
-                                o.op != "q35_mat" && o.op != "q35_bf16")
+                                o.op != "q35_mat" && o.op != "q35_bf16" && o.op != "t2_perm" && o.op != "q35_t2" && o.op != "q35_t2ab")
                                 fail(gw, "weight " + name + ": a packed weight is std_perm, bf16_gemm, bfp16_dit, bfp16_gemm, "
-                                         "q35_mat or q35_bf16 ops, not " + o.op);
+                                         "q35_mat, q35_bf16, t2_perm or q35_t2 ops, not " + o.op);
                         for (const auto& o : w.pack)
-                            if (o.op != kind)
+                            if (o.op != kind && !(o.op == "q35_t2ab" && (kind == "q35_t2" || kind == "t2_perm")))
                                 fail(gw, "weight " + name + " mixes " + kind + " and " + o.op + " ops; the GEMM reads one format");
                         into[name] = w;
                         continue;
@@ -818,7 +840,7 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
                     g.conv_f32 = m.linear_conv_f32;
                     if (g.conv_kernel < 2 || g.state_s_off != (g.conv_kernel - 1) * g.qkv_dim * (g.conv_f32 ? 4 : 2) ||
                         g.s_rows < g.head_dim || g.s_head_bytes != g.s_rows * g.head_dim * 4 ||
-                        t.state_bytes != g.state_s_off + g.value_heads * g.s_head_bytes)
+                        t.state_bytes < g.state_s_off + g.value_heads * g.s_head_bytes)   // t2 keeps a DMA tail past S
                         fail(gw, "linear state offsets/size disagree with conv dtype and recurrence geometry");
                     g.out_split = gj.value("out_split", false);
                     // the flag predates per-step `split` and means the same thing for the out step
@@ -1066,6 +1088,33 @@ Manifest Manifest::parse(const json& j, const std::string& where) {
         } else {
             fail(where, "global " + k + " is neither a size nor {per_row}");
         }
+    }
+    // OPEN-DECODE-SPECULATIVE-VERIFY: the verify image's block becomes each layer type's verify pass
+    if (j.contains("verify")) {
+        const json& v = j["verify"];
+        const std::string vw = where + " verify";
+        const uint64_t width = get<uint64_t>(v, "width", vw), slot = get<uint64_t>(v, "slot_bytes", vw),
+                       act = get<uint64_t>(v, "act_bytes", vw);
+        if (width < 2) fail(vw, "width must be 2 or more");
+        if (get<std::string>(v, "xres", vw) != "vxres" || get<std::string>(v, "logits", vw) != "vlogits")
+            fail(vw, "xres / logits must be vxres / vlogits");
+        for (auto& [lt, t] : m.layer_types) {
+            const json& pj = need(need(v, "programs", vw), lt.c_str(), vw);
+            if (t.verify.rows) fail(vw, lt + " already has a verify pass");
+            if (t.state_kind == "linear" && t.state_bytes > slot) fail(vw, "slot_bytes is smaller than " + lt + "'s state");
+            t.verify.rows = width;
+            t.verify.act_bytes = width * act;
+            t.verify.shared_act = true;
+            t.verify.state_slots = t.state_kind == "linear" ? width + 1 : 0;
+            t.verify.slot_bytes = t.state_kind == "linear" ? slot : 0;
+            t.verify.program = parse_program(pj, vw + " " + lt);
+            for (const auto& s : t.verify.program) check_step(m, s, vw, lt.c_str());
+        }
+        if (!m.verify_tail.empty()) fail(vw, "both verify and verify_tail");
+        m.verify_tail = parse_program(need(v, "tail", vw), vw + " tail");
+        for (const auto& s : m.verify_tail) check_step(m, s, vw, "tail");
+        for (const char* g : {"vxres", "vlogits"})
+            if (!m.globals.count(g)) fail(vw, std::string(g) + " is not a declared global");
     }
     if (m.gptoss.present())
         for (const std::string& b : {m.gptoss.x, m.gptoss.y})

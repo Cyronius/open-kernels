@@ -416,8 +416,16 @@ Core::Core(const CoreConfig& cfg, xrt::device* dev) : cfg_(cfg) {
     // ---- the model's config: from the model dir when it ships one, else
     // derived from the GGUF metadata (the shapes the manifest checks are all
     // there); anything GGUF does not carry is refused with its name.
-    if (gguf_)
-        file_ = std::make_unique<GgufFile>((md / "model.gguf").string());
+    if (gguf_) {
+        auto g = std::make_unique<GgufFile>((md / "model.gguf").string());
+        if (g->prism_setup()) {
+            had_block_ = g->prism_block();
+            had_og_ = g->prism_og_signs();
+            log("PrismML rotated ternary GGUF: hidden signs folded into the norms and alpha / beta, ffn signs into "
+                "ffn_up's rows, the embedding un-rotated (OPEN-CONVERT-PRISM-TERNARY)");
+        }
+        file_ = std::move(g);
+    }
     // OPEN-LMHEAD-Q6: a Q6_K head runs on its own codes (6.6 bits a value, the lm_q6 / lmv_q6 kernels) instead of
     // requantized to q8 -- fewer bytes and the GGUF's values exactly. OFLM_OPEN_LMHEAD_Q6=0 keeps the q8 head.
     if (gguf_ && man_.gguf && !man_.gguf->lmhead_q6_ops.empty()) {
@@ -1167,6 +1175,7 @@ void Core::load_kernel(const std::string& name, const KernelDesc& d) {
         k.geom = g;
         k.geom.window = d.window;
         k.geom.rb = d.rb;
+        k.geom.rb_win = d.rb_win;
     } else if (d.patch == "gxexpert") {
         // every address patch on buffer 0 (the GEMM's B: the layer's expert weights), compiled for expert 0
         for (size_t i = 4; i < k.words.size(); i += stream_patch::op_len(k.words[i]))
@@ -1176,6 +1185,16 @@ void Core::load_kernel(const std::string& name, const KernelDesc& d) {
         k.instr_alt = std::make_unique<xrt::bo>(*dev_, insts.size(), xrt::bo::flags::cacheable, k.k->group_id(1));
         std::memcpy(k.instr_alt->map<void*>(), insts.data(), insts.size());
         k.instr_alt->sync(XCL_BO_SYNC_BO_TO_DEVICE);
+    } else if (d.patch == "attnposv") {
+        stream_patch::AttnGeometry g = w_->attn;
+        g.kv_row = d.kv_row;
+        g.ptab_row = d.ptab_row;
+        unsigned nq = static_cast<unsigned>(d.nq);
+        for (const auto& [tn, lt] : w_->layer_types) nq = nq ? nq : static_cast<unsigned>(lt.verify.rows);
+        k.attnv = stream_patch::attnv_table(k.words, name, nq, g);
+        k.geom = g;
+        k.geom.window = d.window;
+        k.geom.rb_win = d.rb_win;
     } else if (d.patch == "attnrows") {
         stream_patch::AttnGeometry g = w_->attn;
         g.kv_row = d.kv_row;
@@ -1512,8 +1531,9 @@ void Core::load_weights(const std::function<void(int, int)>& progress) {
         }
         c.sync(XCL_BO_SYNC_BO_TO_DEVICE);
         consts_.push_back(std::move(c));
-        act_.push_back(alloc(lt.act_bytes));
-        vact_.push_back(verify_on_ ? alloc(lt.verify.act_bytes) : xrt::bo{});
+        const bool vshared = verify_on_ && lt.verify.shared_act;
+        act_.push_back(alloc(vshared ? std::max(lt.act_bytes, lt.verify.act_bytes) : lt.act_bytes));
+        vact_.push_back(verify_on_ && !vshared ? alloc(lt.verify.act_bytes) : xrt::bo{});
         // A blocked attention kernel (manifest `rb` > 1) streams its padded window up to row
         // pos + rb - 2 (stream_patch::attn_apply), which at the last position is past the
         // context capacity by rb - 2 rows. The slack is allocated -- and zeroed, so the rows
@@ -1522,6 +1542,9 @@ void Core::load_weights(const std::function<void(int, int)>& progress) {
         uint64_t kv_slack = 0;
         for (const auto& [kn, kd] : w_->kernels)
             if (kd.patch == "attnpos" && kd.rb > 2) kv_slack = std::max<uint64_t>(kv_slack, kd.rb - 2);
+        for (const auto& [kn, kd] : w_->kernels)
+            if ((kd.patch == "attnpos" || kd.patch == "attnposv") && kd.rb_win > 1)
+                kv_slack = std::max<uint64_t>(kv_slack, kd.rb_win);
         // a per-core window is padded to whole elements, up to kvslice - 1 rows past the last cached one
         for (const auto& [kn, kd] : w_->kernels)
             if (kd.kvslice > 1) kv_slack = std::max<uint64_t>(kv_slack, kd.kvslice - 1);
@@ -1531,13 +1554,14 @@ void Core::load_weights(const std::function<void(int, int)>& progress) {
             if (it != w_->gptoss.fa.kernels.end()) kv_slack = std::max<uint64_t>(kv_slack, it->first - cfg_.max_ctx);
         }
         const uint64_t slots = verify_on_ && lt.state_kind == "linear" ? lt.verify.state_slots : 1;
+        const uint64_t sb = slots > 1 ? slot_stride(lt) : lt.state_bytes;
         if (slots > 1 && slots < kStateRing) {
-            state_ring_.push_back(alloc(kStateRing * lt.state_bytes));
-            state_.push_back(xrt::bo(state_ring_.back(), slots * lt.state_bytes, 0));
+            state_ring_.push_back(alloc(kStateRing * sb));
+            state_.push_back(xrt::bo(state_ring_.back(), slots * sb, 0));
         } else {
             state_ring_.emplace_back();
             state_.push_back(alloc(lt.state_kind == "kv" ? (cfg_.max_ctx + kv_slack + verify_rows_) * lt.state_row
-                                                         : slots * lt.state_bytes));
+                                                         : slots * sb));
         }
         if (gp_on_) gp_load_layer(l);
         // Release the file pages this layer just read. A 35B's expert tensors are ~450 MB a
@@ -2815,6 +2839,7 @@ void Core::step_verify(const int* ids, int* argmax, bool want_logits, size_t row
                                  " pass the context capacity " + std::to_string(cfg_.max_ctx));
     const auto t0 = std::chrono::steady_clock::now();
     timing_ = StepTiming{};
+    if (tap_ring_.on()) tap_ring_.begin(pos_, R);
     xrt::bo& vx = buffer("vxres", 0);
     for (size_t r = 0; r < R; ++r) {
         if (ids[r] < 0 || static_cast<size_t>(ids[r]) >= w_->vocab)
@@ -2830,8 +2855,10 @@ void Core::step_verify(const int* ids, int* argmax, bool want_logits, size_t row
         write_record(static_cast<size_t>(pos_) + r, p3);
     }
     for (auto& [name, k] : kerns_) {
-        if (!k.verify || k.patch != "attnpos") continue;
-        stream_patch::attn_apply(k.iw(), k.attn, static_cast<uint64_t>(pos_), k.geom);
+        if (!k.verify) continue;
+        if (k.patch == "attnpos") stream_patch::attn_apply(k.iw(), k.attn, static_cast<uint64_t>(pos_), k.geom);
+        else if (k.patch == "attnposv") stream_patch::attnv_apply(k.iw(), k.attnv, static_cast<uint64_t>(pos_), k.geom);
+        else continue;
         k.instr->sync(XCL_BO_SYNC_BO_TO_DEVICE);
     }
     std::vector<float> add(R * hid);
@@ -2876,7 +2903,13 @@ void Core::step_verify(const int* ids, int* argmax, bool want_logits, size_t row
             read_back(vx, R * hid * 4, 0);
             layer_dump_->emplace_back(vx.map<float*>(), vx.map<float*>() + R * hid);
         }
+        if (tap_ring_.on() && tap_on(l)) {
+            read_back(vx, R * hid * 4, 0);
+            for (size_t r = 0; r < R; ++r)
+                tap_ring_.put(static_cast<size_t>(tap_index_[l]), pos_ + static_cast<long>(r), vx.map<const float*>() + r * hid);
+        }
     }
+    if (tap_ring_.on()) tap_ring_.end(pos_, R, true);
     verify_logits_.resize(R);
     const auto th = std::chrono::steady_clock::now();
     if (!vtail.empty()) {
@@ -2953,18 +2986,20 @@ int Core::mtp_step(int token, const float* h, int pos, bool want) {
 
 void Core::verify_commit(size_t n) {
     if (n < 1 || n > verify_last_rows_) throw std::runtime_error("open_qwen36: verify_commit of " + std::to_string(n) + " rows");
+    tap_ring_.drop(n);
     // slot n holds the state after row n - 1 and becomes slot 0: the view moves, and copies back only at the ring's end
     const size_t slots = verify_rows_ + 1, nb = state_base_ + n;
     const bool wrap = nb + slots > kStateRing;
     for (int l = 0; l < nl_; ++l) {
         const LayerType& lt = *types_[l];
         if (lt.state_kind != "linear") continue;
+        const uint64_t sb = slot_stride(lt);
         if (!state_ring_[l]) {
-            state_[l].copy(state_[l], lt.state_bytes, n * lt.state_bytes, 0);
+            state_[l].copy(state_[l], lt.state_bytes, n * sb, 0);
             continue;
         }
-        if (wrap) state_ring_[l].copy(state_ring_[l], lt.state_bytes, nb * lt.state_bytes, 0);
-        state_[l] = xrt::bo(state_ring_[l], slots * lt.state_bytes, (wrap ? 0 : nb) * lt.state_bytes);
+        if (wrap) state_ring_[l].copy(state_ring_[l], lt.state_bytes, nb * sb, 0);
+        state_[l] = xrt::bo(state_ring_[l], slots * sb, (wrap ? 0 : nb) * sb);
     }
     state_base_ = wrap ? 0 : nb;
     pos_ += static_cast<int>(n);
@@ -3270,7 +3305,17 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
     //
     // Deepstack (Qwen3-VL) reads xres back between layers, which needs the layer's last
     // dispatch to have landed; the pipeline is off for that path rather than special-cased.
+    const bool taps = tap_ring_.on();
+    if (taps) tap_ring_.begin(pos_, 1);
     const bool pipe = submit_ahead_ > 0 && !layer_nan_ && !deepstack && !layer_dump_;
+    // a tap layer whose last dispatch is still in flight; its residual is copied once it lands
+    int tap_pending = -1;
+    auto tap_flush = [&] {
+        if (tap_pending < 0) return;
+        read_back(xres, w_->hidden * 4, 0);
+        tap_ring_.put(static_cast<size_t>(tap_index_[tap_pending]), pos_, xres.map<const float*>());
+        tap_pending = -1;
+    };
     // OFLM_OPEN_PROFILE: one row per layer of this token, for at most OFLM_OPEN_PROFILE_STEPS
     // steps. A prompt is stepped and a decode loop is stepped, and the second is thousands of
     // records long, so the budget is what keeps a profile of a request's first tokens small
@@ -3293,6 +3338,7 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
                 timing_.part1_ms += blocked;
                 timing_.dispatch_ms += elapsed;
             }
+            tap_flush();
             if (lost_layer_ >= 0) redo_layer(lost_layer_, true);
             if (recover_lost_) snapshot_xres(l);
             int nrun = 0;
@@ -3319,6 +3365,10 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
                 read_back(xres, w_->hidden * 4, 0);
                 layer_dump_->emplace_back(xres.map<float*>(), xres.map<float*>() + w_->hidden);
             }
+            if (taps && tap_on(l)) {
+                read_back(xres, w_->hidden * 4, 0);
+                tap_ring_.put(static_cast<size_t>(tap_index_[l]), pos_, xres.map<const float*>());
+            }
             profile_layer(types_[l]->name.c_str(), l);
             continue;
         }
@@ -3332,6 +3382,7 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
             timing_.part1_ms += blocked;
             timing_.dispatch_ms += elapsed;
             if (lost_layer_ >= 0) redo_layer(lost_layer_, true);
+            tap_flush();
         }
         if (!head.active()) {
             if (recover_lost_) snapshot_xres(l);
@@ -3401,8 +3452,12 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
                 tail_in = Inflight{};
             }
         }
-        // (3) and the next layer's first dispatch, queued behind it
-        if (l + 1 < nl_) {
+        if (taps && tap_on(l)) {
+            tap_pending = l;
+            if (!tail_in.active()) tap_flush();
+        }
+        // (3) and the next layer's first dispatch, queued behind it (not past a tap: it would overwrite xres)
+        if (l + 1 < nl_ && tap_pending < 0) {
             const std::vector<Step>& next = types_[l + 1]->program;
             const bool next_ok = !next.empty() && next.front().op == "run" && next.back().op == "run";
             if (next_ok && (!tail_in.active() || submit_ahead_ >= 2 ||
@@ -3421,7 +3476,7 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
     // The tail's norm reads the same xres, from its own hardware context, so only level 2
     // queues it behind the last layer.
     Inflight tail0;
-    if (want_logits && submit_ahead_ >= 2 && tail_in.active() && !w_->tail.empty() &&
+    if (want_logits && tap_pending < 0 && submit_ahead_ >= 2 && tail_in.active() && !w_->tail.empty() &&
         w_->tail.front().op == "run") {
         tail0 = start_run(kerns_.at(w_->tail.front().kernel), w_->tail.front().args, 0);
         timing_.dispatch_ms += tail0.submit_ms;
@@ -3431,6 +3486,7 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
         timing_.part1_ms += blocked;
         timing_.dispatch_ms += elapsed;
     }
+    tap_flush();
     // the last layer's row, now that everything it dispatched has completed
     if (profile_pending_ >= 0) {
         profile_layer(types_[profile_pending_]->name.c_str(), profile_pending_);
@@ -3462,6 +3518,7 @@ void Core::step_impl(int token, const float* x, bool want_logits, const int64_t*
         softcap_logits();
         timing_.lmhead_ms = ms_since(t1);
     }
+    if (taps) tap_ring_.end(pos_, 1, false);
     ++pos_;
     if (!mpos && mrope_on_) ++mrope_pos_;      // a text token after an image: (c, c, c), then c + 1
     timing_.total_ms = ms_since(t0);
@@ -3622,15 +3679,26 @@ const float* Core::gemm_run(const Step& s, const float* x, size_t T, size_t K, s
     const size_t rows = s.split ? 2 * N : N;
     xrt::bo& xb = buffer(s.args[1], 0);
     xrt::bo& yb = buffer(s.args[2], 0);
-    if (xb.size() < K * T * 2 || yb.size() < rows * T * 4)
+    const GemmBlockProgram& gbp = types_[layer]->gemm_block;
+    const size_t xbytes = gbp.x_bfp ? K * T * 9 / 8 : K * T * 2;
+    if (xb.size() < xbytes || yb.size() < rows * T * 4)
         throw std::runtime_error("open_qwen36: gemm " + s.kernel + ": the x / y globals are smaller than [" +
                                  std::to_string(K) + "] x " + std::to_string(T) + " -> [" + std::to_string(rows) + "]");
+    if (gbp.x_bfp && !had_block_)
+        throw std::runtime_error("open_qwen36: gemm " + s.kernel + ": bfp16 activation tiles are the rotated route's only");
     auto t0 = std::chrono::steady_clock::now();
-    host::tile_x(x, T, K, xb.map<uint16_t*>());          // straight into the mapped buffer
+    if (had_block_) {
+        // OPEN-HADAMARD: the rotated weights want H(x)/32 per block, the attention output sign-flipped first, as the decode preps do
+        const float* sg = K == had_og_.size() ? had_og_.data() : nullptr;
+        if (gbp.x_bfp) host::hadamard_tile_x_bfp(x, T, K, had_block_, sg, xb.map<uint8_t*>());
+        else host::hadamard_tile_x(x, T, K, had_block_, sg, xb.map<uint16_t*>(), gbp.x_tile_k);
+    } else {
+        host::tile_x(x, T, K, xb.map<uint16_t*>(), gbp.x_tile_k);   // straight into the mapped buffer
+    }
     timing_.part1_ms += ms_since(t0);
     timing_.gemm_tile_ms += ms_since(t0);
     auto ts = std::chrono::steady_clock::now();
-    xb.sync(XCL_BO_SYNC_BO_TO_DEVICE, K * T * 2, 0);
+    xb.sync(XCL_BO_SYNC_BO_TO_DEVICE, xbytes, 0);
     timing_.sync_ms += ms_since(ts);
     timing_.part1_ms += ms_since(ts);
     timing_.part0_ms += run(kerns_.at(s.kernel), s.args, layer);
@@ -3661,7 +3729,8 @@ void Core::gemm(const Step& s, const float* x, size_t T, size_t K, size_t N, int
     const float* y = gemm_run(s, x, T, K, N, layer);
     auto t1 = std::chrono::steady_clock::now();
     if (out.size() < T * N) out.resize(T * N);             // grow-only, so only the first block pays for it
-    host::transpose(y, N, T, out.data());                  // [N, T] on the device -> [T, N]
+    if (types_[layer]->gemm_block.y_tn) std::memcpy(out.data(), y, T * N * 4);   // OPEN-GEMM-T2: already [T, N]
+    else host::transpose(y, N, T, out.data());             // [N, T] on the device -> [T, N]
     timing_.part1_ms += ms_since(t1);
     timing_.gemm_tr_ms += ms_since(t1);
 }
@@ -4437,12 +4506,17 @@ void Core::step_gemm_block(const std::vector<int>& ids, size_t t_real, bool want
     }
 
     profile_begin("gemm-block", t_real, 1);
+    const size_t tap_keep = tap_ring_.on() ? std::min(t_real, tap_ring_.window()) : 0;
+    if (tap_keep) tap_ring_.begin(pos_ + static_cast<long>(t_real - tap_keep), tap_keep);
     for (int l = 0; l < nl_; ++l) {
         profile_switch(l);
         if (types_[l]->gemm_block.t == 0)
             throw std::runtime_error("open_qwen36: layer " + std::to_string(l) + " (" + types_[l]->name + ") has no gemm_block program");
         step_gemm_block_layer(l, xres, T, t_real);
+        if (tap_keep && tap_on(l))
+            tap_rows(l, xres.data() + (t_real - tap_keep) * w_->hidden, tap_keep, pos_ + static_cast<long>(t_real - tap_keep));
     }
+    if (tap_keep) tap_ring_.end(pos_ + static_cast<long>(t_real - tap_keep), tap_keep, false);
     profile_close();
     pos_ += static_cast<int>(t_real);
 
@@ -5205,26 +5279,31 @@ void Core::step_gemm_prompt(const std::vector<int>& ids, bool want_logits) {
         if (embeds_ && (*embeds_)[r]) std::memcpy(xres.data() + t * hid, (*embeds_)[r], hid * 4);
         else file_->bf16_row(w_->embed_tensor, static_cast<size_t>(ids[r]), hid, xres.data() + t * hid);
     }
-    if (!stage_major_on_ || man_.has_moe || man_.family != "qwen35") moe_stage_resize(TOT);
+    const bool stage_major = stage_major_on_;
+    if (!stage_major || man_.has_moe || man_.family != "qwen35") moe_stage_resize(TOT);
     timing_.setup_ms += ms_since(tsetup);
     timing_.part1_ms += ms_since(tsetup);
     profile_begin("gemm-prompt", N, B);
+    const size_t tap_keep = tap_ring_.on() ? std::min(N, tap_ring_.window()) : 0;
+    if (tap_keep) tap_ring_.begin(static_cast<long>(pos0 + N - tap_keep), tap_keep);
     for (int l = 0; l < nl_; ++l) {
         profile_switch(l);
         const std::string& kind = types_[l]->gemm_block.kind;
-        if (stage_major_on_) {
+        if (stage_major) {
             if (kind == "linear") layer_linear_staged(l, xres.data(), B, T, N);
             else layer_full_staged(l, xres.data(), B, T, N, pos0);
             block_layer_moe(l, TOT, N, xres.data());
-            continue;
+        } else {
+            for (size_t b = 0; b < B; ++b) {
+                const size_t row0 = b * T, t_real = std::min(T, N - row0);
+                if (kind == "linear") block_layer_linear(l, xres.data() + row0 * hid, T, t_real, row0, b == 0, b + 1 == B);
+                else block_layer_full(l, xres.data() + row0 * hid, T, t_real, pos0 + row0, row0, b == 0);
+            }
+            block_layer_moe(l, TOT, N, xres.data());
         }
-        for (size_t b = 0; b < B; ++b) {
-            const size_t row0 = b * T, t_real = std::min(T, N - row0);
-            if (kind == "linear") block_layer_linear(l, xres.data() + row0 * hid, T, t_real, row0, b == 0, b + 1 == B);
-            else block_layer_full(l, xres.data() + row0 * hid, T, t_real, pos0 + row0, row0, b == 0);
-        }
-        block_layer_moe(l, TOT, N, xres.data());
+        if (tap_keep && tap_on(l)) tap_rows(l, xres.data() + (N - tap_keep) * hid, tap_keep, static_cast<long>(pos0 + N - tap_keep));
     }
+    if (tap_keep) tap_ring_.end(static_cast<long>(pos0 + N - tap_keep), tap_keep, false);
     profile_close();
     if (mpos_block_) {
         // the decode kernels never read a prefilled row's record, but the MTP draft reads the last one's
@@ -5848,13 +5927,15 @@ void Core::block_layer_linear(int l, float* xres, size_t T, size_t t_real, size_
     host::rmsnorm_rows(xres, T, hid, hc.ln.data(), gb.eps, xn);
     timing_.part1_ms += ms_since(tn);
     timing_.prenorm_ms += ms_since(tn);
-    const float* yq = gemm_run(gb.program[0], xn, T, hid, nch + vw, l);
+    const size_t nab = 2 * gb.ab_lanes * gb.ab_planes;   // OPEN-GEMM-T2-AB rows after qkv | z
+    const float* yq = gemm_run(gb.program[0], xn, T, hid, nch + vw + nab, l);
     float* qkv = BlockScratch::fit(bs_.part[0], T * nch);
     float* z = BlockScratch::fit(bs_.part[1], T * vw);
     {
         auto tt = std::chrono::steady_clock::now();
         const host::TransposePart parts[2] = {{qkv, 0, nch}, {z, nch, vw}};
-        host::transpose_parts(yq, T, parts, 2);
+        if (gb.y_tn) host::split_rows(yq, T, nch + vw + nab, parts, 2);
+        else host::transpose_parts(yq, T, parts, 2);
         timing_.part1_ms += ms_since(tt);
         timing_.gemm_tr_ms += ms_since(tt);
     }
@@ -5872,6 +5953,10 @@ void Core::block_layer_linear(int l, float* xres, size_t T, size_t t_real, size_
     g.key_heads = gb.key_heads; g.value_heads = gb.value_heads; g.head_dim = gb.head_dim; g.taps = gb.conv_kernel;
     g.key_head_tiled = gb.key_head_tiled;
     g.lanes = hc.lanes; g.s_rows = gb.s_rows; g.eps = gb.eps; g.conv_f32 = gb.conv_f32;
+    if (nab) {
+        g.ab = yq + nch + vw;
+        g.ab_ld = nch + vw + nab; g.ab_planes = gb.ab_planes; g.ab_lanes = gb.ab_lanes;
+    }
     float* og = BlockScratch::fit(bs_.og, T * vw);
     auto t0 = std::chrono::steady_clock::now();
     double phase[2] = {0, 0};
@@ -6182,7 +6267,8 @@ void Core::block_layer_full(int l, float* xres, size_t T, size_t t_real, size_t 
                                               {k, qw, kvw},
                                               {v, qw + kvw, kvw},
                                               {gate, qw + 2 * kvw, qw}};
-        host::transpose_parts(yf, T, parts, 4);
+        if (gb.y_tn) host::split_rows(yf, T, nf, parts, 4);
+        else host::transpose_parts(yf, T, parts, 4);
         timing_.part1_ms += ms_since(tt);
         timing_.gemm_tr_ms += ms_since(tt);
     }
@@ -6261,7 +6347,8 @@ void Core::gemm_phase(int l, const Step& s, size_t B, size_t T, size_t K, size_t
                                  " do not tile for the bfp16 GEMM");
     const size_t rows = s.split ? 2 * N : (bfp ? s.n_pad : N);
     const bool split3 = s.a_from == "split3";
-    const size_t x_bytes = bfp ? T * (split3 ? 3 * K : K) / 8 * BFP16_BLOCK_BYTES : K * T * 2;
+    const GemmBlockProgram& gbp = types_[l]->gemm_block;
+    const size_t x_bytes = bfp ? T * (split3 ? 3 * K : K) / 8 * BFP16_BLOCK_BYTES : gbp.x_bfp ? K * T * 9 / 8 : K * T * 2;
     Step twin = s;
     twin.args[1] += "#1";
     twin.args[2] += "#1";
@@ -6292,7 +6379,12 @@ void Core::gemm_phase(int l, const Step& s, size_t B, size_t T, size_t K, size_t
         auto t0 = std::chrono::steady_clock::now();
         if (split3) host::bfp16_pack_a_split3(x, T, K, bt, xb.map<uint8_t*>());
         else if (bfp) host::bfp16_pack_a(x, T, K, bt, xb.map<uint8_t*>());
-        else host::tile_x(x, T, K, xb.map<uint16_t*>());
+        else if (had_block_) {
+            // OPEN-HADAMARD / OPEN-GEMM-T2: gemm_run's rotated tiling
+            const float* sg = K == had_og_.size() ? had_og_.data() : nullptr;
+            if (gbp.x_bfp) host::hadamard_tile_x_bfp(x, T, K, had_block_, sg, xb.map<uint8_t*>());
+            else host::hadamard_tile_x(x, T, K, had_block_, sg, xb.map<uint16_t*>(), gbp.x_tile_k);
+        } else host::tile_x(x, T, K, xb.map<uint16_t*>(), gbp.x_tile_k);
         timing_.part1_ms += ms_since(t0);
         timing_.gemm_tile_ms += ms_since(t0);
         gs.pack += ms_since(t0);
@@ -6333,7 +6425,7 @@ void Core::gemm_phase(int l, const Step& s, size_t B, size_t T, size_t K, size_t
         // the phase's last GEMM is done: the NPU is free for another context while the host finishes
         else if (before_last_post) before_last_post();
         const float* y = yb.map<const float*>();
-        bool rows_out = false;
+        bool rows_out = gbp.y_tn;   // OPEN-GEMM-T2: the GEMM wrote [T, N] token rows
         if (bfp && !raw) {
             // the c-tiled [T, n_pad] result back to the [N, T] the stages after the GEMM read
             ts = std::chrono::steady_clock::now();
@@ -6451,8 +6543,12 @@ void Core::staged_tail(int l, size_t b, size_t T, size_t N, const float* y, floa
     const bool in_place = man_.family == "qwen35" && gb.has_dense_ffn();
     float* res = in_place ? xres : moe_.res.data() + row0 * hid;
     auto tt = std::chrono::steady_clock::now();
-    float* out = BlockScratch::fit(gout_, T * hid);
-    host::transpose(y, hid, T, out);
+    const float* out = y;
+    if (!y_rows_) {
+        float* tr = BlockScratch::fit(gout_, T * hid);
+        host::transpose(y, hid, T, tr);
+        out = tr;
+    }
     timing_.part1_ms += ms_since(tt);
     timing_.gemm_tr_ms += ms_since(tt);
     auto t1 = std::chrono::steady_clock::now();
@@ -6497,8 +6593,12 @@ void Core::ffn_staged(int l, const std::vector<Step>& prog, size_t ff, float* xr
                    },
                    [&](size_t b, const float* y) {
                        auto tt = std::chrono::steady_clock::now();
-                       float* ug = BlockScratch::fit(sg_ug_, T * 2 * ff);
-                       host::transpose(y, 2 * ff, T, ug);
+                       const float* ug = y;
+                       if (!y_rows_) {
+                           float* tr = BlockScratch::fit(sg_ug_, T * 2 * ff);
+                           host::transpose(y, 2 * ff, T, tr);
+                           ug = tr;
+                       }
                        timing_.part1_ms += ms_since(tt);
                        timing_.gemm_tr_ms += ms_since(tt);
                        auto t0 = std::chrono::steady_clock::now();
@@ -6518,8 +6618,12 @@ void Core::ffn_staged(int l, const std::vector<Step>& prog, size_t ff, float* xr
                        const size_t row0 = (base + b) * T, t_real = std::min(T, N - row0);
                        float* res = (in_place ? xres : moe_.res.data()) + row0 * hid;
                        auto tt = std::chrono::steady_clock::now();
-                       float* y = BlockScratch::fit(sg_y_, T * hid);
-                       host::transpose(yd, hid, T, y);
+                       const float* y = yd;
+                       if (!y_rows_) {
+                           float* tr = BlockScratch::fit(sg_y_, T * hid);
+                           host::transpose(yd, hid, T, tr);
+                           y = tr;
+                       }
                        timing_.part1_ms += ms_since(tt);
                        timing_.gemm_tr_ms += ms_since(tt);
                        auto t1 = std::chrono::steady_clock::now();
@@ -6576,10 +6680,12 @@ void Core::layer_linear_staged(int l, float* xres, size_t B, size_t T, size_t N)
     g.key_heads = gb.key_heads; g.value_heads = gb.value_heads; g.head_dim = gb.head_dim; g.taps = gb.conv_kernel;
     g.key_head_tiled = gb.key_head_tiled;
     g.lanes = hc.lanes; g.s_rows = gb.s_rows; g.eps = gb.eps; g.conv_f32 = gb.conv_f32;
+    const size_t nab = 2 * gb.ab_lanes * gb.ab_planes;   // OPEN-GEMM-T2-AB rows after qkv | z
+    g.ab_ld = nch + vw + nab; g.ab_planes = gb.ab_planes; g.ab_lanes = gb.ab_lanes;
     for (size_t base = 0; base < B; base += window) {
         const size_t count = std::min(window, B - base);
         // DeltaNet still goes block by block in order: S and the conv rows chain through it
-        gemm_phase(l, gb.program[0], count, T, hid, nch + vw,
+        gemm_phase(l, gb.program[0], count, T, hid, nch + vw + nab,
                    [&](size_t slot) -> const float* {
                        const size_t b = base + slot;
                        auto tn = std::chrono::steady_clock::now();
@@ -6595,10 +6701,13 @@ void Core::layer_linear_staged(int l, float* xres, size_t B, size_t T, size_t N)
                        float* z = BlockScratch::fit(bs_.part[1], T * vw);
                        auto tt = std::chrono::steady_clock::now();
                        const host::TransposePart parts[2] = {{qkv, 0, nch}, {z, nch, vw}};
-                       host::transpose_parts(yq, T, parts, 2);
+                       if (nab && !y_rows_) throw std::runtime_error("open_qwen36: alpha / beta GEMM rows need token-major y");
+                       if (y_rows_) host::split_rows(yq, T, nch + vw + nab, parts, 2);
+                       else host::transpose_parts(yq, T, parts, 2);
                        timing_.part1_ms += ms_since(tt);
                        timing_.gemm_tr_ms += ms_since(tt);
                        g.t_real = std::min(T, N - b * T);
+                       g.ab = nab ? yq + nch + vw : nullptr;
                        auto t0 = std::chrono::steady_clock::now();
                        double phase[2] = {0, 0};
                        host::deltanet_block(g, qkv, z, xn_ring + (slot & 1) * T * hid, hc.convw.data(), hc.Wa.data(), hc.Wb.data(),
@@ -6677,7 +6786,8 @@ void Core::layer_full_staged(int l, float* xres, size_t B, size_t T, size_t N, s
                        auto tt = std::chrono::steady_clock::now();
                        const host::TransposePart parts[4] = {
                            {q, 0, qw}, {k, qw, kvw}, {v, qw + kvw, kvw}, {gate, qw + 2 * kvw, qw}};
-                       host::transpose_parts(yf, T, parts, 4);
+                       if (y_rows_) host::split_rows(yf, T, nf, parts, 4);
+                       else host::transpose_parts(yf, T, parts, 4);
                        timing_.part1_ms += ms_since(tt);
                        timing_.gemm_tr_ms += ms_since(tt);
                        const host::AttnGeom g = geom(b);
@@ -7021,6 +7131,7 @@ void Core::restore(const Snapshot& s) {
         }
     }
     pos_ = s.pos;
+    tap_ring_.truncate(s.pos);
     mrope_pos_ = s.mrope_pos;
     mrope_on_ = s.mrope_on;
 }
@@ -7831,4 +7942,33 @@ void Core::gp_layer(int l, std::vector<float>& x, size_t N, size_t pos0) {
     timing_.part0_ms += wait_ms;
 }
 
+
+// ---- DFlash 2 drafter hook (OPEN-DECODE-TAPS)
+void Core::set_taps(const std::vector<int>& layers, size_t window) {
+    if (!weights_loaded_) throw std::runtime_error("open_qwen36: set_taps before load_weights");
+    std::vector<int> index(static_cast<size_t>(nl_), -1);
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (layers[i] < 0 || layers[i] >= nl_)
+            throw std::runtime_error("open_qwen36: tap layer " + std::to_string(layers[i]) + " is outside the model");
+        if (index[layers[i]] >= 0) throw std::runtime_error("open_qwen36: tap layer listed twice");
+        index[layers[i]] = static_cast<int>(i);
+    }
+    tap_layers_ = layers;
+    tap_index_ = std::move(index);
+    tap_ring_.configure(layers.size(), weights().hidden, layers.empty() ? 0 : window);
+}
+
+void Core::tap_rows(int l, const double* x, size_t n, long pos0) {
+    const size_t hid = w_->hidden;
+    std::vector<float> row(hid);
+    for (size_t t = 0; t < n; ++t) {
+        for (size_t c = 0; c < hid; ++c) row[c] = static_cast<float>(x[t * hid + c]);
+        tap_ring_.put(static_cast<size_t>(tap_index_[l]), pos0 + static_cast<long>(t), row.data());
+    }
+}
+
+void Core::tap_rows(int l, const float* x, size_t n, long pos0) {
+    for (size_t t = 0; t < n; ++t)
+        tap_ring_.put(static_cast<size_t>(tap_index_[l]), pos0 + static_cast<long>(t), x + t * w_->hidden);
+}
 }  // namespace open_qwen36

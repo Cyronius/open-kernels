@@ -74,6 +74,7 @@ struct PackOp {
                                                                         ///< direction-exact under RMSNorm, not what
                                                                         ///< llama.cpp computes (it multiplies instead)
     uint64_t period = 0, take = 0, offset = 0, kheads = 0, vperk = 0, vdim = 0, v0 = 0, vaxis = 0;
+    uint64_t planes = 0;                                                ///< q35_t2ab: ternary planes a lane
     uint64_t dst_rows = 0;                                              ///< transpose: pad the
                                                                         ///< destination row to this
                                                                         ///< many values, tail zeroed
@@ -230,6 +231,12 @@ struct GemmBlockProgram {
     // linear: the out projection's GEMM returns 2 x hidden rows, the hi and lo halves of a q8
     // weight's exact q4_1 split, and the host adds them (OPEN-PREFILL-BATCH)
     bool out_split = false;
+    /// OPEN-GEMM-T2-AB: program[0] also writes alpha | beta as ab_planes ternary planes of 2 x ab_lanes rows
+    /// after its qkv | z rows; the host sums the planes in place of its own alpha / beta products
+    uint64_t ab_planes = 0, ab_lanes = 0;
+    bool y_tn = false;            ///< OPEN-GEMM-T2: every GEMM's y is [T, N], token-major
+    uint64_t x_tile_k = 64;       ///< k per activation tile (128 for OPEN-GEMM-T2)
+    bool x_bfp = false;           ///< x streams as bfp16ebs8 tiles, 9 B per 8 values (GQP_XBFP)
     uint64_t state_s_off = 0, s_head_bytes = 0, s_rows = 0;
     // full: heads, kv heads, head dim, rotary dim (qw / kvw as above)
     uint64_t nh = 0, kvh = 0, hd = 0, rot = 0;
@@ -273,6 +280,8 @@ struct LayerType {
     /// `state_slots`-slot linear state (row r reads slot r, writes r + 1); rows == 0 means none
     struct Verify {
         uint64_t rows = 0, act_bytes = 0, state_slots = 0;
+        uint64_t slot_bytes = 0;             ///< OPEN-DECODE-SPECULATIVE-VERIFY: the state slots' stride; 0 = state_bytes
+        bool shared_act = false;             ///< the pass runs on the layer's own `act`, widened to act_bytes
         std::vector<Step> program;
     } verify;
     /// narrower passes than `verify` over its buffers and state slots, so a short draft costs less (ascending rows)
@@ -288,6 +297,7 @@ struct KernelDesc {
     /// (attn.h ATTN_RB with ATTN_BLOCK_ONLY). The kernel derives its own block count from
     /// the position record, so the two must agree or the fifo deadlocks; 1 = unblocked.
     uint64_t rb = 1;
+    uint64_t rb_win = 1;                     ///< attnpos: the window walked in blocks of rb_win (ATTN_BLOCK_WIN)
     /// attnpos / attnrows: this kernel's KV row and position record, in bytes. A model whose
     /// layer types have different attention geometry (Gemma 4: head dim 256 and 512) builds a
     /// kernel per type, each patched with its own; absent in the manifest = the layout's.
@@ -296,6 +306,7 @@ struct KernelDesc {
     /// kv heads of the window on a fill of its own); 0 = the one window fill of every other kernel.
     uint64_t kvslice = 0;
     uint64_t rows = 1;                       ///< moeroute2: token rows the stream routes (topk placeholders each)
+    uint64_t nq = 0;                         ///< attnposv: positions the stream attends; 0 = the verify width
 };
 
 // OPEN-DECODE-ROWS: `kernel` reuses each layer's pool / consts / state / ptab; l == 0 means no rows pass.

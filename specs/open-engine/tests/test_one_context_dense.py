@@ -138,6 +138,7 @@ def test_bonsai_attention_walks_whole_blocks(monkeypatch):
     window to whole blocks (`rb_win`); a kernel and a driver that disagree deadlock the fifo."""
     for k in ("OPEN_LAYER_ONE_CTX", "OPEN_LAYER_TAIL", "ATTN_RB"):
         monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("DUX_KVSLICE", "0")            # the broadcast window; by default the slices (test_verify_image)
     assert manifest(_bonsai("t2"), key="k")["kernels"]["ax"]["rb_win"] == 4
     monkeypatch.setenv("ATTN_RB", "1")                # the probe rolls the walk back to single rows
     assert "rb_win" not in manifest(_bonsai("t2"), key="k")["kernels"]["ax"]
