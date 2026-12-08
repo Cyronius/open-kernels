@@ -116,6 +116,9 @@ kernels that shipped.
 hyperparameter tuple for every supported family; an unknown family or a
 missing key is an error naming it.
 
+The dedicated fixed-loop Inkling GGUF reader validates its geometry under
+OPEN-FAMILY-INKLING2.
+
 **The weight format is per role, and only the model FILE says what it is.**
 `config.json` does not record whether a projection is stored at q4_1 or q8, so
 `ModelSpec.quant` is a map over the roles `attn`, `linear`, `linear_out`,
@@ -7024,6 +7027,344 @@ hands the bridge. An 8-token prompt through `--gemm-block` then equals the seque
 
 Open: the sequential route's distance to fp64 (2.5e-4) is ~2.7x the control's (9e-5) -- not yet attributed (the block route sits at 1.5e-4); the llama.cpp gap above and a Vulkan control; xmb's 8 token lanes a visit (the routed experts are ~45% of a block prefill; wider slots need a native-shape mmul, mbl.h's notes); the GEMMs' bf16-rounded dequantised weights (rel 1.5e-3 a product, against the GEMVs' 8e-6); mbl / mb4's first-dispatch rounding in the other families' block routes (UPSTREAM.md); an NPU attention kernel for the absorbed shape; mHC on the device to cut decode's host round trips (four dispatches and seven host steps a layer); the MTP layer as a drafter; a clean benchmark.
 
+### OPEN-FAMILY-INKLING2: fixed-loop Inkling 2 Mini from GGUF
+**Applies to:** open-kernels (`open_kernels/recipes/inkling2_routed.py`, `src/open_qwen36/inkling2_host.cpp`, `src/open_qwen36/inkling2_npu.cpp`), Phlegm reference bridge
+**Test category:** unit, model-backed, manual hardware
+**Tests:** `tests/test_inkling2_reference.py`, `src/open_qwen36/inkling2_host_check.cpp`, `src/open_qwen36/inkling2_verify_check.cpp`, Phlegm model-backed procedures in the [production audit](plans/inkling2-mini-production-bar.md)
+
+The reader accepts the published fixed-loop `inkling2_loop` geometry and validates the GGUF metadata,
+tensor dimensions, data types and sliding pattern before execution. The shipping candidate is ggml-org
+IQ4_NL with Q8_0 stages. It loads directly as `model.gguf`. Physical layers 6 through 17, zero-based,
+run three times, so the 24 physical layers produce 48 chronological visits. Expert weights belong
+to physical layers, and each visit owns its attention K/V and short-convolution histories. The loop
+controllers use rank-64 projections. Full-attention visits apply the learned dynamic K/V convolution
+taps. The output vocabulary has 200,058 usable IDs.
+
+The host reference also reads Unsloth's mixed NVFP4 and Q8_0 GGUF. An NVFP4 block stores
+64 values as four groups of 16 E2M1 codes with one UE4M3 scale per group. The host requires
+a finite, positive F32 scale for each physical expert. It applies that scale to the fused
+gate/up output before SITU and to the down output before routed accumulation. The same
+scale table follows the physical weights across all loop passes.
+
+**Acceptance criteria:**
+
+- The native host reference reproduces the published tensor operations, routed expert weights, chronological
+  visit order and greedy trace against pinned reference captures. Wrong loop bounds, head counts, vocabulary
+  or relative-position geometry are rejected. Phlegm reads the GGUF tokenizer for a bare model during
+  serving and benchmarking.
+- The declared text context is 1,048,576 tokens. Verify recall at 10%, 50% and 90% within 8K, 32K and 131K,
+  then run a midpoint needle near the full context with its time and memory recorded. The prompt and continuation
+  together fit the declared capacity. The final emitted token can use the prediction from the last processed row.
+- Promote the model after the [production bar](plans/inkling2-mini-production-bar.md#production-bar) has evidence
+  for block prefill, representative performance and quality, residency, speculation, the shipping quant,
+  Phlegm integration and benchmarks, and model features. Record measured exceptions and their costs.
+
+### OPEN-PREFILL-INKLING2: layer-major prefill on the routed bundle
+**Applies to:** open-kernels (`open_kernels/recipes/inkling2_routed.py`, `src/open_qwen36/inkling2_host.cpp`, `src/open_qwen36/inkling2_npu.cpp`)
+**Test category:** model-backed, manual hardware
+**Tests:** `tests/test_inkling2_reference.py`, `inkling2_npu_check`, the [block prefill and model timing procedures](plans/inkling2-mini-production-bar.md)
+
+The Phlegm NPU route prefills layer-major blocks through the fixed loop, grouped IQ4_NL and Q8_0
+expert GEMMs and causal relative-position attention. A split-scale dense Q8 stream covers the supported
+block projections. Each dispatch uses a validated stream and buffer layout from the family manifest.
+The exported `inkling2-routed-v*` ABI and the native reader advance together. Version 11 adds optional
+vision streams while preserving the existing text bundle layout.
+
+The reader runs an expert tensor stored as Q8_0 (the last four layers of the ggml-org file) as IQ4_NL: when an
+expert's plane is first packed it requantizes each 32-weight block (ten starting scales, five of each sign, the
+nearest table value for each code, then the least-squares scale; the scale a BF16 value) and packs the result for
+the IQ4_NL streams, which every bundle has. A decode token then reads half the bytes for those visits (36 MB a
+visit, not 72), and their prefill launches run at the IQ4_NL legs' pace. The planes are 7.3% from the Q8_0
+weights (relative L2). llama.cpp with those tensors requantized the same way is 0.0004 nats from itself with the
+file's weights (mean KL over the row after a 1,024-token prefix and 64 decode rows, the same top token on all
+65); on the NPU route the mean KL against llama.cpp's F16 logits over the same rows is 0.0118 with it and 0.0115
+without. `INKLING2_TEST_Q8_EXPERTS=1` keeps the Q8_0 planes.
+
+The optional `loop_controller` field (`format: inkling2-controller-v1`, `rows: 256`, `eps_bits`) names
+`controller.xclbin` and two streams, `controller-qkv` (the q, k and v controllers) and `controller-ffn`.
+The reader can run the loop controllers of blocks of at least 64 rows in loop passes 2 and 3 on the NPU, padding
+each 256-row dispatch with zero rows. The kernel keeps the GGUF controller weights exact as bf16 (the reader
+rejects any F32 weight that is not a bf16 value) and splits F32 activations into bf16 high and low halves.
+Every pass keeps the host controller by default: with wide dots and a vector tanh it took about half of the
+device controller's time for a block (2026-11-28). `INKLING2_TEST_DEVICE_CONTROLLER` selects the NPU controllers
+for blocks. Bundles without the field have the host route only.
+
+The optional `head-screen` kernel (`head-screen.xclbin`, `head-screen.bin`, `format: inkling2-head-screen-v1`,
+`--head-screen`, on by default) is the 4-bit head kernel `designs/lm_head_q4` with Q4_0-native chunks (32 rows by
+256 inputs in 4,608 bytes, 64-row bands). The reader packs a 4-bit plane of the Q8_0 head for it: a code is
+round(q x 7.5 / 127) in [-8, 7] and a block's scale is its Q8_0 scale times 127 / 7.5 as BF16, so every Q8_0 code
+is within half a step. A decode or verify row streams the plane (259 MB against the head's 518 MB), and the reader
+recomputes the plane's largest logits from the GGUF rows in FP32: at least 1,024, the whole of the
+eighth-of-a-unit histogram bin that completes the count. The rest keep the plane's values (about 0.35 standard
+deviation from the exact ones). With the kernel present every row takes the screen, a row a launch, so a verify
+row's logits are a decode row's bit for bit; the two-row head is then unused. `INKLING2_TEST_NO_HEAD_SCREEN` keeps
+the whole Q8 head.
+
+`INKLING2_POLL_US=<microseconds>` (100 on Linux, where it was measured; 0, the blocking wait, elsewhere) makes a
+launch's wait sleep for the stream's usual duration less that margin and then poll the command's state before the
+blocking wait; the results are the same.
+
+A prefill chunk longer than an attention block overlaps host work with its launches, with the same bits as the
+serial order. `after_dense_rows(work)` hands the projector the row work of the next attention input projection:
+the projector encodes a launch's activations into a second pair of buffers while the launch before it is on the
+device and calls `work(first, rows)` on a launch's rows (the K and V convolutions with their history carried
+from run to run, the clip, the K/V quantization) once the next has started. `project_attention_blocks(blocks,
+view_of, done)` takes a chunk's attention blocks in one call: a sliding-window block is packed into a second set
+of query, K/V and output buffers while the block before it runs (`view_of(b)` publishes block b - 1's keys
+first, as the per-block loop does); a full-attention block or one the near kernel does not take goes through
+`project_attention()` alone. `INKLING2_TEST_NEAR_SERIAL` keeps the per-block loop. During a pass over a chunk,
+row arrays of a megabyte or more are recycled (`inkling2_cpu::row_pool`), and `Rows::Raw` marks an array whose
+every value is written before it is read, which is then not cleared; the pool is emptied when the pass ends.
+An expert's weight plane is packed for the device by band on the host threads.
+
+The bfp16 grouped expert stream takes two weight frames a pass (`INKLING2_COMPACT_BFP_PASS=2`, the exporter's
+default; 1 keeps a frame a pass). A core converts a pass's frames as they arrive and multiplies them against one A
+object of two activation tiles, loading and storing its sums once for both; the conversion works in stages over
+four 8 x 8 sub-tiles. The host's weight, activation and sum buffers are the same bytes as with a frame a pass, the
+sums are the same bits, and the manifest does not change: a bundle's expert image may be either
+(`recipes/inkling2_routed.py` recognizes both entry points). The singleton decode image reads IQ4_NL codes two a
+lookup from the pair table (`INKLING2_SHARED_PAIR_LUT=0` keeps the nibble table); the values are the same.
+`grouped_rows(base, count)` tells a projector which token rows the gate/up operands of a block will point into
+until `finish_grouped()`; the NPU projector encodes each of them once as bfp16 blocks and copies a slot's rows from
+that.
+
+A singleton dense stream may read fewer than the array's eight columns: the reader takes the stream's count of
+weight transfers as its columns and then places the projection's output tiles a column at a time, so the tiles it
+does not compute are whole columns. The output projection (24 tiles) is built on six columns
+(`INKLING2_SHARED_SLOTS=6`); the buffers keep the eight-column layout.
+
+The optional `singleton_decode.gate_up_order: paired-v1` field adds the `iq4-moe` and `q8-moe` singleton streams.
+One launch runs a decode row's 8 routed experts through gate/up, SiTU on the cores (caps 4 and 25 built in) and
+down, and returns the 8 down rows; the host keeps routing and the weighted sum. The SiTU output reaches the down
+leg through a DDR region of the output buffer, as the same BF16-rounded power-of-two int16 tiles the host packs.
+With the field, every gate/up pool reader packs and unpacks core r's bands as gate 3r, up 3r, gate 3r+1, and so
+on. The reader keeps two launches with host SiTU when the field is absent, the caps differ or the two expert
+tensors differ in type.
+
+The optional `prefill_fused_experts: true` field (with the paired order) adds `prefill-iq4-moe` and `prefill-q8-moe`:
+one launch per overlapped group of 8 slots x 16 rows, with the same core SiTU and down-input pack per row as the
+singleton stream. Verify rows on IQ4_NL layers then match direct decode bit for bit; Q8_0 layers verify row by row
+on the singleton stream because grouped Q8 keeps the one-scale prefill arithmetic.
+
+`prefill_expert_sums: bfp16-rows-v1` (`--prefill-expert-bfp16`) says the grouped prefill legs run the bfp16
+multiply (`designs/inkling2/grouped_expert_bfp.cc`) with `grouped_block_rows` 64 or 96 (the recipe builds 96: a
+core's sum tile is then 36.9 KB). The streams and the weight pools are the same; a slot's rows go out as bfp16 A
+tiles (`grouped_block_rows` rows by 32 inputs, 36 bytes a row, in `gemm_bfp16`'s
+sub-tile order, zero rows past the slot's count), and each core converts a weight frame to a bfp16 tile before the
+multiply: a code's value times the 8-bit mantissa of its BF16 block scale, rounded to 8 bits, with the scale's
+exponent plus 7 as the block exponent. The sums come back as fp32, a band a tile of 8 x 8 blocks, block
+(row / 8, output / 8) at element (row / 8 * 12 + output / 8) * 64, row-major. Such an image has no fused
+(`prefill-*-moe`) stream, so `prefill_fused_experts` is absent. Decode and verify keep their kernels.
+
+The optional `prefill_dense_bfp16` object (`--prefill-dense-bfp16`, on by default) names a second route for the
+dense attention projections of a prefill block of 16 rows or more: `format` `bfp16ebs8-m64-k64-n128`, `rows` 256,
+and `streams`, each `[inputs, outputs]`, of `dense-bfp16.xclbin` (`designs/gemm_bfp16`, one image, a stream a shape:
+`dense-bfp16-fused` 2,304 by 9,216, `dense-bfp16-query` 2,304 by 7,168, `dense-bfp16-kv` 2,304 by 1,024,
+`dense-bfp16-output` 3,072 by 3,072). A launch takes the whole block: the reader encodes the GGUF's Q8_0 rows as
+bfp16 rows once per layer and role (scaled value, an 8-bit mantissa, one exponent per 8 inputs), the activations
+the same way with zero rows up to 256, and reads fp32 sums. The tensors of a stream follow one another in the
+order of the Q8 streams, each starting on a 128-output tile. Decode, verify and shorter blocks keep the Q8 image, so
+verify rows still match decode.
+
+The optional `prefill_expert_sums: int32-pair-shift-v1` field says the separate grouped prefill legs
+(`prefill-*-up`, `prefill-*-down`) return int32 sums; `prefill_dense_sums` with the same value says it of the
+dense block projections. The recipe sets each field when every core ELF of the image has the entry point
+`inkling_block_expert_int`. The reader packs activations as int16 codes with one power of two per row and one more
+per K tile of each pair of rows. Word 0 of every activation K tile's header holds the matrix's scale shift and
+words 8 to 15 hold each row pair's sum shift. A core rounds each BF16 block scale to an int16 at the matrix shift
+and adds `(dot * scale) >> sum shift` to the int32 sum of a row and output; the reader multiplies the returned sums
+by `2^(18 - row shift - matrix shift)`. The reader picks each pair's sum shift so that its largest possible sum
+stays inside int32. The fused prefill and verify streams keep FP32 sums, and so does a bundle without the fields.
+
+The optional `kv_cache` field (`format: inkling2-kvq-v1`, `key_bits` and `value_bits` of 4 or 8,
+`scale_block: 32`) says the singleton image reads a quantized K/V cache. The host rounds every committed K and V
+row to signed codes of those widths with one BF16 scale per 32 dims of a KV head (the largest magnitude of the
+block over the largest code). It keeps the BF16 rounding of `code * scale` and the scales, so block prefill,
+decode and verify read one cache. A decode chunk record holds the K and V codes of 32 keys (int8, or two signed
+nibbles a byte), the scales and the FP32 row bias in whole 1,280-byte frames: 12,800 bytes at 8 and 8 bits,
+10,240 with one side at 4 bits and 7,680 at 4 and 4, against 20,480 for BF16. The image has the row kernel only,
+so every decode and verify block goes through it in groups of up to 8 rows. The reader rejects the field without
+singleton decode and decode attention, and with retired wide-attention keys. A bundle without the field keeps
+BF16 rows.
+
+With `static_chunks` (256 or 512) in the field and `singleton_decode.static_attention` naming
+`singleton-static-attention.bin`, decode and verify rows of a full-attention visit read their oldest keys through
+a static tier. A static chunk lies past the relative extent of the row, so its bias is zero: its record ends after
+the scales (8,960, 7,680 or 5,120 bytes), query header word 8 tells the kernel to read no bias, and one launch walks
+`static_chunks` records. A row's static range is the largest multiple of `static_chunks * 32` keys that ends at
+least 1,024 keys before the row, so it depends on the row's position alone: verify ends a row group where the range
+changes, and a token walks the same tiles in verify and in decode. The singleton stream's third control word gives
+the frames of a chunk record. The reader keeps static tiles resident and releases the ordinary tiles they replace.
+
+`singleton_decode.lined_attention` (a chunk count to `singleton-lined-attention-<n>.bin`, each beside the plain tier
+of that count; 1, 4, 16, 32 and 36 from the exporter) names tiers for one decode row whose bias rides in the query
+records. A lined stream reads each chunk record of a resident tile up to its scales (the record's static size) and
+leaves the record's bias in DDR; query header word 9 tells the kernel to take the row's bias for the record's head
+from the query record instead, 32 FP32 a chunk from byte 2,240 (64 bytes after the row scales start; a record
+holds 55 chunks' worth). The reader takes a lined tier for a launch of one row whose keys are in a resident tile:
+it writes the 24 heads' lines into the query records and packs only the new key into the tile, where it used to
+write the row's bias into every live chunk record and sync them all. The records' own bias is then stale, and the
+next launch through a plain tier (a verify pass, or a tile outside the resident budget) writes every live chunk's
+again, as it always has. The values are those the record would have held, so the sums are the same bits.
+`INKLING2_TEST_NO_LINED_ATTENTION=1` keeps the plain tiers.
+
+`singleton_decode.merged_attention` (a chunk count to `singleton-merged-attention-<n>.bin`, each beside the lined
+tier of that count) names lined tiers that go on to the attention output projection in the same launch
+(`designs/inkling2/shared_decode.py` `merged`, `gated_output.h`). The stream's buffers are the query records, the
+chunk records, the output projection's weights in the layout of `singleton-output.bin`, and one output: the
+projection's sums as that stream drains them, then the attention's result frames. Its first leg is the lined
+tier's; then it writes every core's control word again and runs the projection on the output stream's six columns,
+each reading the 24 heads' first result frames back from DDR as its activations. For that, query header word 10
+marks the launch as gated and the record's last 512 bytes hold the row's gate factors for the head (the sigmoid of
+the gate: 16 groups of eight BF16 and eight zeros, so a record then has lines for 51 chunks). After the last chunk a
+head core turns the start of its result into the head's four activation tiles (`inkling_shared_gate`): sums times
+factor as int16 codes below 2^14 with one power of two for the head, and 2^-shift / mass, from two Newton steps, as
+the BF16 scale of every tile. The image calls it after every attention launch and it returns at once unless word 10
+is set, so every query header writes the word. The reader takes a merged tier when a decode row's visit is one
+lined launch (`project_attention_gated`): a token then makes 146 launches where it made 194, and the host neither
+divides by the mass, gates nor packs. The factors, 1 / mass and the projection's product of a tile's scale with a
+weight scale are rounded to BF16 on this route, which the two-launch route does not do, so a decode row is no
+longer the bits of the same row in a verify pass (which keeps two launches): the projection's output is 0.36%
+(median relative rms) from the two-launch route's, and the rows are as far from llama.cpp's F16 logits as before
+(mean KL 0.0112 against 0.0118). `INKLING2_TEST_NO_MERGED_ATTENTION=1` keeps two launches, and with it decode and
+verify rows are the same bits again; `INKLING2_TEST_MERGED_CHECK=1` runs both and prints their distance. The
+worker's control word is unpacked with masks (a remainder was a call into the runtime's division, 160 bytes of an
+image that has 116 bytes of program memory left with the gate in it).
+
+`singleton_decode.fused_iq4_gate` (`{"stream": "singleton-fused-gate4.bin", "columns": 3}`) names a fused input
+stream whose last columns read IQ4_NL records (`shared_decode.py` `iq4_columns`): the cores of those columns get the
+IQ4_NL flag in their control word, their stripes hold half the records, and the weight buffer is the Q8_0 columns'
+stripes followed by the IQ4_NL columns'. The reader then runs the attention gate as IQ4_NL: the gate's 32 output
+tiles go on the three IQ4_NL columns (the last with two bands, as in the Q8_0 stream) and the other parts' 58 tiles
+on the first five, band-major within each format (`shared_dense::Shape::iq4_columns`, `Part::iq4`), with the gate's
+rows requantized when a layer's weights are first packed (`RequantIq4`, as for the experts). A decode or verify
+row's input projection moves 18.9 MB where it moved 22.9. The prefill routes read Q8_0 rows, so for the gate they
+pack the same values as Q8_0 blocks (`requantized_q8_rows`). The bits change wherever the gate is read.
+`INKLING2_TEST_Q8_GATE=1` keeps the Q8_0 stream and the file's gate.
+
+The host's team is bound to cores while the machine is quiet (`place_host_threads`, Linux): every thread but the
+first on a core of its own, both hardware threads, when the other work on the machine (the processors' busy time
+less the process's own, looked at once a second at the start of a visit) is under a quarter of the cores, and
+released to the scheduler above that. `INKLING2_TEST_NO_THREAD_SPREAD=1` never binds;
+`INKLING2_TEST_THREAD_SPREAD=1` always does. While the machine is quiet, synchronous dispatches wake the three
+threads used by a decode row's host stages, two polling margins before completion is due (200 us with the
+Linux default). The full prefill team sleeps through launches by default. `INKLING2_TEST_TEAM_LEAD_US=400`
+restores full-team polling from 400 us before a steady launch or from the start of an expert wait. Setting it to
+zero disables all team wake-ups.
+
+A launch is met awake (`INKLING2_POLL_US`, 100 us on Linux): the thread naps until the stream's usual length less
+the margin and then polls the command's state, for up to four margins past the usual length before it falls back
+to the blocking wait. The usual length is an average of the launches seen in flight; a launch found already done
+at the first look moves the next nap a margin earlier, and one that outlasts the poll moves it a margin later.
+
+**Acceptance criteria:** A contiguous prompt and a prompt split across block boundaries preserve the committed
+visit state and match the reference within the measured route tolerances. Report host stages and device timings
+separately during prefill and single-token decode. Verify long prefixes, the sliding boundary and incomplete tails.
+
+### OPEN-ATTN-RELPOS: learned relative-position attention for the fixed loop
+**Applies to:** open-kernels (`open_kernels/designs/inkling2/`, `open_kernels/recipes/inkling2_attention.py`, `src/open_qwen36/inkling2_host.cpp`, `src/open_qwen36/inkling2_npu.cpp`)
+**Test category:** unit, manual hardware
+**Tests:** `tests/test_inkling2_reference.py`, the [relative-attention procedures](plans/inkling2-mini-production-bar.md)
+
+The causal score adds a learned 16-component relative dot product to the scaled Q/K dot product for
+distances below 1,024. Global visits multiply both query contributions by the GGUF's log-position scale.
+Sliding visits cap the visible keys at the configured 1,024-token window. The per-head sink participates
+in the normalizer with zero value contribution. Text projections apply the GGUF clipping, V normalization
+and the output gate. The text model uses learned relative scores with RoPE dimensions fixed at zero.
+
+**Acceptance criteria:** Check the learned term and sink independently, then check full and sliding model
+outputs across distance 1,023/1,024, a ring wrap, a partial packed tier and the largest supported tier.
+Retain the existing Llama high and low probability layout and the version-7 DIT mapping.
+
+The optional `attention_chunk_alignment` field is 32 for shared bundles whose IQ4 and Q8 images
+both contain the aligned attention entry point. Such bundles start sliding-window chunks on absolute
+32-key boundaries. The per-query window mask still determines which keys contribute, and a chunk
+with no visible keys leaves that row's peak, mass and numerator unchanged. The query header carries
+the mode in reserved word 7. It defaults to zero on older readers, and a bundle without the field
+keeps the original reader behavior.
+
+The optional `near_attention` field (`format: inkling2-near-v3`, `chunks: 80`) names a stream that computes
+one prefill block of up to 256 rows for all heads over 1,280 keys in one dispatch: the 1,024-key relative range
+before the block plus the block. The reader uses it for blocks of 17 to 256 rows that start on a 16-key position.
+Older full-attention keys go through the same stream in 1,280-key segments, or through the wide older-key route
+when the bundle has one. Its optional `short` map names streams of the segment's last 16, 32, 48 or 64 chunks
+(`near-attention-<n>.bin`, the same image): a block less than 1,024 keys into the sequence runs the shortest one that
+holds every key from 0, with its key base 16 (80 - n) keys later; the strip table keeps its 80-chunk layout and the
+stream reads its last n chunks. The chunks left out hold no key, so the sums are the full stream's bits. The host applies the sink and merges each segment's FP32 numerator, row maxima (log2
+units) and masses. In v3 (2026-11-27) QK and PV run on the bfp16 matrix multiply and the operands are 8 x 8
+bfp16 sub-tiles (72 bytes) in two panels, hi and lo = x - hi: Q as [row octet][dim octet][panel] with query rows as
+a sub-tile's rows, a 16-key chunk of K as [key octet][dim octet][panel] with keys as rows, and of V as
+[dim octet][key octet][panel] with dims as rows (V transposed), 4,608 bytes a chunk. A key or value frame is the
+chunk and, for each of the column's four cores, the 16 relative-strip columns that are new for the chunk
+(6,656 bytes); a core keeps its 48-column strip and moves it up by 16 a chunk. Query objects are two frames: the
+first holds Q (9,216 bytes), 16 meta words and the 32 strip columns that prime chunk 0, the second the relative
+query's hi and lo BF16 planes. The probabilities enter PV as one bfp16 panel. The optional `attention_decode: keys-as-lanes-v1` field marks shared attention streams whose
+workers accept up to eight decode or verify rows with K transposed and host FP32 relative bias plus masks in the
+strip area (query header words 5 and 6). Chunk partitions and empty-chunk handling stay as above, so verify and
+decode rows follow the same arithmetic. Bundles without either field keep the earlier routes.
+
+The singleton decode image may also carry `head` (`singleton-head.bin`): the screening head in the decode image's
+own context, so a decode token does not enter the head-screen image. It projects an IQ4_NL plane of the Q8_0 head
+(each code the nearest IQ4_NL value at the block's own scale, as BF16), 33 bands of 96 outputs on each of the 32
+cores, half the padded vocabulary (202,752 rows) a launch; the reader recomputes the largest logits from the GGUF
+rows as with the head-screen image. `dense_last_bands` (for example `{"fused": 2}`) marks a dense stream whose last
+column computes fewer bands: the reader places no output tile in the left-out bands (the fused input's 8,600 rows
+are 92 tiles of 96, not 96), and the sums are the same bits.
+
+The optional `prefill_elf` object (`format: inkling2-prefill-elf-v1`, written by `--prefill-elf`, which the
+exporter passes by default) names a full ELF in the bundle that holds the prefill streams as kernel sets of one
+hardware context: `file` (`prefill.elf`), `streams` (an instruction file of the bundle to its `<set>:<kernel>`)
+and `configure` (a set to its two configure-only kernels, `main:cfg_<set>_a` and `_b`). A reader with the entry
+runs each named stream as that kernel with the stream's buffers as arguments from 0, and before a launch whose
+set is not the one configured it runs the set's configure kernel, the two variants in turn; after a launch in
+any xclbin context it configures again. The expert legs' kernels take ten buffers: the eight slots' weight planes
+(sub-buffers of the pool, in slot order), the operand and the sums; their instruction files in the bundle keep
+the patched form. The reader keeps every run of these kernels for the life of the context and binds its
+arguments again (a run destroyed after a later one was made hung a later launch on XRT 2.27 under Linux). The
+arithmetic and the buffers' layouts are those of the named streams, so the results are the same bits; a reader
+without the entry, or with `INKLING2_TEST_NO_PREFILL_ELF` set, uses the xclbin images, which every bundle keeps.
+
+Two kernels of the ELF's context may be on the device at once. The reader starts an expert leg, a dense block or
+a near-attention block as soon as its operands are packed, while the launch before it is still running: the
+context runs its commands in order, the two launches use different buffers (the two lanes of a leg, the two sets
+of a dense or near stream), and a kernel's control code is never rewritten, so the second starts when the first
+ends instead of a round trip to the host later. The launches and their order are unchanged (gate/up 0, gate/up 1,
+down 0, gate/up 2, down 1, ...), and the results are the same bits from run to run. Streams of an xclbin context
+stay one at a time: an expert stream there is patched between launches. `INKLING2_TEST_NO_QUEUE_AHEAD=1` keeps
+one launch at a time everywhere.
+
+### OPEN-SPEC-DSPARK: draft and verify an Inkling block
+**Applies to:** open-kernels (`src/open_qwen36/inkling2_dspark.cpp`, `src/open_qwen36/inkling2_host.cpp`), Phlegm reference bridge
+**Test category:** model-backed, manual hardware
+**Tests:** `src/open_qwen36/inkling2_dspark_check.cpp`, `src/open_qwen36/inkling2_verify_check.cpp`, the [Phlegm speculation procedures](plans/inkling2-mini-production-bar.md)
+
+When the compatible `dspark.gguf` sidecar is present and block verification is available, Phlegm's opt-in
+`--speculative auto` can propose up to seven candidates after the anchor. The draft consumes target feature
+taps at chronological positions 5, 23, 41 and 48. The target evaluates proposals through OPEN-SPEC-VERIFY,
+samples the output and commits only the accepted input rows to the target and draft states. The tentative
+pass can be discarded, partially committed or fully committed without leaking rejected K/V or convolution history.
+
+On bundles with aligned attention, the batched verifier uses the same per-token host dense arithmetic
+as singleton decode. The verify block keeps batched attention and grouped expert projections.
+
+**Acceptance criteria:** Compare native proposals with the published oracle, replay every accepted-prefix size,
+check exact emitted target IDs at short and long prefixes, and measure acceptance and decode throughput against
+plain Phlegm decode with matched settings. Image prefill uses the same feature taps when speculation is enabled.
+
+### OPEN-VISION-INKLING2: project Inkling media rows into the text sequence
+**Applies to:** open-kernels (`src/open_qwen36/vision/inkling2_vision.cpp`, `src/open_qwen36/vision/inkling2_vision_npu.cpp`, `open_kernels/recipes/inkling2_routed.py`), Phlegm image serving
+**Test category:** model-backed, manual hardware
+**Tests:** `inkling2_vision_check`, `inkling2_vision_npu_check`, the [vision parity and Phlegm QA procedures](plans/inkling2-mini-production-bar.md)
+
+Load the `inkling2v` projector from `mmproj.gguf`. Accept RGB images with each side from 40 through
+4,096 pixels. Pad to the 40-pixel merge grid, encode with bidirectional vision attention and append
+2304-wide merged rows at the image positions of the text prompt. Multiple image spans keep request order.
+The runtime reports the expanded row count and validates it against the same text context budget.
+
+**Acceptance criteria:** Compare the assembled tower against pinned reference embeddings over the resolution
+ladder, including a non-square image and 4,096 pixels, with correlation greater than 0.9999. Exercise
+JSON and SSE responses, image ordering, invalid image rejection, image QA and a subsequent plain-text request.
+
 ### OPEN-WIDTH-PAD: the padded width a recipe may derive, and what it does not settle
 **Applies to:** openflowlm-next (`open_kernels/recipes/qwen36moe.py`,
 `open_kernels/recipes/pack.py`)
@@ -7400,6 +7741,9 @@ Qwen2.5-VL's does. The plain shape has no head dimension and no epsilon: `head_d
 `hidden_size / num_heads` and the epsilon is LayerNorm's 1e-6, which is what transformers
 uses for this tower.
 
+The Inkling NPU tower derives its geometry from the projector GGUF described by
+OPEN-VISION-INKLING2.
+
 A `vision_config` describing a tower this code does not implement shall be refused with
 the reason named, not run with the extra parts dropped -- dropping one gives image
 embeddings that look plausible and are wrong. Refused: a non-empty
@@ -7576,6 +7920,9 @@ row, c + col), text tokens after an image continuing from the same counter
 generated tokens inheriting it; a request without images is the unchanged
 text path. The model classes read their preprocessing constants from
 `config.json` and no longer require the closed engine for images.
+
+Phlegm's Inkling adapter inserts projector rows into its fixed-loop text path under
+OPEN-VISION-INKLING2.
 
 **Deepstack.** A tower with `deepstack_visual_indexes` produces one extra set of
 image rows per index, and those are added into the decoder's residual stream

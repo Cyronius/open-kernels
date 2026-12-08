@@ -118,6 +118,117 @@ def dequant_q8_0(raw: np.ndarray) -> np.ndarray:
     return v.astype(np.float32) * np.repeat(d, BLK, axis=1)
 
 
+# llama.cpp's iq4_nl codebook: the sixteen values a 4-bit code indexes. iq4_xs uses
+# the same table (a finer-grained scale on top of it).
+IQ4_NL_VALUES = np.array([-127, -104, -83, -65, -49, -35, -22, -10,
+                           1, 13, 25, 38, 53, 69, 89, 113], dtype=np.int8)
+# One int16 for each packed byte: the value of its low nibble in the low byte, of its high nibble in the high
+# byte (designs/inkling2/iq4_lut.h, IQ4_PAIR_LUT). An AIE2P four-access lookup reads two copies from each bank,
+# and the copies alternate every 32 bytes: 16 entries, then the same 16 again. The 16-entry nibble table of two
+# back-to-back copies is that layout too.
+def iq4_nl_pairs():
+    pairs = ((IQ4_NL_VALUES[np.arange(256) >> 4].astype(np.int16) << 8)
+             | (IQ4_NL_VALUES[np.arange(256) & 15].astype(np.int16) & 0xFF)).astype(np.int16)
+    return np.repeat(pairs.reshape(16, 16), 2, axis=0).ravel()
+
+
+IQ4_NL_PAIRS = iq4_nl_pairs()
+IQ4_NL_BYTES = 18        # fp16 d, 16 nibble bytes
+IQ4_XS_BYTES = 136      # fp16 d, 2 B of 2-bit scale highs, 4 B of 4-bit scale lows, 128 code bytes
+
+
+def get_scale_min_k4(scales: np.ndarray):
+    """The eight 6-bit scale/min pairs of a k-quant super-block: [..., 12] -> ([..., 8], [..., 8]).
+
+    The same law as the reader's get_scale_min_k4: the first four pairs are the
+    low six bits of bytes 0..3 (scale) and 4..7 (min); the last four split a
+    byte's high two bits (scale) and high two bits (min) with the top bits of
+    the earlier bytes.
+    """
+    q = scales.astype(np.uint16)
+    out_d = np.empty(q.shape[:-1] + (8,), np.int32)
+    out_m = np.empty_like(out_d)
+    for j in range(8):
+        if j < 4:
+            out_d[..., j] = q[..., j] & 63
+            out_m[..., j] = q[..., j + 4] & 63
+        else:
+            out_d[..., j] = (q[..., j + 4] & 0xF) | ((q[..., j - 4] >> 6) << 4)
+            out_m[..., j] = (q[..., j + 4] >> 4) | ((q[..., j] >> 6) << 4)
+    return out_d, out_m
+
+
+def dequant_q5_k(raw: np.ndarray) -> np.ndarray:
+    """GGUF Q5_K blocks uint8[n, nb, 176] -> f32[n, nb*256].
+
+    A super-block of 256 values: fp16 d, fp16 dmin, 12 bytes of 6-bit scales
+    (eight scale/min pairs over eight groups of 32 values), 32 bytes of the
+    FIFTH bit (byte v%32 holds the bits of the values v, v+32, v+64, ...), then
+    128 bytes of 4-bit codes. The value is d*scale*(nibble | fifth<<4) - dmin*min.
+    """
+    n, nb, _ = raw.shape
+    d = np.ascontiguousarray(raw[..., 0:2]).view(np.float16).reshape(n, nb).astype(np.float32)
+    dmin = np.ascontiguousarray(raw[..., 2:4]).view(np.float16).reshape(n, nb).astype(np.float32)
+    sc, m = get_scale_min_k4(raw[..., 4:16])
+    qh = raw[..., 16:48]
+    qs = raw[..., 48:176]
+
+    # the 4-bit codes: per 64-value half, the low nibbles of 32 bytes then the high ones
+    ql = np.empty((n, nb, 256), np.uint8)
+    for h in range(4):
+        ql[..., h * 64:h * 64 + 32] = qs[..., h * 32:h * 32 + 32] & 0xF
+        ql[..., h * 64 + 32:h * 64 + 64] = qs[..., h * 32:h * 32 + 32] >> 4
+    # the fifth bit: byte (v % 32) holds the bits of the values v, v+32, v+64, ...
+    fifth = ((qh[..., :, None] >> np.arange(8, dtype=np.uint8)) & 0x01)            # [n, nb, 32, 8]
+    fifth = fifth.transpose(0, 1, 3, 2).reshape(n, nb, 256)                      # bit-major -> value order
+    q = (ql | (fifth << 4)).astype(np.float32).reshape(n, nb, 8, 32)
+    d = (d[..., None] * sc.astype(np.float32))[..., None]    # [n, nb, 8, 1]: a scale per group of 32
+    dm = (dmin[..., None] * m.astype(np.float32))[..., None]
+    return (d * q - dm).reshape(n, nb * 256)
+
+
+def dequant_iq4_nl(raw: np.ndarray) -> np.ndarray:
+    """GGUF IQ4_NL blocks uint8[n, nb, 18] -> f32[n, nb*32].
+
+    Each 4-bit code indexes a sixteen-entry codebook (llama.cpp's iq4_nl), scaled by
+    the block's fp16 d.
+    """
+    n, nb, _ = raw.shape
+    d = np.ascontiguousarray(raw[..., 0:2]).view(np.float16).reshape(n, nb).astype(np.float32)
+    qs = raw[..., 2:18]
+    q = np.concatenate([qs & 0xF, qs >> 4], axis=-1)
+    return (d[:, :, None] * IQ4_NL_VALUES[q]).reshape(n, nb * 32)
+
+
+def dequant_iq4_xs(raw: np.ndarray) -> np.ndarray:
+    """GGUF IQ4_XS blocks uint8[n, nb, 136] -> f32[n, nb*256].
+
+    A super-block of 256 values: fp16 d, two bytes of 2-bit scale highs, four bytes
+    of 4-bit scale lows, then 128 bytes of 4-bit codes. Eight groups of 32 values,
+    each with a signed 6-bit scale (the low nibble | the high two bits << 4, minus
+    32) times d; the codes index the iq4_nl codebook.
+    """
+    n, nb, _ = raw.shape
+    d = np.ascontiguousarray(raw[..., 0:2]).view(np.float16).reshape(n, nb).astype(np.float32)
+    sh = np.ascontiguousarray(raw[..., 2:4]).view(np.uint16).reshape(n, nb)
+    sl = raw[..., 4:8]
+    qs = raw[..., 8:136]
+
+    # the eight group scales: the low nibble of scales_l (two per byte) | the high two
+    # bits of scales_h << 4, as a signed 6-bit value
+    # the low nibbles and the high ones INTERLEAVE (byte 0 low, byte 0 high, byte 1 low, ...)
+    lo = np.stack([sl & 0xF, sl >> 4], axis=-1).reshape(n, nb, 8).astype(np.int16)
+    hi = ((sh[:, :, None] >> np.arange(8, dtype=np.uint16) * 2) & 0x3).astype(np.int16)
+    scales = (lo | (hi << 4)) - 32
+    dl = (d[:, :, None] * scales.astype(np.float32))[:, :, :, None]     # [n, nb, 8, 1]
+
+    # the codes: 16 bytes per group of 32 values -- the sixteen low nibbles first,
+    # then the sixteen high ones
+    q = qs.reshape(n, nb, 8, 16)
+    q = np.concatenate([q & 0xF, q >> 4], axis=-1).reshape(n, nb, 8, 32)
+    return (dl * IQ4_NL_VALUES[q].astype(np.float32)).reshape(n, nb * 256)
+
+
 def chunk_geometry(n: int, k: int, rs: int):
     """(nch, per_band, rows0[nch], cols0[nch]) for the pool order (q4_1_pack)."""
     assert k % 256 == 0 and n % (32 * rs) == 0

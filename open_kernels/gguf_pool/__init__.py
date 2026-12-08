@@ -7,6 +7,14 @@ live in ``gguf_pool.py`` and ``gguf_scale_width.py`` within this package.
 
 from .gguf_pool import (  # noqa: F401
     CH_Q4,
+    IQ4_NL_BYTES,
+    IQ4_NL_PAIRS,
+    IQ4_NL_VALUES,
+    IQ4_XS_BYTES,
+    dequant_iq4_nl,
+    dequant_iq4_xs,
+    dequant_q5_k,
+    get_scale_min_k4,
     SCALE_BYTES,
     read_gguf,
     CH_Q8,
