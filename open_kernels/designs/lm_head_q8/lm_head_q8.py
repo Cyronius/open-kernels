@@ -190,10 +190,12 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
         nb = counts[c]
         w_taps.append(TensorAccessPattern((1, bands * BAND_BYTES), off * BAND_BYTES,
                                           [1, 1, 1, nb * BAND_BYTES], [0, 0, 0, 1]))
-        y_taps.append(TensorAccessPattern((1, n), off * BAND_ROWS, [1, 1, 1, nb * BAND_ROWS], [0, 0, 0, 1])
-                      if RW == 1 else
-                      TensorAccessPattern((1, RW * n), off * BAND_ROWS, [1, nb, RW, BAND_ROWS],
-                                          [0, BAND_ROWS, n, 1]))
+        if RW == 1 or OUTPUT_BANDS:
+            y_taps.append(TensorAccessPattern((1, RW * n), off * RW * BAND_ROWS,
+                                              [1, 1, 1, nb * RW * BAND_ROWS], [0, 0, 0, 1]))
+        else:
+            y_taps.append(TensorAccessPattern((1, RW * n), off * BAND_ROWS, [1, nb, RW, BAND_ROWS],
+                                              [0, BAND_ROWS, n, 1]))
         off += nb
 
     def sequence(a_w, a_x, c_y, w_prods, x_prod, y_conss):
