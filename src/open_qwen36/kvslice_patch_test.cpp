@@ -3,6 +3,7 @@
 /// in-row offsets 0, 1, 2, 3 KB of an 8 KB row, a 1024-row sliding window -- and for its global
 /// ones (two fills, no window): each fill's length becomes its own words a row times the window
 /// padded to whole elements, each offset its base plus the window's first row.
+/// The Qwen3.5 fixtures exercise a one-row element at the 262,144-token boundary.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -60,7 +61,7 @@ void run(const char* name, const Kind& k, uint64_t rb) {
     g.kvslice = rb;
     const auto t = stream_patch::attn_table(w, name, g);
     check(t.size() == 2 * k.bases.size() + 2, std::string(name) + ": a length and an offset patch a fill");
-    for (uint64_t pos : {0ull, 1ull, 2ull, 7ull, 1023ull, 1024ull, 1025ull, 1500ull, 4095ull}) {
+    for (uint64_t pos : {0ull, 1ull, 2ull, 7ull, 1023ull, 1024ull, 1025ull, 1500ull, 4095ull, 262142ull, 262143ull}) {
         std::vector<uint32_t> iw = w;
         stream_patch::attn_apply(iw.data(), t, pos, g);
         uint64_t start, nf;
@@ -74,6 +75,8 @@ void run(const char* name, const Kind& k, uint64_t rb) {
         const size_t row = 4 + k.bases.size() * 24, rec = row + 24;
         ok = ok && iw[row + 12 + 10] == pos * k.kv_row && iw[rec + 12 + 10] == (0x80000000u | pos * k.ptab_row);
         ok = ok && start + rows <= std::max<uint64_t>(pos, 1) + rb - 1;   // within kvslice - 1 rows of slack
+        const auto bytes = stream_patch::ddr_bytes(iw.data(), iw.size());
+        ok = ok && bytes.at(3) == rows * 2 * slice * k.bases.size() + k.kv_row;
         check(ok, std::string(name) + " rb " + std::to_string(rb) + " at position " + std::to_string(pos) + ": " + std::to_string(rows) +
                       " rows from row " + std::to_string(start));
     }
@@ -85,6 +88,8 @@ int main() {
         run("dx_local", {8192, 4096, 1024, 2, 256, {0, 1024, 2048, 3072}}, rb);
         run("dx", {4096, 2048, 0, 1, 512, {0, 1024}}, rb);
     }
+    run("ax_qwen35_2b", {2048, 1024, 0, 1, 256, {0, 512}}, 1);
+    run("ax_qwen35_4b_9b", {4096, 2048, 0, 1, 256, {0, 512, 1024, 1536}}, 1);
     std::printf(failures ? "KVSLICE-PATCH FAIL\n" : "KVSLICE-PATCH OK\n");
     return failures ? 1 : 0;
 }

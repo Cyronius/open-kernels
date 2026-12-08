@@ -842,7 +842,7 @@ void bfp16_dit_pack(const uint8_t* src, size_t rows, size_t cols, uint8_t* dst) 
 //   exact  Q4_0 (d, m = -8 d), Q4_1 (d, m), Q4_K (d * sc, -dmin * mn per 32-block): the codes are
 //          the GGUF's, the scale pair RNE-rounded to bf16 -- the value the f32-scale kernels narrow
 //          it to on the core (gemv_q4.h load_scale), so nothing here is a new rounding of the model
-//   requant Q8_0 / Q5_0 / Q6_K / F32 / F16 / BF16 blocks: dequantized, then the q4_1 law with the
+//   requant Q8_0 / Q5_0 / Q5_K / Q6_K / F32 / F16 / BF16 blocks: dequantized, then the q4_1 law with the
 //          directed bf16 roundings requant_q4_1_chunks uses (the range covers the block)
 //
 // llama.cpp's conversion (conversion/qwen.py) differs from the HF / q4nx order in two ways the
@@ -903,13 +903,14 @@ void q35_type(GgufFile::Type t, size_t* bb, size_t* bv, const std::string& name)
         case GgufFile::Type::Q5_0: *bb = 22; *bv = 32; return;
         case GgufFile::Type::Q8_0: *bb = 34; *bv = 32; return;
         case GgufFile::Type::Q4_K: *bb = 144; *bv = 256; return;
+        case GgufFile::Type::Q5_K: *bb = 176; *bv = 256; return;
         case GgufFile::Type::Q6_K: *bb = 210; *bv = 256; return;
         case GgufFile::Type::F32: *bb = 4; *bv = 1; return;
         case GgufFile::Type::F16: *bb = 2; *bv = 1; return;
         case GgufFile::Type::BF16: *bb = 2; *bv = 1; return;
         default:
             fail(name + " is " + GgufFile::type_name(t) + "; the q35 ops read Q4_0/Q4_1/Q4_K exactly and "
-                 "requantize Q5_0/Q8_0/Q6_K/F32/F16/BF16");
+                 "requantize Q5_0/Q5_K/Q8_0/Q6_K/F32/F16/BF16");
     }
 }
 
@@ -983,6 +984,25 @@ void q35_block(GgufFile::Type t, const uint8_t* row, size_t kb, Q35Block& o) {
                 const int x1 = ((b[6 + i] >> 4) | ((qh >> (i + 12)) & 0x10)) - 16;
                 o.v[i] = d * x0;
                 o.v[i + 16] = d * x1;
+            }
+            return;
+        }
+        case GgufFile::Type::Q5_K: {
+            const uint8_t* b = row + (kb / 8) * 176;
+            const int j = static_cast<int>(kb % 8);
+            uint16_t h, mh;
+            std::memcpy(&h, b, 2);
+            std::memcpy(&mh, b + 2, 2);
+            uint8_t sc, mn;
+            q35_scale_min_k4(j, b + 4, &sc, &mn);
+            const float d = fp16_to_f32(h) * sc;
+            const float min = fp16_to_f32(mh) * mn;
+            const uint8_t* high = b + 16;
+            const uint8_t* low = b + 48 + (j / 2) * 32;
+            o.exact = false;
+            for (int l = 0; l < 32; ++l) {
+                const int q = ((low[l] >> (4 * (j % 2))) & 15) | (((high[l] >> j) & 1) << 4);
+                o.v[l] = d * q - min;
             }
             return;
         }
@@ -1470,8 +1490,8 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
             fuse_chunk(lo, hi, dst + op.dst + c * ch);
         }
     } else if (op.op == "std_perm_gguf") {
-        // A GGUF [out, in] matmul tensor (Q4_0 / Q4_1 blocks, row-major, fp16
-        // scales) into the pool's band order: the codes permute into the
+        // Pack a GGUF [out, in] matmul tensor into the pool's band order.
+        // Q4_0, Q4_1 and Q4_K preserve their codes in the
         // chunk's 16-lane interleave. The pool's chunk law (m.chunk_bytes) says
         // where the block scales go. The f32-scale twin (6144 B) widens the fp16
         // scales EXACTLY to f32 (open_kernels/gguf_pool.py). The q4_1 law
@@ -1485,12 +1505,13 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
         const GgufFile& g = dynamic_cast<const GgufFile&>(m);
         const GgufFile::TensorInfo& t = g.tensor(name);
         const QkRows qk = g.rope_interleaved ? QkRows{} : llama_qk_rows(g, name, t);
-        const bool kq = op.fold != 1.0 || t.type == GgufFile::Type::Q8_0 || t.type == GgufFile::Type::Q4_K ||
-                        t.type == GgufFile::Type::Q5_K || t.type == GgufFile::Type::Q6_K ||
-                        t.type == GgufFile::Type::IQ4_NL || t.type == GgufFile::Type::IQ4_XS;
-        if (!kq && t.type != GgufFile::Type::Q4_0 && t.type != GgufFile::Type::Q4_1)
-            fail(name + " is " + GgufFile::type_name(t.type) + "; std_perm_gguf packs Q4_0/Q4_1 and "
-                 "requantizes Q8_0/Q4_K/Q5_K/Q6_K/IQ4_NL/IQ4_XS");
+        const bool exact_k4 = t.type == GgufFile::Type::Q4_K && !t.dims.empty() && t.dims[0] == op.in_dim;
+        const bool kq = !exact_k4 && (op.fold != 1.0 || t.type == GgufFile::Type::Q8_0 ||
+                        t.type == GgufFile::Type::Q4_K || t.type == GgufFile::Type::Q5_K || t.type == GgufFile::Type::Q6_K ||
+                        t.type == GgufFile::Type::IQ4_NL || t.type == GgufFile::Type::IQ4_XS);
+        if (!kq && !exact_k4 && t.type != GgufFile::Type::Q4_0 && t.type != GgufFile::Type::Q4_1)
+            fail(name + " is " + GgufFile::type_name(t.type) + "; std_perm_gguf packs Q4_0/Q4_1/Q4_K and "
+                 "requantizes Q8_0/Q5_K/Q6_K/IQ4_NL/IQ4_XS");
         const bool has_min = t.type == GgufFile::Type::Q4_1;
         const size_t blk = has_min ? 20 : 18;
         if (ch != Q4_CHUNK && ch != GGUF_CHUNK && ch != Q40_CHUNK)
@@ -1548,12 +1569,12 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
             // The kernel rounds up its vocabulary to whole tiles.
             out_dim = std::min(rows, op_rows);
         }
-        const size_t src_blk = t.type == GgufFile::Type::Q4_1 ? 20 : 18;
+        const size_t row_bytes = exact_k4 ? ncol * 144 : nb * blk;
         if (!kq && (t.dims.empty() || t.dims[0] != op.in_dim))
             fail("std_perm_gguf " + name + ": expected " + std::to_string(op.in_dim) + " source columns");
-        if (!kq && n < static_cast<size_t>(out_dim) * nb * src_blk)
+        if (!kq && n / row_bytes < out_dim)
             fail(name + " is " + std::to_string(n) + " B, the plan needs " +
-                 std::to_string(static_cast<uint64_t>(out_dim) * nb * src_blk));
+                 std::to_string(static_cast<uint64_t>(out_dim) * row_bytes));
         bounds(op, op.nch * ch, dst_bytes);
         auto perm = std_perm(op.nch, op.in_dim);
         const auto* src = raw(m, name, 0);
@@ -1574,8 +1595,7 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
             for (size_t r = 0; r < 32; ++r) {
                 if (row0 + r >= out_dim) break;                  // padded rows: zeroed scales/codes
                 const uint64_t row = qk(row0 + r);
-                const uint8_t* srow = kq ? nullptr : src + row * nb * blk;
-                const uint8_t rb = static_cast<uint8_t>(r / 16), rl = static_cast<uint8_t>(r % 16);
+                const uint8_t* srow = kq ? nullptr : src + row * row_bytes;
                 if (kq) {
                     g.embed_row(name, row, op.in_dim, rd.data());
                     if (op.fold != 1.0)
@@ -1583,9 +1603,8 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
                 }
                 for (size_t kb = 0; kb < 8; ++kb) {
                     if (blk0 + kb >= nb) break;                  // padded columns stay zero
-                    const uint8_t* b = kq ? nullptr : srow + (blk0 + kb) * blk;
-                    // scales: fp16 d (and m) -> f32, plane index j = kb*32 + r
-                    uint16_t ud, um = 0;
+                    uint8_t codes[32];
+                    float df, mf;
                     if (kq) {
                         // re-quantize the block to the pool's q4_1 law (fp16 d/m, 4-bit codes)
                         const float* v = rd.data() + (blk0 + kb) * 32;
@@ -1594,46 +1613,29 @@ static void apply_op(const PackOp& op, const WeightFile& m, int layer, uint8_t* 
                             lo = std::min(lo, v[i]);
                             hi = std::max(hi, v[i]);
                         }
-                        const float mraw = lo, draw = (hi - lo) / 15.f;
-                        ud = f32_to_fp16(draw);
-                        um = f32_to_fp16(mraw);
-                        const float df = fp16_to_f32(ud), mf = fp16_to_f32(um);
+                        df = fp16_to_f32(f32_to_fp16((hi - lo) / 15.f));
+                        mf = fp16_to_f32(f32_to_fp16(lo));
                         const float inv = df > 0.f ? 1.f / df : 0.f;
-                        put_scales(d, kb * 32 + r, df, mf);
-                        // codes: value i at nibble (kb*32+i, r), i+16 at (p0+256)
-                        uint8_t nib[16];
-                        for (size_t i = 0; i < 16; ++i) {
-                            const int q0 = std::lround((v[i] - mf) * inv);
-                            const int q1 = std::lround((v[i + 16] - mf) * inv);
-                            nib[i] = static_cast<uint8_t>(((q1 < 0 ? 0 : q1 > 15 ? 15 : q1) << 4) |
-                                                          (q0 < 0 ? 0 : q0 > 15 ? 15 : q0));
+                        for (size_t i = 0; i < 32; ++i) {
+                            const long q = std::lround((v[i] - mf) * inv);
+                            codes[i] = static_cast<uint8_t>(std::clamp(q, 0L, 15L));
                         }
-                        for (size_t i = 0; i < 16; ++i) {
-                            const size_t p0 = rb * 4096 + (kb * 32 + i) * 16 + rl;
-                            d[CODES + (p0 >> 1)] |= (p0 & 1) ? static_cast<uint8_t>(nib[i] << 4)
-                                                             : (nib[i] & 0xF);
-                            const size_t p1 = p0 + 256;              // i + 16: the block's high half
-                            d[CODES + (p1 >> 1)] |= (p1 & 1) ? (nib[i] & 0xF0) : (nib[i] >> 4);
-                        }
-                        continue;
+                    } else {
+                        Q35Block b;
+                        q35_block(t.type, srow, blk0 + kb, b);
+                        const float op_fold = exact_k4 ? static_cast<float>(op.fold) : 1.f;
+                        df = (b.d * fold) * op_fold;
+                        mf = t.type == GgufFile::Type::Q4_0 ? -8.f * df : (b.m * fold) * op_fold;
+                        std::memcpy(codes, b.q, sizeof(codes));
                     }
-                    std::memcpy(&ud, b, 2);
-                    if (has_min) std::memcpy(&um, b + 2, 2);
-                    const float df = fp16_to_f32(ud) * fold;
-                    const float mf = has_min ? fp16_to_f32(um) * fold : -8.f * df;
                     put_scales(d, kb * 32 + r, df, mf);
-                    // codes: block nibbles (two K per byte) -> two rows per byte at one K
-                    for (size_t i = 0; i < 16; ++i) {
-                        const uint8_t byte = b[(has_min ? 4 : 2) + i];
-                        const uint8_t lo = byte & 0xF, hi = byte >> 4;   // GGUF: value i | value i+16
-                        const size_t p0 = rb * 4096 + (kb * 32 + i) * 16 + rl;
-                        d[CODES + (p0 >> 1)] |= (p0 & 1) ? lo << 4 : lo;   // value j = lo
-                        const size_t p1 = p0 + 256;              // i + 16: the block's high half
-                        d[CODES + (p1 >> 1)] |= (p1 & 1) ? hi << 4 : hi;   // value j + 16 = hi
+                    for (unsigned i = 0; i < 32; ++i) {
+                        const unsigned p = code_index(static_cast<unsigned>(r), static_cast<unsigned>(kb), i);
+                        d[CODES + (p >> 1)] |= static_cast<uint8_t>(codes[i] << ((p & 1) * 4));
                     }
                 }
             }
-        }, kq);
+        }, kq || exact_k4);
     } else if (op.op == "bf16_gemm") {
         // `nch` SOURCE chunks from `chunk0`: q8 read exactly unless `via` q4_1 asks for the q4 ops' reading
         const std::string name = with_layer(op.tensor, layer);

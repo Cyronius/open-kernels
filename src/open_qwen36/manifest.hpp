@@ -256,6 +256,8 @@ struct GemmBlockProgram {
     AttnBlock attn_block;
     // dense: the whole block attention on the NPU (absent: host attention or dxB)
     AttnFa attn_fa;
+    // Qwen3 fresh-prefix flash attention: padded prompt rows -> causal dit_fa stream.
+    std::map<size_t, std::string> qwen_prompt_fa;
 };
 
 struct LayerType {
@@ -273,6 +275,8 @@ struct LayerType {
         uint64_t rows = 0, act_bytes = 0, state_slots = 0;
         std::vector<Step> program;
     } verify;
+    /// narrower passes than `verify` over its buffers and state slots, so a short draft costs less (ascending rows)
+    std::vector<Verify> verify_narrow;
 };
 
 struct KernelDesc {
@@ -399,6 +403,7 @@ struct Manifest {
     std::map<std::string, LayerType> layer_types;
     std::vector<Step> tail;
     std::vector<Step> verify_tail;           ///< OPEN-VERIFY-ROWS-QWEN36MOE: the rows' norms and one head pass (`name@r`: row r)
+    std::map<uint64_t, std::vector<Step>> verify_narrow_tails;   ///< the tail of each narrower pass, by its rows
     RowsDesc rows;
     GptossPrefill gptoss;                             ///< OPEN-PREFILL-GPTOSS, when the set carries it
     std::map<std::string, uint64_t> globals;          ///< fixed-size global buffers (bytes)

@@ -1121,6 +1121,108 @@ int main() {
         if (bad) return 1;
     }
 
+    {
+        // Read the Q5_K source through the independent GGUF row decoder and compare every packed value.
+        const unsigned rows = 64, cols = 512, ncol = cols / 256;
+        const uint16_t d = f32_to_f16(0.015625f);
+        const uint16_t min = f32_to_f16(0.03125f);
+        std::vector<uint8_t> blocks(rows * ncol * 176);
+        for (size_t off = 0; off < blocks.size(); off += 176) {
+            std::memcpy(blocks.data() + off, &d, 2);
+            std::memcpy(blocks.data() + off + 2, &min, 2);
+            for (size_t j = 4; j < 176; ++j) blocks[off + j] = static_cast<uint8_t>(rng());
+        }
+        const std::string tensor = "blk.0.attn_v.weight";
+        GgufFile gguf(write_gguf_tensors(dir, "q35-q5k.gguf",
+                                        {{tensor, {cols, rows}, static_cast<uint32_t>(GgufFile::Type::Q5_K), blocks}}));
+        const std::vector<float> source = gguf.f32(tensor);
+        PackOp op;
+        op.op = "q35_q8";
+        op.tensor = tensor;
+        op.nch = 4 * ncol;
+        op.in_dim = cols;
+        std::vector<uint8_t> pool(static_cast<size_t>(op.nch) * 5120);
+        pools::apply(op, gguf, 0, pool.data(), pool.size(), 5120);
+        for (size_t c = 0; c < op.nch; ++c) {
+            const uint8_t* half = pool.data() + c * 5120;
+            for (size_t row = 0; row < 16; ++row) {
+                const size_t source_row = 16 * (c % 4) + row;
+                for (size_t kb = 0; kb < 8; ++kb) {
+                    uint16_t scale_bits;
+                    std::memcpy(&scale_bits, half + 2 * (kb * 16 + row), 2);
+                    const uint32_t scale_f32 = static_cast<uint32_t>(scale_bits) << 16;
+                    float scale;
+                    std::memcpy(&scale, &scale_f32, 4);
+                    for (size_t i = 0; i < 32; ++i) {
+                        const size_t col = 256 * (c / 4) + 32 * kb + i;
+                        const auto code = static_cast<int8_t>(half[256 + (32 * kb + i) * 16 + row]);
+                        const float error = std::fabs(scale * code - source[source_row * cols + col]);
+                        if (error > 0.5001f * scale) {
+                            std::printf("FAIL q35_q8 Q5_K at [%zu,%zu]: error %g scale %g\n",
+                                        source_row, col, error, scale);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("ok    q35_q8 Q5_K against GGUF row decoding\n");
+    }
+
+    {
+        // Restrict the codes to 2 through 12, so re-quantizing from the observed extrema changes them.
+        const unsigned rows = 64, cols = 512;
+        const uint16_t d = f32_to_f16(0.015625f), min = f32_to_f16(0.03125f);
+        std::vector<uint8_t> blocks(rows * (cols / 256) * 144);
+        for (size_t off = 0; off < blocks.size(); off += 144) {
+            std::memcpy(blocks.data() + off, &d, 2);
+            std::memcpy(blocks.data() + off + 2, &min, 2);
+            for (size_t j = 4; j < 16; ++j) blocks[off + j] = static_cast<uint8_t>(rng());
+            for (size_t j = 16; j < 144; ++j)
+                blocks[off + j] = static_cast<uint8_t>((2 + rng() % 11) | ((2 + rng() % 11) << 4));
+        }
+        const std::string tensor = "blk.0.attn_v.weight";
+        GgufFile gguf(write_gguf_tensors(dir, "dense-q4k.gguf",
+                                        {{tensor, {cols, rows}, static_cast<uint32_t>(GgufFile::Type::Q4_K), blocks}}));
+        const std::vector<float> source = gguf.f32(tensor);
+        PackOp op;
+        op.op = "std_perm_gguf";
+        op.tensor = tensor;
+        op.nch = rows * cols / (32 * 256);
+        op.in_dim = cols;
+        gguf.set_fold("attn_v.weight", 0.5f);
+        op.fold = 0.25f;
+        for (const size_t chunk : {6144, 5120}) {
+            std::vector<uint8_t> pool(op.nch * chunk);
+            pools::apply(op, gguf, 0, pool.data(), pool.size(), chunk);
+            const size_t scale_bytes = chunk == 6144 ? 4 : 2;
+            for (size_t c = 0; c < op.nch; ++c) {
+                const uint8_t* packed = pool.data() + c * chunk;
+                for (size_t r = 0; r < 32; ++r) {
+                    for (size_t k = 0; k < 256; ++k) {
+                        const size_t row = 32 * (c % 2) + r, col = 256 * (c / 2) + k;
+                        const size_t j = (k / 32) * 32 + r;
+                        uint32_t scale_bits = 0, min_bits = 0;
+                        std::memcpy(&scale_bits, packed + scale_bytes * j, scale_bytes);
+                        std::memcpy(&min_bits, packed + scale_bytes * (256 + j), scale_bytes);
+                        if (scale_bytes == 2) { scale_bits <<= 16; min_bits <<= 16; }
+                        float scale, offset;
+                        std::memcpy(&scale, &scale_bits, 4);
+                        std::memcpy(&offset, &min_bits, 4);
+                        const size_t p = (r / 16) * 4096 + k * 16 + r % 16;
+                        const unsigned code = (packed[512 * scale_bytes + p / 2] >> (4 * (p % 2))) & 15;
+                        if (code < 2 || code > 12 || code * scale + offset != source[row * cols + col] * 0.125f) {
+                            std::printf("FAIL std_perm_gguf Q4_K %zu B at [%zu,%zu]: code %u, got %g, want %g\n",
+                                        chunk, row, col, code, code * scale + offset, source[row * cols + col] * 0.125f);
+                            return 1;
+                        }
+                    }
+                }
+            }
+        }
+        std::printf("ok    std_perm_gguf Q4_K preserves source codes and folded values in both layouts\n");
+    }
+
     std::printf("GGUF-PACK OK\n");
     return 0;
 }

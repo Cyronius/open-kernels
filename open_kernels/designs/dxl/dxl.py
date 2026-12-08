@@ -30,6 +30,9 @@ from recipes import dxl as DXR  # noqa: E402
 from recipes.dxl import JMAX, NF, Z_ROW, job_table, jobs  # noqa: E402
 
 SPEC = current_spec()
+if os.environ.get("DXL_ATTN_RB") == "1":
+    os.environ["ATTN_RB"] = "1"
+    os.environ["ATTN_DXL_KVSLICE"] = "0"
 QR = for_spec(SPEC)
 R = QR.recipe(SPEC)
 L0, G = R.layout, R.geo                     # dx's layout: pool / consts / kv / ptab offsets

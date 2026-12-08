@@ -1080,6 +1080,38 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- a narrower verify pass beside the widest (verify_narrow, verify_narrow_tails)
+    {
+        json j;
+        std::ifstream(argv[1]) >> j;
+        // the fixture's first run step stands in for each pass's stream
+        for (auto& [n, lt] : j["layer_types"].items()) {
+            json step;
+            for (const auto& st : lt["program"]) if (st["op"] == "run") { step = st; break; }
+            const bool linear = lt["buffers"]["state"]["kind"] == "linear";
+            const uint64_t act = lt["buffers"]["act"].get<uint64_t>();
+            lt["verify"] = {{"rows", 4}, {"act", 4 * act}, {"state_slots", linear ? 5 : 0}, {"program", json::array({step})}};
+            lt["verify_narrow"] = json::array({{{"rows", 2}, {"act", 2 * act}, {"state_slots", linear ? 3 : 0},
+                                                {"program", json::array({step})}}});
+        }
+        j["verify_narrow_tails"] = {{"2", j["tail"]}};
+        try {
+            Manifest v = Manifest::parse(j, "narrow");
+            const auto& lin = v.layer_types.at("linear_attention");
+            check(lin.verify.rows == 4 && lin.verify_narrow.size() == 1 && lin.verify_narrow[0].rows == 2 &&
+                  lin.verify_narrow[0].state_slots == 3 && v.verify_narrow_tails.count(2),
+                  "verify_narrow: a 2-row pass beside a 4-row one loads");
+        } catch (const std::exception& e) {
+            check(false, std::string("verify_narrow: ") + e.what());
+        }
+        refused_json(j, "stay below", "verify_narrow: a pass as wide as the verify pass is refused",
+                     [](json& e) { e["layer_types"]["linear_attention"]["verify_narrow"][0] = e["layer_types"]["linear_attention"]["verify"]; });
+        refused_json(j, "rows + 1 state slots", "verify_narrow: a linear pass with the wrong state slots is refused",
+                     [](json& e) { e["layer_types"]["linear_attention"]["verify_narrow"][0]["state_slots"] = 5; });
+        refused_json(j, "row count", "verify_narrow_tails: a key that is not a row count is refused",
+                     [](json& e) { e["verify_narrow_tails"]["two"] = e["verify_narrow_tails"]["2"]; });
+    }
+
     std::printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }

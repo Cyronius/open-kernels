@@ -28,7 +28,7 @@ from .spec import ModelSpec
 # tile body, both leaving every stream, fifo and DMA -- and so insts.bin -- byte-identical.
 PROBE_VARS = ("ATTN_HI_ONLY", "ATTN_G5_MMUL", "ATTN_T8_MMUL_U", "ATTN_T8_MMUL_FIX2", "ATTN_T8_SPLIT", "ATTN_T8_SPLIT_U1", "ATTN_T8_SPLIT_U2", "ATTN_NULL", "ATTN_ABL", "ATTN_RB", "ATTN_FAST", "LX_NULL_DN", "LX_NULL_GEMV", "DXL_NULL_PREP", "DXL_NULL_LN", "ATTN_TREE8", "ATTN_REPEAT",
               "DX_WRING", "DX_WORDER", "DX_ONECTX", "ATTN_KVSLICE", "ATTN_KVCORES", "ATTN_G4CORES", "ATTN_G5_PVROLL", "ATTN_DXL_KVSLICE", "DXL_WRING", "DXL_WDEPTH", "ATTN_EXPA", "DXL_T8_UNROLL", "DXL_NULL_OUT", "ATTN_INTFP",
-              "ATTN_G5_JT", "ATTN_G5_JT_U", "ATTN_T8_UNROLL", "ATTN_KVS_BLOCK_ONLY")
+              "ATTN_G5_JT", "ATTN_G5_JT_U", "ATTN_T8_UNROLL", "ATTN_KVS_BLOCK_ONLY", "ATTN_QWEN_GQA2")
 
 RB_SUPPORTED = (1, 2, 4, 8)   # attn_stepb.cc has bodies for 2 and 4; 1 is the unblocked path; 8 only on the windowed kernels
 
@@ -39,8 +39,7 @@ RB_SUPPORTED = (1, 2, 4, 8)   # attn_stepb.cc has bodies for 2 and 4; 1 is the u
 # position's, goes through attn_stepb, and the block masks the padding rows) is what pays
 # for it. Like FAST_ATTENTION this list is measurement, not declaration -- the retirement
 # changes the softmax's rounding, so a family joins after a greedy-continuation compare.
-# Qwen3.5 (the same head dim and gate on ax.py, 2 or 4 heads a core) is NOT here: nobody
-# has run that compare, and until someone does it keeps RB 1 and its single-row kernel.
+# The paired dense Qwen3.5 GGUF routes use a separate opt-in in knobs().
 BLOCK_ONLY_MEASURED = ("qwen36moe",)
 
 # Measured: granite (2026-09-07, hd 64); qwen3 (2026-09-08, the first hd 128 point --
@@ -188,6 +187,12 @@ def kv_cores(spec: ModelSpec, nh: int, kvh: int, hd: int, rb: int, kvsl: int) ->
     if (os.environ.get("ATTN_G4CORES") == "1" and spec.family == "llama3"
             and kvsl and nh == 32 and kvh == 8 and hd == 64 and rb == 4):
         return 1
+    # Qwen3-0.6B: the measured four-row sliced route keeps two query heads on each core.
+    qwen_gqa2 = os.environ.get("ATTN_QWEN_GQA2")
+    if (spec.family == "qwen3" and kvsl and (nh, kvh, hd) == (16, 8, 128)
+            and ((rb == 4 and qwen_gqa2 is None and forced is None)
+                 or (rb in (4, 8) and qwen_gqa2 == "1"))):
+        return 1
     n = int(forced) if forced is not None else KVCORES_MEASURED.get(spec.family, 0)
     # 4 cores a kv head: each kv head's query heads split evenly over 4 cores (2 a core at 16 over 2) that read
     # that kv head's window slice. The measured shapes by default, ATTN_KVCORES=4 / 0 forces it on / off.
@@ -204,6 +209,23 @@ def kvslice(spec: ModelSpec, acores: int, rb: int, qkv_bias: bool = False, windo
     on = (forced == "1") if forced is not None else (spec.family in (KVSLICE_MEASURED if measured is None else measured)
                                                      or (measured is None and _kvcores4_measured(spec)))
     return rb if on and acores > 1 and rb > 1 and not qkv_bias and not window else 0
+
+
+# Qwen3.5 4B / 9B (2026-12-07, Linux Strix Halo): per-core windows with the ax attention on 8 cores and the G5
+# joint-tree scorer (QWEN35_AX_ACORES8 / QWEN35_AX_G5, designs/layer_x/xlayer.py). 32 greedy tokens identical after
+# 300- and 2,100-token block prefills; synthetic 32,512-row decode 213 -> 134 ms (4B). QWEN35_AX_KVSLICE=0 restores it.
+QWEN35_AX_KVSLICE_MEASURED = ((2560, 9216, 16, 4, 256), (4096, 12288, 16, 4, 256))
+
+
+def qwen35_ax_kvslice(spec: ModelSpec, a: AttnKnobs, paired: bool = False) -> int:
+    """Rows a per-core window element holds on the dense Qwen3.5 ax stream (designs/layer_x/ax.py), 0 for the broadcast.
+    One kv head a core (NH / KVH heads each), the four-row block route; on by default for the measured shapes."""
+    shape = (spec.hidden, spec.intermediate, spec.num_heads, spec.num_kv_heads, spec.head_dim)
+    forced = os.environ.get("QWEN35_AX_KVSLICE")
+    on = forced == "1" if forced is not None else shape in QWEN35_AX_KVSLICE_MEASURED
+    if not on or spec.family != "qwen35" or spec.num_experts or paired:
+        return 0
+    return a.RB if a.RB > 1 and a.ACORES == spec.num_kv_heads and a.NHL == spec.num_heads // spec.num_kv_heads else 0
 
 
 # The L-row pass (designs/dxl) joins by its own measurement: ROWS PASS and Uno identical on its kernels.
@@ -326,7 +348,16 @@ def knobs(spec: ModelSpec, nh: int, hpo: int) -> AttnKnobs:
         # the block-only walk reordered for dux.py, whose attention cores take the window before the
         # new row's k and v). Measured against RB 1 on the greedy gates (OPEN-ATTN-CONTEXT).
         gated256 = spec.head_dim >= 256 and spec.attn_gate
-        block_ok = gated256 and spec.family in BLOCK_ONLY_MEASURED
+        # These Qwen3.5 GGUF decode and verifier images were checked together at four rows.
+        qwen35_shape = (spec.hidden, spec.intermediate, nh, spec.num_kv_heads, spec.head_dim)
+        qwen35_block = (spec.family == "qwen35"
+                        and qwen35_shape in ((2048, 6144, 8, 2, 256),
+                                             (2560, 9216, 16, 4, 256),
+                                             (4096, 12288, 16, 4, 256))
+                        and os.environ.get("QWEN35_GGUF_BLOCK") == "1"
+                        and os.environ.get("OPEN_LAYER_ONE_CTX") != "1"
+                        and os.environ.get("QWEN35_GGUF_AX_BLOCK4") == "1")
+        block_ok = gated256 and (spec.family in BLOCK_ONLY_MEASURED or qwen35_block)
         t2 = bool(spec.quant_map) and all(f == "t2" for f in spec.quant_map.values())
         cap = 4 if (spec.head_dim < 256 or block_ok or (spec.attn_gate and t2)) else (1 if (spec.attn_gate or nhl > 2) else 2)
         rb = max((r for r in (4, 2, 1) if r <= cap and (r * block_lanes(nhl)) in (8, 16, 32)), default=1)

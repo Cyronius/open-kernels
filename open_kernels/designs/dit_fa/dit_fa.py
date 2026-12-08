@@ -83,6 +83,8 @@ RTP_LEN = 8
 EXP_FIX = int(os.environ.get("DF_EXP_FIX", 0))   # fa_dit.cc FA_EXP_FIX (a build-wide choice)
 TAU = int(os.environ.get("DF_TAU", 32))          # fa_dit.cc FA_TAU, the lazy-rescale threshold
 _EXPT = os.environ.get("DF_EXPT", "").split(",")  # ablation builds only
+# For a fresh causal prompt, each pass only needs keys up to its last query row.
+CAUSAL_SKIP = os.environ.get("DF_CAUSAL_SKIP") == "1"
 
 
 def check_shape(L: int, heads: int, kv_heads: int, lk: int | None = None) -> str | None:
@@ -119,6 +121,8 @@ def dit_fa(
     valid_len = valid_len or lk
     if VAE_HEAD and (causal or valid_len != lk):
         raise ValueError("Qwen VAE attention is bidirectional over all spatial tokens")
+    if CAUSAL_SKIP and (not causal or lk != L):
+        raise ValueError("DF_CAUSAL_SKIP requires a causal stream with equal query and key lengths")
     why = check_shape(L, heads, kv_heads, lk)
     assert why is None, why
 
@@ -209,7 +213,8 @@ def dit_fa(
                                 capture(e, q_saved, d, i % 2)
                             fifo.release(1)
                     init(o, up, sp)
-                    for c in range_(n_chunks):
+                    chunks = (p + 1) * (QROWS_PASS // LKP) if CAUSAL_SKIP else n_chunks
+                    for c in range_(chunks):
                         zero_g(g_buf)
                         for d in (range_(NDCH) if VAE_HEAD else range(NDCH)):
                             k = a_in.acquire(1)
@@ -288,11 +293,12 @@ def dit_fa(
                     # the keys as [lk/rs, rs, 128] row blocks: a BD stride is at most
                     # 2^20 words, so rs rows of a wide fused buffer must stay under it
                     # (the fifo only sees rows in order; the grouping is free)
+                    key_rows = (p + 1) * QROWS_PASS if CAUSAL_SKIP else lk
                     a_prods[g].fill(k, offset=k_col + kvh * DFULL,
-                                    sizes=[lk // rs_k, rs_k, DFULL],
+                                    sizes=[key_rows // rs_k, rs_k, DFULL],
                                     strides=[rs_k * k_ld, k_ld, 1], group=tg)
                     b_prods[g].fill(v, offset=v_col + kvh * DFULL,
-                                    sizes=[lk // rs_v, rs_v, DFULL],
+                                    sizes=[key_rows // rs_v, rs_v, DFULL],
                                     strides=[rs_v * v_ld, v_ld, 1], group=tg)
                     for cc in range(GROUP_COLS):
                         col = g * GROUP_COLS + cc
@@ -329,7 +335,8 @@ SPECIALIZE = dict(
     valid_len=int(os.environ.get("DF_VALID_LEN", 0)),
     # Layout (0 = the default token-major [L, heads*128] per tensor). Q/K/V in one fused
     # buffer: DF_QKV_LD = its row stride, DF_K_COL / DF_V_COL their column offsets.
-    q_ld=int(os.environ.get("DF_QKV_LD", 0)),
+    # DF_Q_LD allows Q to live in a separate buffer from interleaved KV.
+    q_ld=int(os.environ.get("DF_Q_LD", os.environ.get("DF_QKV_LD", 0))),
     k_ld=int(os.environ.get("DF_QKV_LD", 0)),
     v_ld=int(os.environ.get("DF_QKV_LD", 0)),
     k_col=int(os.environ.get("DF_K_COL", 0)),

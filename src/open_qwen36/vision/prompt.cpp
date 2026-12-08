@@ -5,19 +5,29 @@
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 namespace open_qwen36::vision {
 
-PromptImage patchify(const VitConfig& cfg, const RgbImage& im, const float mean[3], const float stdv[3]) {
-    const int P = cfg.patch, M = cfg.merge, TP = cfg.temporal, C = cfg.channels;
-    if (C != 3) throw std::runtime_error("open_qwen36: patchify takes RGB images");
-    if (im.width <= 0 || im.height <= 0 || im.width % (P * M) || im.height % (P * M))
-        throw std::runtime_error("open_qwen36: an image's sides must be positive multiples of " + std::to_string(P * M));
+static void check_frame(const RgbImage& im, const RgbImage& first) {
+    if (im.width != first.width || im.height != first.height)
+        throw std::runtime_error("open_qwen36: video frames have different dimensions");
     if (im.rgb.size() != static_cast<size_t>(im.width) * im.height * 3)
         throw std::runtime_error("open_qwen36: the image holds " + std::to_string(im.rgb.size()) + " bytes, not w * h * 3");
+}
+
+static PromptImage patchify_group(const VitConfig& cfg, const RgbImage* frames, size_t count,
+                                  const float mean[3], const float stdv[3]) {
+    const int P = cfg.patch, M = cfg.merge, TP = cfg.temporal, C = cfg.channels;
+    const RgbImage& first = frames[0];
+    if (C != 3) throw std::runtime_error("open_qwen36: patchify takes RGB images");
+    if (P <= 0 || M <= 0 || TP <= 0) throw std::runtime_error("open_qwen36: invalid patch geometry");
+    if (first.width <= 0 || first.height <= 0 || first.width % (P * M) || first.height % (P * M))
+        throw std::runtime_error("open_qwen36: an image's sides must be positive multiples of " + std::to_string(P * M));
+    for (size_t t = 0; t < count; ++t) check_frame(frames[t], first);
     PromptImage out;
-    out.grid_h = im.height / P;
-    out.grid_w = im.width / P;
+    out.grid_h = first.height / P;
+    out.grid_w = first.width / P;
     const size_t pd = static_cast<size_t>(cfg.patch_dim());
     out.patches.resize(static_cast<size_t>(out.grid_h) * out.grid_w * pd);
     float scale[3], shift[3];
@@ -33,14 +43,40 @@ PromptImage patchify(const VitConfig& cfg, const RgbImage& im, const float mean[
                 for (int mw = 0; mw < M; ++mw) {
                     const int py0 = (bh * M + mh) * P, px0 = (bw * M + mw) * P;
                     float* dst = out.patches.data() + (idx++) * pd;
-                    for (int c = 0; c < C; ++c)
-                        for (int t = 0; t < TP; ++t)
+                    for (int c = 0; c < C; ++c) {
+                        for (int t = 0; t < TP; ++t) {
+                            const auto& im = frames[std::min(static_cast<size_t>(t), count - 1)];
                             for (int y = 0; y < P; ++y) {
                                 const uint8_t* row = im.rgb.data() + (static_cast<size_t>(py0 + y) * im.width + px0) * 3;
                                 for (int x = 0; x < P; ++x) *dst++ = static_cast<float>(row[3 * x + c]) * scale[c] + shift[c];
                             }
+                        }
+                    }
                 }
     return out;
+}
+
+PromptImage patchify(const VitConfig& cfg, const RgbImage& im, const float mean[3], const float stdv[3]) {
+    return patchify_group(cfg, &im, 1, mean, stdv);
+}
+
+std::vector<PromptImage> patchify_video(const VitConfig& cfg, const std::vector<RgbImage>& frames,
+                                       const float mean[3], const float stdv[3]) {
+    if (cfg.family != VitFamily::Qwen3VL || cfg.temporal <= 0 || !cfg.deepstack.empty())
+        throw std::runtime_error("open_qwen36: video requires the plain Qwen3 vision tower");
+    if (frames.empty()) throw std::runtime_error("open_qwen36: a video must have a frame");
+    for (const auto& frame : frames) {
+        if (frame.width != frames.front().width || frame.height != frames.front().height)
+            throw std::runtime_error("open_qwen36: video frames have different dimensions");
+    }
+    std::vector<PromptImage> groups;
+    const size_t temporal = static_cast<size_t>(cfg.temporal);
+    for (size_t start = 0; start < frames.size(); start += temporal) {
+        auto group = patchify_group(cfg, frames.data() + start, std::min(temporal, frames.size() - start), mean, stdv);
+        group.video = true;
+        groups.push_back(std::move(group));
+    }
+    return groups;
 }
 
 void smart_resize(int w, int h, int factor, long long min_pixels, long long max_pixels, int* out_w, int* out_h) {
@@ -68,15 +104,18 @@ ImagePrefillStats prefill_images(Core& core, const VitConfig& cfg, const VitWeig
         throw std::runtime_error("open_qwen36: this model has no image_token_id / mrope_section");
     if (ids.empty()) throw std::runtime_error("open_qwen36: an empty prompt");
     const int img_tok = core.image_token_id();
+    const int vid_tok = core.video_token_id();
+    auto visual = [&](int token) { return token == img_tok || (vid_tok >= 0 && token == vid_tok); };
     const size_t hidden = core.manifest().hidden;
     // the image runs: each must be one whole image
     {
         size_t img = 0;
         for (size_t i = 0; i < ids.size();) {
-            if (ids[i] != img_tok) { ++i; continue; }
+            if (!visual(ids[i])) { ++i; continue; }
             size_t j = i;
-            while (j < ids.size() && ids[j] == img_tok) ++j;
-            if (img >= images.size()) throw std::runtime_error("open_qwen36: more image runs in the prompt than images");
+            while (j < ids.size() && ids[j] == ids[i]) ++j;
+            if (img >= images.size() || ids[i] != (images[img].video ? vid_tok : img_tok))
+                throw std::runtime_error("open_qwen36: visual placeholder does not match its input");
             if (j - i != images[img].tokens(cfg.merge))
                 throw std::runtime_error("open_qwen36: image " + std::to_string(img) + " has " + std::to_string(j - i) +
                                          " tokens in the prompt, its grid gives " +
@@ -84,7 +123,7 @@ ImagePrefillStats prefill_images(Core& core, const VitConfig& cfg, const VitWeig
             ++img;
             i = j;
         }
-        if (img != images.size()) throw std::runtime_error("open_qwen36: fewer image runs in the prompt than images");
+        if (img != images.size()) throw std::runtime_error("open_qwen36: unused vision input");
     }
     auto t0 = std::chrono::steady_clock::now();
     std::vector<std::vector<float>> embs;
@@ -107,7 +146,7 @@ ImagePrefillStats prefill_images(Core& core, const VitConfig& cfg, const VitWeig
     std::vector<int64_t> adv(ids.size(), 0);   // an image's last token: how far the counter jumps after it
     size_t img = 0, j = 0;
     for (size_t i = 0; i < ids.size(); ++i) {
-        if (ids[i] != img_tok) {
+        if (!visual(ids[i])) {
             mpos[3 * i] = mpos[3 * i + 1] = mpos[3 * i + 2] = c++;
             continue;
         }

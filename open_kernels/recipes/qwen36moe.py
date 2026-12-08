@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 
 from . import gguf as GGUF
 from .catalogue import LIMITS, OpRangeError, check_buffer_args, require
-from .attnknobs import knobs as attn_knobs, probe_env as _attn_probe_env
+from .attnknobs import knobs as attn_knobs, probe_env as _attn_probe_env, qwen35_ax_kvslice
 from .spec import FULL, LINEAR, QUANT_FORMATS, ModelSpec
 
 
@@ -555,6 +555,7 @@ class Attn:
     BLOCK: int = 0                       # 1: attn.h ATTN_BLOCK_ONLY -- no single-row kernel is built,
                                          # and the driver pads the streamed row count to a whole
                                          # number of blocks (stream_patch::attn_apply, manifest `rb`)
+    KVSLICE: int = 0                     # > 0: ax's per-core window fills (OPEN-ATTN-KVSLICE), rows an element
 
 
 @dataclass(frozen=True)
@@ -1217,6 +1218,7 @@ def attn(spec: ModelSpec) -> Attn | None:
         XN_F32=attention_entry_fp32(spec),
         XN_ELEMS=roundup(spec.hidden * (4 if attention_entry_fp32(spec) else 2), ELEM) // ELEM,
         VEXP=A.VEXP, MLS=A.MLS, ACORES=A.ACORES, NHL=A.NHL, RB=A.RB, BLOCK=A.BLOCK,
+        KVSLICE=qwen35_ax_kvslice(spec, A, paired),
     )
 
 
@@ -1412,7 +1414,7 @@ def _op_index(ops: list[dict], suffix: str, chunk0: int | None = None) -> int:
 
 
 def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_split: bool = False,
-               max_ctx: int = 4096) -> dict | None:
+               max_ctx: int = 4096, dense_flash: bool = False, dense_bf16: bool = False) -> dict | None:
     """Per layer type the `gemm_block` the driver reads, plus the contexts / kernels / globals /
     builds the route adds. None when a projection is streamed at q8: the GEMM dequantises the
     q4_1 band law only, and the sequential path is then exactly what it was.
@@ -1433,7 +1435,7 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
     hid, ff = spec.hidden, spec.intermediate if dense else spec.moe_intermediate
     plan = plan if plan is not None else pack_plan(spec)["layer_types"]
     shapes: set[tuple[int, int, str]] = set()
-    bf16 = bf16_route(spec, dense) and not q8_split
+    bf16 = (bf16_route(spec, dense) or (dense and dense_bf16)) and not q8_split
 
     def weight(ops: list[dict], idxs: list[int]) -> dict:
         return bf16_weight([ops[i] for i in idxs]) if bf16 else gemm_weight(ops, idxs)
@@ -1497,10 +1499,23 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
     # then every ATTN_LMAX rows: a block streams at most ATTN_LMAX - 1 masked rows). attn_block stays the fallback.
     fa_tiers: list[int] = []
     attn_fa = None
-    if (not dense and spec.has_full and spec.head_dim == 256 and spec.num_kv_heads == 2 and spec.num_heads % 2 == 0
-            and T == 256 and max_ctx % 256 == 0):
-        fa_tiers = list(range(256, min(ATTN_LMAX, max_ctx) + 1, 256)) + list(range(2 * ATTN_LMAX, max_ctx + 1, ATTN_LMAX))
-        if max_ctx > ATTN_LMAX and max_ctx % ATTN_LMAX:
+    flash_kv_heads = (2, 4) if dense_flash else (2,)
+    if ((not dense or dense_flash) and spec.has_full and spec.head_dim == 256
+            and spec.num_kv_heads in flash_kv_heads and spec.num_heads % spec.num_kv_heads == 0
+            and T == 256 and max_ctx >= 256 and max_ctx % 256 == 0):
+        fa_tiers = list(range(256, min(ATTN_LMAX, max_ctx) + 1, 256))
+        if dense_flash:
+            # Long dense GGUF probes use sparse streams instead of rebuilding an image per 4K rows.
+            # Keep intermediate tiers between powers of two to limit masked KV reads.
+            rows = 2 * ATTN_LMAX
+            while rows <= max_ctx:
+                fa_tiers.append(rows)
+                if rows * 3 // 2 <= max_ctx:
+                    fa_tiers.append(rows * 3 // 2)
+                rows *= 2
+        else:
+            fa_tiers.extend(range(2 * ATTN_LMAX, max_ctx + 1, ATTN_LMAX))
+        if fa_tiers[-1] < max_ctx:
             fa_tiers.append(max_ctx)
         attn_fa = {"hd": 256, "l_max": fa_tiers[-1], "q_head": (64 + T) * 256, "qsplit": False,
                    "kernels": {str(Lw): f"fa{Lw}" for Lw in fa_tiers}}
@@ -1509,9 +1524,9 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
         # up and gate are the pool's first two ops, contiguous and both std_perm, so one GEMM
         # gives [up | gate] -- the layout the shared expert's up|gate GEMM already has
         pool = plan[lt]["pool"]
-        w = {"gffn_ug_w": gemm_weight(pool, [_op_index(pool, "mlp.up_proj.weight"),
-                                             _op_index(pool, "mlp.gate_proj.weight")]),
-             "gffn_down_w": gemm_weight(pool, [_op_index(pool, "mlp.down_proj.weight")])}
+        w = {"gffn_ug_w": weight(pool, [_op_index(pool, "mlp.up_proj.weight"),
+                                        _op_index(pool, "mlp.gate_proj.weight")]),
+             "gffn_down_w": weight(pool, [_op_index(pool, "mlp.down_proj.weight")])}
         return {"ffn_program": [run(2 * ff, hid, "gffn_ug_w", w), run(hid, ff, "gffn_down_w", w)],
                 "ffn_weights": w}
 
@@ -1652,7 +1667,8 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
         for Lw in fa_tiers:
             name = f"fa{Lw}"
             out["kernels"][name] = {"context": "fa", "insts": f"{name}/insts.bin", "build": name}
-            out["builds"][name] = {"design": "attn_fa256/attn_fa256.py", "build_dir": f"attn_fa256/build_l{Lw}_r{max_ctx}",
+            dense_suffix = f"_dense_h{spec.num_heads}_kv{spec.num_kv_heads}" if dense else ""
+            out["builds"][name] = {"design": "attn_fa256/attn_fa256.py", "build_dir": f"attn_fa256/build_l{Lw}_r{max_ctx}{dense_suffix}",
                                    "env": {"AF_L": str(Lw), "AF_HEADS": str(spec.num_heads),
                                            "AF_KV_HEADS": str(spec.num_kv_heads), "AF_KV_LD": str(L.KV_ROW // 2),
                                            "AF_MAX_ROWS": str(max_ctx)}}
@@ -1688,7 +1704,7 @@ def gemm_route(spec: ModelSpec, ffn: str = "moe", plan: dict | None = None, q8_s
                                "build_dir": f"gemm_q4_prefill/build_{'' if q4 else fmt + '_'}n{N}_k{K}_t{T}"
                                             + ("_t2kyxi" if xbfp else ""),
                                "env": env}
-    if bf16:
+    if bf16 and not dense:
         # 1.1 GiB lighter on the 35B and ~20% slower; the engine loads one of the two
         lean = gemm_route(spec, ffn, plan, q8_split=True)
         out["variants"] = {"lean": lean["layer_types"]}

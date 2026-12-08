@@ -1023,18 +1023,26 @@ int main(int argc, char** argv) {
             const size_t P = a.ids.size(), nv = core.logits().size(), N = static_cast<size_t>(a.mtp_accept);
             std::vector<int> seq(a.ids.begin(), a.ids.end()), draft(P + N + 2, -1);
             size_t drafted = 0, hit = 0;
-            double mtp_ms = 0;
+            double draft_ms = 0, warm_ms = 0, target_ms = 0;
+            size_t drafts = 0, warmed = 0;
             for (size_t i = 0; i < P + N; ++i) {
                 if (i >= P && draft[i] >= 0) { ++drafted; hit += draft[i] == seq[i]; }
                 core.step(seq[i], true);
+                if (i >= P) target_ms += core.last_timing().total_ms;
                 const auto h = core.hidden_row(false, 0);
                 if (i + 1 >= seq.size()) seq.push_back(argmax_bf16(core.logits(), nv));
                 const auto tm = std::chrono::steady_clock::now();
-                draft[i + 2] = core.mtp_step(seq[i + 1], h.data(), static_cast<int>(i), i + 1 >= P);
-                mtp_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm).count();
+                const bool wants_draft = i + 1 >= P;
+                draft[i + 2] = core.mtp_step(seq[i + 1], h.data(), static_cast<int>(i), wants_draft);
+                const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm).count();
+                if (wants_draft) { draft_ms += elapsed; ++drafts; }
+                else { warm_ms += elapsed; ++warmed; }
             }
+            const double acceptance = drafted ? static_cast<double>(hit) / drafted : 0.0;
             std::printf("MTP acceptance %zu of %zu (%.1f %%), MTP step %.1f ms mean\n", hit, drafted,
-                        drafted ? 100.0 * hit / drafted : 0.0, mtp_ms / (P + N));
+                        100.0 * acceptance, (draft_ms + warm_ms) / (P + N));
+            std::printf("MTP timing: target %.2f ms (%zu), draft with logits %.2f ms (%zu), prompt warm %.2f ms (%zu)\n",
+                        target_ms / N, N, draft_ms / drafts, drafts, warmed ? warm_ms / warmed : 0.0, warmed);
             std::string out;
             for (size_t i = P; i < seq.size(); ++i) out += std::to_string(seq[i]) + " ";
             std::printf("tokens: %s\n", out.c_str());
@@ -1042,9 +1050,9 @@ int main(int argc, char** argv) {
         }
         if (a.verify_check) {
             // Each cycle: plain steps from a checkpoint, then the verify pass from the same checkpoint over the same
-            // two tokens; every row's logits must be bit-identical, and the step after the commit too.
-            const size_t V = core.verify_rows();
-            if (V != 2) { std::fprintf(stderr, "--verify-check: needs OFLM_OPEN_VERIFY=1 and a 2-row verify pass\n"); return 2; }
+            // tokens; every row's logits must be bit-identical, and the step after the commit too.
+            const auto widths = core.verify_widths();
+            if (core.verify_rows() < 2) { std::fprintf(stderr, "--verify-check: needs OFLM_OPEN_VERIFY=1 and a verify pass\n"); return 2; }
             const size_t P = a.ids.size(), nv = core.logits().size();
             for (size_t i = 0; i < P; ++i) core.step(a.ids[i], i + 1 == P);
             int t0 = argmax_bf16(core.logits(), nv);
@@ -1059,24 +1067,27 @@ int main(int argc, char** argv) {
             };
             for (int c = 0; c < a.verify_check; ++c) {
                 const int p = core.position();
-                const size_t keep = 1 + (c % 2 == 0);       // alternate: commit both rows, then only row 0
+                // each loaded width in turn; per width, commit every row, then one fewer each time
+                const size_t V = widths[c % widths.size()];
+                const size_t keep = V - (c / widths.size()) % V;
                 const auto snap = core.checkpoint();
-                std::vector<std::vector<float>> ref(3);
-                int am[2], tok[3] = {t0, 0, 0};
-                for (int j = 0; j < 3; ++j) {
+                std::vector<std::vector<float>> ref(V + 1);
+                std::vector<int> am(V), tok(V + 1, 0), rows(V);
+                tok[0] = t0;
+                for (size_t j = 0; j <= V; ++j) {
                     core.step(tok[j], true);
                     ref[j] = core.logits();
-                    if (j < 2) tok[j + 1] = argmax_bf16(ref[j], nv);
+                    if (j < V) tok[j + 1] = argmax_bf16(ref[j], nv);
                 }
                 core.restore(snap);
                 core.step(tok[0], true);                        // control: a plain step again from the checkpoint
                 cmp("step again vs step", ref[0], core.logits().data());
                 core.restore(snap);
-                const int rows[2] = {tok[0], keep == 2 ? tok[1] : (tok[1] + 1) % static_cast<int>(nv)};
+                for (size_t j = 0; j < V; ++j) rows[j] = j < keep ? tok[j] : (tok[j] + 1) % static_cast<int>(nv);
                 std::vector<std::vector<float>> dd, dv;
                 // OFLM_VERIFY_BISECT=1: the serial decode path adds the shared expert inside the block, so set
                 // OFLM_OPEN_SHARED_OVERLAP=0 too for a like-for-like layer table
-                const bool bisect = c == 0 && std::getenv("OFLM_VERIFY_BISECT");
+                const bool bisect = c == 0 && V == 2 && std::getenv("OFLM_VERIFY_BISECT");
                 if (bisect) {
                     // bisect: each layer's rows, two serial plain steps and then the verify pass
                     core.layer_dump_ = &dd;
@@ -1085,7 +1096,7 @@ int main(int argc, char** argv) {
                     core.restore(snap);
                     core.layer_dump_ = &dv;
                 }
-                core.step_verify(rows, am, true);
+                core.step_verify(rows.data(), am.data(), true, V);
                 core.layer_dump_ = nullptr;
                 if (bisect) {
                     const size_t H = dd.size() / 2, hid = dd[0].size();
@@ -1100,13 +1111,12 @@ int main(int argc, char** argv) {
                         std::printf("  layer %2zu: row 0 %5zu differ (max %.3g), row 1 %5zu differ (max %.3g)\n", l, n0, m0, n1, m1);
                     }
                 }
-                std::printf("cycle %d at %d: rows %d %d, verify %.1f ms, keep %zu\n", c, p, rows[0], rows[1],
-                            core.verify_ms(), keep);
+                std::printf("cycle %d at %d: %zu rows, verify %.1f ms, keep %zu\n", c, p, V, core.verify_ms(), keep);
                 const auto& vt = core.last_timing();
                 std::printf("  verify: part0 %.1f, part1 %.1f, route %.1f, shared %.1f, heads %.1f ms\n", vt.part0_ms,
                             vt.part1_ms, vt.route_ms, vt.shared_ms, vt.lmhead_ms);
-                cmp("row 0 vs step", ref[0], core.verify_logits(0));
-                if (keep == 2) cmp("row 1 vs step", ref[1], core.verify_logits(1));
+                for (size_t j = 0; j < keep; ++j)
+                    cmp(("row " + std::to_string(j) + " vs step").c_str(), ref[j], core.verify_logits(j));
                 const auto tc = std::chrono::steady_clock::now();
                 core.verify_commit(keep);
                 std::printf("  commit %.2f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count());

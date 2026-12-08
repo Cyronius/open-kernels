@@ -51,8 +51,9 @@ K = int(os.environ.get("LMHEAD_K", 2048))      # the hidden width; 2048 for the 
 PER_BAND = ROW_SPLIT * (K // 256)              # chunks per band: K/256 k-tiles x 4 row quarters (32 at K=2048)
 BAND_BYTES = PER_BAND * TILE_BYTES             # 278528 at K = 2048
 
-RW = int(os.environ.get("LMHEAD_ROWS", 1))    # token rows a dispatch takes (1 | 2; gptoss/gx_rows.h's shared tile)
-assert RW in (1, 2)
+RW = int(os.environ.get("LMHEAD_ROWS", 1))    # token rows a dispatch takes (1 | 2 | 4; 2: gptoss/gx_rows.h's tile)
+assert RW in (1, 2, 4) and not (RW == 4 and Q6), "LMHEAD_ROWS: 1, 2 or 4 (4: the q8 chunk only)"
+OUTPUT_BANDS = RW == 2 and bool(int(os.environ.get("LMHEAD_OUTPUT_BANDS", 0)))
 N = int(os.environ.get("LMHEAD_N", 248320))
 N_CORES = int(os.environ.get("LMHEAD_CORES", 8))
 PER_CALL = 2            # 2 x 8704 = 17408 B per element, x2 buffered -> 34 KB of L1
@@ -72,7 +73,7 @@ assert WRING <= 24, "lm_head_q8: a memtile ring deeper than 24 does not fit one 
 
 def _core_bytes(per_call: int) -> int:
     """A core's L1: the 4 KB stack, two weight elements, the activation table, the whole x, two results."""
-    return 0x1000 + 2 * per_call * TILE_BYTES + (2 * RW * K + K // 4) + 2 * K + 2 * RW * BAND_ROWS * 4
+    return 0x1000 + 2 * per_call * TILE_BYTES + (2 * RW * K + max(1, RW // 2) * K // 4) + 2 * K + 2 * RW * BAND_ROWS * 4
 
 
 # One chunk per element where two do not fit beside a wide x (Nanbeige4.3, K = 7168: 70 400 B at two,
@@ -108,7 +109,7 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
 
     elem_ty = np.ndarray[(call_bytes,), np.dtype[np.uint8]]
     x_ty = np.ndarray[(K,), np.dtype[bfloat16]]
-    tab_ty = np.ndarray[(2 * K + K // 4 if RW == 1 else 4 * K + K // 4,), np.dtype[np.uint8]]   # table, 2 tokens
+    tab_ty = np.ndarray[(2 * K + K // 4 if RW == 1 else 2 * RW * K + RW * K // 8,), np.dtype[np.uint8]]   # RW tokens
     acc_ty = np.ndarray[(BAND_ROWS,), np.dtype[np.float32]]
     w_ty = np.ndarray[(bands * BAND_BYTES,), np.dtype[np.uint8]]
     y_ty = np.ndarray[(RW * n,), np.dtype[np.float32]]
@@ -117,9 +118,9 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
     kflags = ([f"-DLMHEAD_PER_CALL={per_call}", f"-DLMHEAD_K={K}"] + EXTRA_FLAGS
               + ([f"-DLMHEAD_ROWS={RW}"] if RW > 1 else []))
     kernel = ExternalFunction(
-        KERNEL_SYM if RW == 1 else KERNEL_SYM + "2",
+        KERNEL_SYM if RW == 1 else KERNEL_SYM + str(RW),
         source_file=str(HERE / "lm_head_q8.cc"),
-        arg_types=[elem_ty, tab_ty, acc_ty, np.int32] if RW == 1 else [elem_ty, tab_ty, acc_ty, acc_ty, np.int32],
+        arg_types=[elem_ty, tab_ty, acc_ty, np.int32] if RW == 1 else [elem_ty, tab_ty, *[acc_ty] * RW, np.int32],
         include_dirs=_include_dirs(),
         compile_flags=kflags,
     )
@@ -131,7 +132,7 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
     _spec.loader.exec_module(_gemv)
     prep = (ExternalFunction(f"gemv_q4_prep_k{K}", source_file=str(_gemv.ensure_prep_entry(K)),
                              arg_types=[x_ty, tab_ty], include_dirs=_include_dirs()) if RW == 1 else
-            ExternalFunction("lm_head_prep2", source_file=str(HERE / "lm_head_prep2.cc"),
+            ExternalFunction(f"lm_head_prep{RW}", source_file=str(HERE / "lm_head_prep2.cc"),
                              arg_types=[x_ty, tab_ty, np.int32], include_dirs=_include_dirs(), compile_flags=kflags))
 
     if SPLIT > 1:
@@ -145,7 +146,7 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
         for c in range(n_cores):
             ObjectFifoLink(of_wm[c].cons(channel=0), [of_w[c].prod(channel=1)], Tile(c, 1), [], [0])
         w_src = of_wm
-    of_y = [ObjectFifo(acc_ty, name=f"y{c}", depth=2) for c in range(n_cores)]
+    of_y = [ObjectFifo(acc_ty, name=f"y{c}", depth=max(2, RW)) for c in range(n_cores)]
     of_x = ObjectFifo(x_ty, name="x", depth=1)
 
     def make_body(nb: int):
@@ -161,17 +162,17 @@ def lm_head_q8(w: In, x: In, y: Out, *, n: CompileTime[int],
                 yout.release(1)
             xin.release(1)
         def core_body2(win, xin, yout, tab, fprep, fn):
-            for t in range(2):
+            for t in range(RW):
                 xe = xin.acquire(1)
-                fprep(xe, tab, t)                # token t's block-quantised x into the 2-token table
+                fprep(xe, tab, t)                # token t's block-quantised x into the RW-token table
                 xin.release(1)
             for _ in range_(nb):
-                ye = yout.acquire(2)
+                ye = yout.acquire(RW)
                 for g in range_(n_groups):
                     we = win.acquire(1)
-                    fn(we, tab, ye[0], ye[1], g)
+                    fn(we, tab, *[ye[r] for r in range(RW)], g)
                     win.release(1)
-                yout.release(2)
+                yout.release(RW)
         return core_body if RW == 1 else core_body2
 
     workers = [
@@ -284,7 +285,9 @@ def _split_program(n, n_cores, per_call, bands, n_groups, call_bytes, elem_ty, x
 DESIGN = lm_head_q8
 _src = (b"".join((HERE / f).read_bytes() for f in ("lm_head_q8.h", "lm_head_q8.cc"))
         + (GEMV / "gemv_tab.h").read_bytes() + f"K={K}".encode()
-        + ((HERE.parent / "gptoss" / "gx_rows.h").read_bytes() + f"rows{RW}".encode() if RW > 1 else b""))
+        + ((HERE.parent / "gptoss" / "gx_rows.h").read_bytes() + f"rows{RW}".encode() if RW > 1 else b"")
+        + ((HERE / "lm_head_prep2.cc").read_bytes() if RW == 4 else b"")
+        + (b"output-bands" if OUTPUT_BANDS else b""))
 SPECIALIZE = {"n": N, "n_cores": N_CORES, "per_call": PER_CALL,
               "srchash": int(hashlib.sha1(_src + str(SCALES_F32).encode() + (b"q6" if Q6 else b"")
                                           + (f"wring{WRING}".encode() if WRING else b"")

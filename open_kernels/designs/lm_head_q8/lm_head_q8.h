@@ -368,6 +368,82 @@ __attribute__((noinline)) inline void gemv_q8_tile2(const uint8_t *__restrict ti
 }
 #endif
 
+#if LMHEAD_ROWS == 4 && !LMHEAD_Q6
+// Four token rows through one chunk: gemv_q8_tile2 with every A row a token. 4-token table: int16
+// xi[K/32][4 oc][4 tokens][8] | int32 sh[4][K/32] (lm_head_prep2.cc's lm_head_prep4).
+__attribute__((noinline)) inline void gemv_q8_tile4(const uint8_t *__restrict tile, const uint8_t *__restrict tab,
+                                                    unsigned kt, bool first, float *__restrict y0,
+                                                    float *__restrict y1, float *__restrict y2,
+                                                    float *__restrict y3) {
+  event0();
+  aie::set_rounding(aie::rounding_mode::conv_even);
+#if LMHEAD_SCALES_F32
+  const float *__restrict s = (const float *)tile;
+#else
+  const bfloat16 *__restrict s = (const bfloat16 *)tile;
+#endif
+  const uint8_t *__restrict c0 = tile + kScaleBytes;
+  const uint8_t *__restrict c1 = c0 + kRowBlockStride;
+  const int16_t *__restrict xg = (const int16_t *)tab + kt * kTileK * 4;
+  const int32_t *__restrict sh0 = (const int32_t *)(tab + 8 * kK) + kt * kKBlocks;
+  float *__restrict ys[4] = {y0, y1, y2, y3};
+
+  aie::accum<accfloat, kRows> acc[4];
+#pragma clang loop unroll(full)
+  for (unsigned t = 0; t < 4; ++t) {
+    if (first)
+      acc[t] = aie::zeros<accfloat, kRows>();
+    else
+      acc[t].from_vector(aie::load_v<kRows>(ys[t]));
+  }
+
+#pragma clang loop unroll(disable)
+  for (unsigned kb = 0; kb < kKBlocks; ++kb) {
+    aie::vector<int32_t, 8> v[4][4];
+#pragma clang loop unroll(full)
+    for (unsigned rb = 0; rb < 2; ++rb) {
+      const uint8_t *__restrict src = (rb == 0 ? c0 : c1) + kb * kKInBlock * 16;
+      aie::mmul<4, 8, 8, int16_t, int8_t> Clo, Chi;
+#pragma clang loop unroll(full)
+      for (unsigned oc = 0; oc < 4; ++oc) {
+        const aie::vector<int16_t, 32> A = aie::load_v<32>(xg + (kb * 4 + oc) * 32);
+        const aie::vector<int8_t, 64> q0 = aie::load_v<64>((const int8_t *)src + oc * 128);
+        const aie::vector<int8_t, 64> q1 = aie::load_v<64>((const int8_t *)src + oc * 128 + 64);
+        auto [lo, hi] = aie::interleave_unzip(q0, q1, 8);
+        if (oc == 0) {
+          Clo.mul(A, lo);
+          Chi.mul(A, hi);
+        } else {
+          Clo.mac(A, lo);
+          Chi.mac(A, hi);
+        }
+      }
+      const aie::vector<int32_t, 32> Clov = Clo.template to_vector<int32_t>();
+      const aie::vector<int32_t, 32> Chiv = Chi.template to_vector<int32_t>();
+#pragma clang loop unroll(full)
+      for (unsigned t = 0; t < 4; ++t) {
+        v[t][2 * rb] = Clov.template extract<8>(t);
+        v[t][2 * rb + 1] = Chiv.template extract<8>(t);
+      }
+    }
+    const aie::vector<bfloat16, kRows> sv = load_scale(s + kb * kRows);
+#pragma clang loop unroll(full)
+    for (unsigned t = 0; t < 4; ++t) {
+      const aie::vector<int32_t, kRows> vi = aie::concat(v[t][0], v[t][1], v[t][2], v[t][3]);
+      aie::accum<accfloat, kRows> part;
+      part.from_vector(aie::to_float<float>(vi, sh0[t * (kK / 32) + kb]));
+      const aie::vector<bfloat16, kRows> hi = part.template to_vector<bfloat16>();
+      const aie::vector<bfloat16, kRows> lo = aie::sub(part, hi).template to_vector<bfloat16>();
+      acc[t] = aie::mac(acc[t], hi, sv);
+      acc[t] = aie::mac(acc[t], lo, sv);
+    }
+  }
+#pragma clang loop unroll(full)
+  for (unsigned t = 0; t < 4; ++t) aie::store_v(ys[t], acc[t].template to_vector<float>());
+  event1();
+}
+#endif
+
 #if LMHEAD_Q6 && LMHEAD_ROWS == 2
 // The Q6 tile for two token rows (gemv_q8_tile2's form: A rows 0 and 1 hold the tokens), the verify pass's head.
 __attribute__((noinline)) inline void gemv_q6_tile2(const uint8_t *__restrict tile, const uint8_t *__restrict tab,

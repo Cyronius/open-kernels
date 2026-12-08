@@ -200,6 +200,7 @@ public:
     bool mrope_active() const { return mrope_on_; }
     /// config.json's image_token_id (-1 when the model has none).
     int image_token_id() const { return image_token_id_; }
+    int video_token_id() const { return video_token_id_; }
     /// Time every kernel the layer's block route names under conditions the route puts them
     /// in, to say where a dispatch's time goes. Writes its table to stderr; needs
     /// load_weights(), and the buffers' contents do not affect the timing.
@@ -327,7 +328,10 @@ public:
     // OPEN-VERIFY-ROWS-QWEN36MOE: verify_rows() tokens through every layer in one weight pass, each row bit-identical
     // to a decode step; writes the rows' KV and state slots but does not move the position (verify_commit does)
     size_t verify_rows() const { return verify_on_ ? verify_rows_ : 0; }
-    void step_verify(const int* ids, int* argmax, bool want_logits = false);
+    /// every loaded pass's rows, ascending; the last is verify_rows() (a set may carry narrower passes too)
+    std::vector<size_t> verify_widths() const;
+    /// rows: the pass to run (0 = the widest); ids holds that many tokens
+    void step_verify(const int* ids, int* argmax, bool want_logits = false, size_t rows = 0);
     const float* verify_logits(size_t r) const { return verify_logits_.at(r).data(); }
     /// keep rows 0 .. n - 1 of the last step_verify: their state becomes the committed one, the position moves n
     void verify_commit(size_t n);
@@ -388,6 +392,8 @@ public:
     size_t real_vocab() const { return weights().real_vocab; }
 
     Snapshot checkpoint() const;
+    /// Save recurrent state and positions when the same device retains the KV prefix.
+    Snapshot checkpoint_recurrent() const;
     void restore(const Snapshot& s);
 
     /// One cached row of an attention layer's K or V (bf16, kv_row / 4 elements).
@@ -497,6 +503,7 @@ private:
     std::vector<int> mrope_section_;          ///< empty: no M-RoPE (every model but the VLMs)
     bool mrope_interleaved_ = false;
     int image_token_id_ = -1;
+    int video_token_id_ = -1;
     bool mrope_on_ = false;
     int64_t mrope_pos_ = 0;
     // step_gemm_prompt's M-RoPE inputs (step_gemm_prompt_mrope, or the counter after an image): row t of the
@@ -610,7 +617,8 @@ private:
     BlockScratch bs_;
     /// A stage-major layer's rows that outlive one step, for every block of the prompt.
     struct StageScratch {
-        std::vector<float> xn, og, h, q, gate;
+        std::vector<float> xn;  ///< the two normalization blocks in flight on the linear path
+        std::vector<float> og, h, q, gate;
     };
     StageScratch ss_;
     /// dense_layer_staged's rows: every block's queries and attention output, and a pair of
@@ -650,6 +658,7 @@ private:
     bool profile_first_ = true;               ///< one "header" line per file, for the reader
     std::string profile_what_;                ///< "gemm-block" / "gemm-prompt" / phase-neutral "step"
     size_t profile_tokens_ = 0, profile_blocks_ = 0;
+    int profile_position_ = 0;                ///< first token position for this request row
     std::vector<LayerTiming> profile_rows_;
     StepTiming profile_base_;
     std::chrono::steady_clock::time_point profile_t0_{};
@@ -684,6 +693,7 @@ private:
     std::string host_attn_refusal_;
     bool fa_route_ = false;      ///< dense_fa_ok(): the plain dense shape's layer-major route (OFLM_OPEN_HOST_ATTN=0 off)
     bool attn_fa_on_ = true;     ///< attn_fa in that route where the set carries it (OFLM_OPEN_ATTN_FA=0: host attention)
+    bool qwen_prompt_fa_on_ = true;
     size_t fa_min_rows_ = 512;   ///< a window of this many rows or fewer takes the host attention (OFLM_OPEN_ATTN_FA_MIN)
     size_t af_blocks_ = 0;       ///< af_q#b / af_o#b (and af_tbl#b / af_y#b) buffers allocated: one set a 256-token block
     bool attn_prep_on_ = true;   ///< attn_fa's prep stream on a bfp16 qkv step (OFLM_OPEN_PREFILL_PREP=0 off)
@@ -779,6 +789,8 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
     std::vector<float> mtp_enorm_, mtp_hnorm_, out_norm_;
     double mtp_eps_ = 1e-6;
     size_t verify_rows_ = 0;
+    std::vector<size_t> verify_narrow_rows_;   ///< the loaded narrower passes' rows, ascending
+    size_t verify_last_rows_ = 0;              ///< rows of the last step_verify, what verify_commit may keep
     // a linear layer's state_ is a view of its ring at state_base_: a commit moves the view, not the state
     static constexpr size_t kStateRing = 16;
     std::vector<xrt::bo> state_ring_;          ///< per layer: the kStateRing-slot parent, empty when not a ring
@@ -801,6 +813,7 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
     Snap snap_[2];
     void snapshot_state(int l);
     void snapshot_xres(int l);
+    Snapshot checkpoint_impl(bool include_kv) const;
     bool recoverable(const Inflight& f) const;
     void redo_layer(int l, bool with_shared);
     /// A lost command leaves its hardware context dead: make a new one and new kernel objects on it.
@@ -967,7 +980,7 @@ void step_impl(int token, const float* x, bool want_logits, const int64_t* mpos,
     void layer_linear_staged(int l, float* xres, size_t B, size_t T, size_t N);
     void layer_full_staged(int l, float* xres, size_t B, size_t T, size_t N, size_t pos0);
     /// Block b's residual, post-norm and router after the out / o GEMM, into moe_ at row b * T.
-    void staged_tail(int l, size_t b, size_t T, size_t N, const float* y, const float* xres);
+    void staged_tail(int l, size_t b, size_t T, size_t N, const float* y, float* xres);
     /// ffn_block's two GEMMs as two phases over the layer's rows; a dense FFN writes the output into xres.
     void ffn_staged(int l, const std::vector<Step>& prog, size_t ff, float* xres, size_t B, size_t T, size_t N,
                     const std::vector<float>* gate_w);

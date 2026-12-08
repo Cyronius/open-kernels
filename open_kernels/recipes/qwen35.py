@@ -282,7 +282,7 @@ def lm_head_plan(spec: ModelSpec) -> dict:
             "ops": [{"op": "lmhead_q8", "tensor": "lm_head.weight", "chunk_bytes": Q8_CHUNK, "in_dim": hid, "dst": 0}]}
 
 
-def gemm_route(spec: ModelSpec) -> dict | None:
+def gemm_route(spec: ModelSpec, flash: bool = False, bf16: bool = False) -> dict | None:
     """The block prefill route (OPEN-PREFILL-BATCH): `qwen36moe.gemm_route` over this family's
     pack plan, with the dense FFN in place of the MoE block. None means the sequential set,
     byte for byte what it was: a projection at q8, or a size whose projections the GEMM cannot
@@ -297,7 +297,10 @@ def gemm_route(spec: ModelSpec) -> dict | None:
             # engine then prefills through step() (decode-as-prefill), which is
             # exact. The same holds for the MoE recipe.
             return None
-        route = M.gemm_route(spec, FFN, plan)
+        flash_limit = int(os.environ.get("QWEN35_GGUF_FLASH_MAX_CTX", "8192")) if flash else 4096
+        if flash and (not 8192 <= flash_limit <= 262144 or flash_limit % 256):
+            raise ValueError("QWEN35_GGUF_FLASH_MAX_CTX must be a multiple of 256 between 8192 and 262144")
+        route = M.gemm_route(spec, FFN, plan, max_ctx=flash_limit, dense_flash=flash, dense_bf16=bf16)
     except OpRangeError:
         return None
     if M.is_t2(spec):
@@ -387,7 +390,10 @@ def probe_env() -> dict[str, str]:
     changes what `builds` compiles, and nothing else in the key sees it. Unset, the flavour is a
     function of the spec, which the key already hashes."""
     e = dict(_attn_probe_env())
-    for k in ("OPEN_LAYER_ONE_CTX", "OPEN_LAYER_TAIL", "OPEN_LAYER_VERIFY"):
+    for k in ("OPEN_LAYER_ONE_CTX", "OPEN_LAYER_TAIL", "OPEN_LAYER_VERIFY", "QWEN35_GGUF_BLOCK", "QWEN35_GGUF_FLASH",
+              "QWEN35_GGUF_FLASH_MAX_CTX", "QWEN35_GGUF_BF16", "QWEN35_GGUF_VERIFY", "QWEN35_GGUF_AX_BLOCK4",
+              "QWEN35_GGUF_VERIFY_ROWS", "QWEN35_AX_KVSLICE", "QWEN35_AX_G5", "QWEN35_AX_ACORES8",
+              "QWEN35_AX_KVFUSE"):
         if os.environ.get(k) is not None:
             e[k] = os.environ[k]
     return e
@@ -448,6 +454,12 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
             # attn.h ATTN_BLOCK_WIN (dux.py): the host streams the window as whole blocks of RB
             # rows, padded past `pos`; a kernel and a driver that disagree deadlock the fifo
             out["kernels"]["ax"]["rb_win"] = A.RB
+        elif A.KVSLICE:
+            # per-core window fills padded to whole elements (OPEN-ATTN-KVSLICE); the new row is its own block
+            out["kernels"]["ax"]["kvslice"] = A.KVSLICE
+        elif A.BLOCK:
+            # attn.h ATTN_BLOCK_ONLY: pad the cached window before the new row.
+            out["kernels"]["ax"]["rb"] = A.RB
         out["layer_types"][FULL] = {
             "buffers": {"consts": L.CA_BYTES, "act": L.AA_BYTES,
                         "state": {"kind": "kv", "row": L.KV_ROW}},
@@ -490,7 +502,7 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
             out[k].update(r[k])
         for lt, gb in r["layer_types"].items():
             out["layer_types"][lt]["gemm_block"] = gb
-    sec = GGUF.section(spec, max_ctx, programs)
+    sec = GGUF.section(spec, max_ctx, programs, twins_built=not gguf_block_view(spec))
     if sec:
         # The GGUF-direct twin: the same layer designs against the f32-scale pool
         # layout (the q4_1 codes with f32 block scales). The engine swaps this whole
@@ -502,10 +514,10 @@ def programs(spec: ModelSpec, max_ctx: int = 4096) -> dict:
 
 # ---- the GGUF view (OPEN-FAMILY-SALUKI): the manifest itself, every pack op read from a llama.cpp
 # `qwen35` GGUF by the runtime's q35_* ops (upstream-patches/saluki-runtime.patch over
-# qwen35moe-gguf-runtime.patch). An all-q8 spec only: its projections stream as q35_q8 (q8_perm's
+# qwen35moe-gguf-runtime.patch). An all-q8 spec's projections stream as q35_q8 (q8_perm's
 # half-tiles; an i-quant block keeps its integer codes, rounding only its scale to bf16) and its
-# block-route weights are q35_mat's exact q4_1 split of the same q8 values. A q4_1 spec keeps the
-# f32-scale twin it already ships (GGUF.section), so no shipped manifest moves.
+# block-route weights are q35_mat's exact q4_1 split of the same q8 values. The opt-in q4_1
+# view reads the GGUF into the base program's pools so prefill can reuse the decode weights.
 GGUF_DENSE_MAT = {"mlp.up_proj.weight": "ffn_up.weight", "mlp.gate_proj.weight": "ffn_gate.weight",
                   "mlp.down_proj.weight": "ffn_down.weight"}
 
@@ -517,10 +529,13 @@ def _gguf_proj(spec: ModelSpec, op: dict) -> dict:
     if not name:
         raise OpRangeError(f"gguf view: no GGUF form for the projection {op['tensor']}")
     hd, kd, vd, kh = spec.head_dim, spec.lin_key_dim, spec.lin_value_dim, spec.lin_key_heads
-    g = {"op": "q35_q8" if op["op"] == "q8_perm" else "q35_mat", "tensor": M._G + name, "dst": op["dst"],
+    kinds = {"std_perm": "q35_mat", "q8_perm": "q35_q8", "bf16_gemm": "q35_bf16"}
+    g = {"op": kinds[op["op"]], "tensor": M._G + name, "dst": op["dst"],
          "nch": op["nch"], "in_dim": op["in_dim"]}
     if op.get("split"):
         g["split"] = op["split"]
+    if op.get("via"):
+        g["via"] = op["via"]
     if stem == "self_attn.q_proj.weight":
         # [q_h | gate_h] per head in the GGUF; the container's chunk0 picked the half
         g.update(period=2 * hd, take=hd, offset=hd if op.get("chunk0", 0) else 0)
@@ -560,14 +575,154 @@ def _gguf_op(spec: ModelSpec, op: dict) -> dict:
     raise OpRangeError(f"gguf view: no GGUF form for pack op {o} ({t})")
 
 
+def gguf_block_view(spec: ModelSpec) -> bool:
+    return (os.environ.get("QWEN35_GGUF_BLOCK") == "1" and not spec.hadamard
+            and spec.quant == "q4_1" and not spec.q8_roles)
+
+
+def gguf_flash_view(spec: ModelSpec) -> bool:
+    return (os.environ.get("QWEN35_GGUF_FLASH") == "1" and not spec.hadamard and spec.num_kv_heads in (2, 4)
+            and (gguf_block_view(spec) or Q8_ROLES <= spec.q8_roles))
+
+
+def gguf_bf16_view(spec: ModelSpec) -> bool:
+    return (os.environ.get("QWEN35_GGUF_BF16") == "1" and not spec.hadamard
+            and (gguf_block_view(spec) or Q8_ROLES <= spec.q8_roles))
+
+
+def gguf_verify_row_set() -> list[int]:
+    """Widths of the GGUF verify passes, ascending: QWEN35_GGUF_VERIFY_ROWS is one of 2 (default), 3 or 4, or a
+    comma list ("2,4") for one set holding a pass of each width, so a short draft pays for a narrow pass."""
+    raw = os.environ.get("QWEN35_GGUF_VERIFY_ROWS", "2")
+    try:
+        rows = sorted({int(r) for r in raw.split(",")})
+    except ValueError:
+        rows = []
+    if not rows or any(r not in (2, 3, 4) for r in rows):
+        raise OpRangeError(f"QWEN35_GGUF_VERIFY_ROWS={raw}: 2, 3 or 4, or a comma list of them")
+    return rows
+
+
+def gguf_verify_rows() -> int:
+    """Token rows of the widest GGUF verify pass, the one the manifest's `verify` names."""
+    return gguf_verify_row_set()[-1]
+
+
+def gguf_verify_head_rows(spec: ModelSpec, rows: int | None = None) -> int:
+    """Rows a head dispatch takes: 4 for a 4-row pass whose 4-token table fits a head core (hidden <= 2560; the 9B's
+    4096 would need 68.6 KB), else 2, run once a row pair."""
+    rows = gguf_verify_rows() if rows is None else rows
+    return 4 if rows == 4 and spec.hidden <= 2560 else 2
+
+
+def _verify_names(spec: ModelSpec, rows: int) -> dict[str, str]:
+    """Kernel names of the `rows`-wide pass: the widest is dv_*, a narrower one dv{rows}_*; a head of the same
+    width as the widest pass's is shared."""
+    top = gguf_verify_rows()
+    pre = "dv" if rows == top else f"dv{rows}"
+    head = "dv_lm" if gguf_verify_head_rows(spec, rows) == gguf_verify_head_rows(spec, top) else f"{pre}_lm"
+    return {"lx": f"{pre}_lx", "ax": f"{pre}_ax", "lm": head}
+
+
+def gguf_verify_builds(spec: ModelSpec) -> dict:
+    if (os.environ.get("QWEN35_GGUF_VERIFY") != "1" or spec.hadamard
+            or not (spec.has_linear and spec.has_full)):
+        return {}
+    all_q8 = spec.hidden == 2048 and spec.intermediate == 6144 and Q8_ROLES <= spec.q8_roles
+    compact_q4 = ((spec.hidden, spec.intermediate) in ((2560, 9216), (4096, 12288))
+                  and gguf_block_view(spec))
+    if not (all_q8 or compact_q4):
+        return {}
+    r = recipe(spec)
+    if (r.ln_split or r.ffn.DOWN_SPLIT or r.linear.CONV_F32 or r.linear.GLUE_HALF_OUTER
+            or r.attn.XN_F32 or r.attn.KV_PAIR
+            or (r.attn.RB != 1 and not (r.attn.BLOCK and r.attn.RB == 4))
+            or (compact_q4 and r.common.PER_CALL != 1)):
+        raise OpRangeError("QWEN35_GGUF_VERIFY needs the ordinary BF16 norm, convolution, and KV paths")
+    row_set = gguf_verify_row_set()
+    if row_set != [2] and not compact_q4:
+        raise OpRangeError("a verify pass past two rows is built for the compact Q4 4B / 9B shapes")
+    builds = {}
+    for rows in row_set:
+        suffix = f"{spec.hidden}_{spec.spec_hash()[7:19]}" + ("" if rows == 2 else f"_r{rows}")
+        rows_env = {} if rows == 2 else {"VERIFY_ROWS": str(rows)}
+        n = _verify_names(spec, rows)
+        head_rows = gguf_verify_head_rows(spec, rows)
+        builds[n["lx"]] = {"design": "layer_x/vlx.py", "build_dir": f"layer_x/build_dense_vlx_{suffix}",
+                           "env": {"VLX_PART": "0", **rows_env}}
+        builds[n["ax"]] = {"design": "layer_x/vax.py", "build_dir": f"layer_x/build_dense_vax_{suffix}",
+                           "env": {"VAX_PART": "0", **rows_env}}
+        builds.setdefault(n["lm"], {"design": "lm_head_q8/lm_head_q8.py",
+                                    "build_dir": f"lm_head_q8/build_dense_verify_{suffix}",
+                                    "env": {"LMHEAD_N": str(spec.vocab), "LMHEAD_K": str(spec.hidden),
+                                            "LMHEAD_CORES": str(LIMITS["n_cols"]), "LMHEAD_ROWS": str(head_rows)}})
+    return builds
+
+
+def gguf_verify_program(spec: ModelSpec, view: dict) -> None:
+    """The widest pass is each layer type's `verify` and the manifest's `verify_tail`; a narrower one goes in
+    `verify_narrow` (per layer type) and `verify_narrow_tails[rows]`, over the same globals and state slots."""
+    builds = gguf_verify_builds(spec)
+    if not builds:
+        return
+    row_set = gguf_verify_row_set()
+    top = row_set[-1]
+    L = layout(spec)
+    attention = recipe(spec).attn
+    for name in builds:
+        view["contexts"][name] = f"{name}/final.xclbin"
+        view["kernels"][name] = {"context": name, "insts": f"{name}/insts.bin", "build": name}
+    view["globals"].update(vxres=top * spec.hidden * 4, vhn=top * spec.hidden * 2,
+                           vlogits=top * spec.vocab * 4)
+    for rows in row_set:
+        n = _verify_names(spec, rows)
+        view["kernels"][n["ax"]]["patch"] = "attnpos"
+        if attention.BLOCK:
+            view["kernels"][n["ax"]]["rb"] = attention.RB
+        for kind, name, act in ((LINEAR, n["lx"], L.A_BYTES), (FULL, n["ax"], L.AA_BYTES)):
+            args = ["pool", "vxres", "consts", "state", "vact"]
+            if kind == FULL:
+                args.append("ptab")
+            v = {"rows": rows, "act": rows * act, "state_slots": rows + 1 if kind == LINEAR else 0,
+                 "program": [{"op": "run", "kernel": name, "args": args}]}
+            if rows == top:
+                view["layer_types"][kind]["verify"] = v
+            else:
+                view["layer_types"][kind].setdefault("verify_narrow", []).append(v)
+        hr = gguf_verify_head_rows(spec, rows)
+        # a row's slice of a global is its share of the widest pass's buffer: name@r:n is n rows from row r
+        rng = (lambda p, k: f"@{p}:{k}") if rows != top or hr != rows else (lambda p, k: "")
+        tail = [{"op": "run", "kernel": "ln", "args": [f"vxres@{r}", "zero", "normw", "xresf", f"vhn@{r}"]}
+                for r in range(rows)]
+        if hr == rows:
+            tail.append({"op": "run", "kernel": n["lm"], "args": ["lmpool", f"vhn{rng(0, rows)}", f"vlogits{rng(0, rows)}"]})
+        else:
+            # the two-row head once a pair; an odd last row shares a pass with the row before it
+            tail += [{"op": "run", "kernel": n["lm"], "args": ["lmpool", f"vhn@{min(p, rows - 2)}:2", f"vlogits@{min(p, rows - 2)}:2"]}
+                     for p in range(0, rows, 2)]
+        if rows == top:
+            view["verify_tail"] = tail
+        else:
+            view.setdefault("verify_narrow_tails", {})[str(rows)] = tail
+
+
 def gguf_view(spec: ModelSpec, base: dict) -> dict | None:
-    """The manifest's `gguf` section for an all-q8 spec: the manifest itself (kernels, programs, block
+    """The manifest's `gguf` section: the manifest itself (kernels, programs, block
     route, layouts) with every pack op -- the layers' pool and consts, the head, and the route's own
     `pack` weights -- translated by `_gguf_op`, in the same order at the same offsets."""
-    if spec.hadamard or not Q8_ROLES <= spec.q8_roles:
+    if spec.hadamard or not (gguf_block_view(spec) or Q8_ROLES <= spec.q8_roles):
         return None
     import copy
     g = copy.deepcopy({k: v for k, v in base.items() if k != "gguf"})
+    flash, bf16 = gguf_flash_view(spec), gguf_bf16_view(spec)
+    if flash or bf16:
+        route = gemm_route(spec, flash=flash, bf16=bf16)
+        if route:
+            for section in ("contexts", "kernels", "globals"):
+                g[section].update(route[section])
+            for name, gb in route["layer_types"].items():
+                g["layer_types"][name]["gemm_block"] = gb
+    gguf_verify_program(spec, g)
     for lt in g["layer_types"].values():
         for key in ("pool", "consts"):
             lt["pack"][key] = [_gguf_op(spec, op) for op in lt["pack"][key]]
@@ -599,7 +754,12 @@ def quant_for_gguf(spec: ModelSpec, path) -> dict | None:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     from gguf_pool import read_gguf
     _, tensors, _ = read_gguf(str(path))
-    types = {t["type"] for n, t in tensors.items() if n.startswith("blk.") and n.endswith(GGUF_PROJ_SUFFIXES)}
+    types = set()
+    for name, tensor in tensors.items():
+        scope, _, layer_and_name = name.partition(".")
+        layer, _, stem = layer_and_name.partition(".")
+        if scope == "blk" and layer.isdecimal() and int(layer) < spec.num_layers and stem in GGUF_PROJ_SUFFIXES:
+            types.add(tensor["type"])
     if types and not types <= Q4_EXACT_GGUF:
         return {r: "q8" for r in sorted(Q8_ROLES)}
     return None
@@ -611,6 +771,9 @@ def finalize_gguf_manifest(spec: ModelSpec, manifest: dict) -> None:
         return
     view = gguf_view(spec, manifest)
     if view is not None:
+        from .manifest import GEMM_POOL_MANIFEST_VERSION, has_gemm_pool_op
+        if has_gemm_pool_op(view["layer_types"], ("q35_bf16",)):
+            view["manifest_version"] = max(view["manifest_version"], GEMM_POOL_MANIFEST_VERSION)
         manifest["gguf"] = view
 
 
@@ -665,7 +828,7 @@ def builds(spec: ModelSpec) -> dict[str, dict]:
                                        "build_dir": f"verify/build_{spec.family}_vux{part}n{n}_h{spec.hidden}{sfx}",
                                        "env": {"VUX_PART": str(part), "VUX_N": str(n)}}
         if tail_in_layer(spec):
-            return {**b, **(gemm_route(spec) or {}).get("builds", {})}
+            return {**b, **(gemm_route(spec, flash=gguf_flash_view(spec), bf16=gguf_bf16_view(spec)) or {}).get("builds", {})}
     else:
         if spec.has_linear:
             b["lx"] = {"design": "layer_x/lx.py",
@@ -687,7 +850,7 @@ def builds(spec: ModelSpec) -> dict[str, dict]:
                            "build_dir": f"lm_head_q8/build_{spec.vocab}_k{spec.hidden}",
                            "env": {"LMHEAD_N": str(spec.vocab), "LMHEAD_K": str(spec.hidden),
                                    "LMHEAD_CORES": str(n)}}
-    if spec.quant == "q4_1":
+    if spec.quant == "q4_1" and not gguf_block_view(spec):
         # The GGUF-direct twins: the same layer designs against the f32-scale pool
         # layout (the q4_1 codes with f32 block scales). The env says which variant
         # to build (designs/layer_x/layout.py reads it); the q4_1 builds above are
@@ -696,6 +859,12 @@ def builds(spec: ModelSpec) -> dict[str, dict]:
     r = gemm_route(spec)
     if r:
         b.update(r["builds"])
+    flash, bf16 = gguf_flash_view(spec), gguf_bf16_view(spec)
+    if flash or bf16:
+        r = gemm_route(spec, flash=flash, bf16=bf16)
+        if r:
+            b.update(r["builds"])
+    b.update(gguf_verify_builds(spec))
     return b
 
 
@@ -709,6 +878,7 @@ KERNEL_SOURCES = [
     "designs/lm_head_q8/*.py", "designs/lm_head_q8/*.cc", "designs/lm_head_q8/*.h",
     "designs/gemm_q4_prefill/*.py", "designs/gemm_q4_prefill/*.cc", "designs/gemm_q4_prefill/*.h",
     "designs/attn_block/attn_gemm.py", "../npu_offload/gemm_rtp/gemm_pretiled.py", "../npu_offload/gemm_rtp/npue.py",
+    "designs/attn_fa256/attn_fa256.py", "designs/attn_fa256/attn_fa256.cc",
     "include/vecmath.h", "include/scalar_fp.h", "ironutil.py", "build_design.py",
 ]
 KERNEL_SOURCES_Q8 = ["designs/gemv_q4/gemv_q8.h"]

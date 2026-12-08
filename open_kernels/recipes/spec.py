@@ -772,7 +772,7 @@ def _qwen35_gguf(md: Mapping[str, Any], tensors=None) -> ModelSpec:
         if md.get(f"{a}.{bad}"):
             raise SpecError(f"{a}: {bad} says this is the MoE variant (architecture qwen35moe)")
     base = _qwen36moe_gguf({**md, f"{a}.expert_count": 0, f"{a}.expert_used_count": 0,
-                            f"{a}.expert_feed_forward_length": 0})
+                            f"{a}.expert_feed_forward_length": 0}, tensors)
     d = base.to_dict()
     d.update(family="qwen35", intermediate=k("feed_forward_length"))
     return ModelSpec.from_dict(d)

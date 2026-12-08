@@ -37,6 +37,30 @@ int main() {
     assert(words[1] == (0x80000000u | 7 * 256));
     assert(words[2] == 8 * 64);
     assert(words[3] == 128);
+
+    // The paired AX image patches two independent blocked windows in one stream.
+    g.kv_row = 4096;
+    g.ptab_row = 1024;
+    g.kvslice = 0;
+    g.rb = 4;
+    const std::vector<AttnPatch> verify = {
+        {0, 0, 0, 0, 0, 0}, {1, 1, 0, 0, 0, 0}, {2, 2, 0x80000000u, 0, 0, 0},
+        {3, 0, 0, 0, 0, 1}, {4, 1, 0, 0, 0, 1}, {5, 2, 0x80000000u, 0, 0, 1},
+    };
+    uint32_t verify_words[6] = {};
+    attn_apply(verify_words, verify, 262139, g);
+    assert(verify_words[0] == 262139u * 1024);
+    assert(verify_words[3] == 262143u * 1024);
+    assert(verify_words[1] == 262139u * 4096);
+    assert(verify_words[4] == 262140u * 4096);
+    assert(verify_words[2] == (0x80000000u | 262139u * 1024));
+    assert(verify_words[5] == (0x80000000u | 262140u * 1024));
+
+    attn_apply(verify_words, verify, 262142, g);
+    assert(verify_words[0] == 262143u * 1024);
+    assert(verify_words[3] == 262143u * 1024);
+    assert(verify_words[4] == 262143u * 4096);
+    assert(verify_words[5] == (0x80000000u | 262143u * 1024));
 }
 ''')
     harness = Path(__file__).resolve().parents[3] / 'open_kernels/harness'
