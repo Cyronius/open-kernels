@@ -536,3 +536,12 @@ environment.
   Native and gguf-py pack checks are offline; per-layer export remains guarded
   for S2. Patch bases, hashes and a byte-exact round trip are in `sources.json`;
   [the S1 report](../specs/open-engine/dense-gguf-s1.md) records results and limits.
+
+The Whisper exporter incorporates the split build cache from OFLM `1129a8f5`.
+Phlegm's GGUF worker under `src/open_whisper` uses the MIT encoder, decoder,
+generation processors and XRT support from OpenFlowLM commit
+`9b1409d3e150e3602936307f5ff725c7bb4ac8af`. It reads weights through this
+checkout's GGUF reader. A forced Whisper rebuild invalidates its old cache
+stamp before invoking the compiler so an interrupted rebuild can be retried.
+The hardware run and remaining release criteria are in the
+[Whisper audit](../specs/open-engine/whisper-v3-turbo.md).

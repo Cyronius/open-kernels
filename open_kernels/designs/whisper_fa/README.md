@@ -14,11 +14,11 @@ valid_len = 1500, fp32 running-sum state, bf16-via-bfp16-emulation matmul.
 ## Files
 
 - `attn_fa.py` -- the IRON design (`DESIGN`/`SPECIALIZE`, `build_design.py`'s
-  convention). `flash_attn`'s body is unmodified from the design that was verified
-  byte-identical to AMD's own AIR-compiled kernel at this exact production shape on
-  three real Whisper layers (NpuEmbeddings task 0181, round 6) -- only the module
-  header and the `DESIGN`/`SPECIALIZE` tail were added for this tree. Its own header
-  comment has the full AIR-to-IRON topology mapping; `local_compute_one`/`merge`/
+  convention). The initial port matched AMD's AIR-compiled kernel byte for
+  byte on three real Whisper layers (NpuEmbeddings task 0181, round 6).
+  The [Whisper spec](../../../specs/open-engine/whisper-v3-turbo.md) records
+  the later packed-Q/K and fused softmax changes. The module header maps the
+  AIR topology to IRON. The `local_compute_one`/`merge`/
   `make_bot_fn`/`make_mid_fn`/`make_top_fn`'s docstrings record the three bugs found
   porting it (two DMA layout inversions, IRON's 1 KB default core stack against AIR's
   2 KB, and a per-runtime-TaskGroup drain mismatch) -- kept because CLAUDE.md's rule in

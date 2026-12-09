@@ -1341,6 +1341,53 @@
         "src/open_qwen36/manifest_test.cpp": "c39e5baf0b6261c81574bbd000fb658c8ce78128120f0a2ba3cad5c509134aaa",
         "src/open_qwen36/pools.cpp": "c6be01a19d23a9d7a2ef200ef8baf8febac7bbe76e871566cfd703d070135fc0"
       }
+    },
+    {
+      "id": "whisper-gguf-phlegm-worker",
+      "origin": "OpenFlowLM 9b1409d3e150e3602936307f5ff725c7bb4ac8af with Phlegm GGUF loader, audio frontend and resident worker",
+      "files": {
+        "src/open_whisper/alignment.cpp": "6eeec36df5c8360ba2300aa42e9531a653af32471f47e4d87af39c11df61a929",
+        "src/open_whisper/alignment.hpp": "28915376b32670b28d195c1a916d0c1c83a7296a67015bf0fdf27345b92cd03f",
+        "src/open_whisper/CMakeLists.txt": "13914985b56fcdaf4ffd29cacafceae4e1b565fb16c214004b6396e07434f282",
+        "src/open_whisper/decoder.cpp": "ce7656da782ef7806efa884b5fa83cc8071ab65e086231ea6af411fc1657179e",
+        "src/open_whisper/decoder.hpp": "4fd340c907b8695affe9c41f15d05e87106d9a246862b1d4f64aac8aa07d18e7",
+        "src/open_whisper/decoder_quant.cpp": "32add615735d05d957f30aab1de55d7e227f3a3a17a05df603e9335b9541a857",
+        "src/open_whisper/decoder_quant.hpp": "d56bf23c836ab96dace0c5e95b061f6caab35edf762b59a8b4d2fe4e21954590",
+        "src/open_whisper/encoder.cpp": "e827eee29231af68907fc66a6ee1ee79bfcae0d32a9259afc45ecb2d44c16b67",
+        "src/open_whisper/encoder.hpp": "8ac18219d0f39758fd8b553480f717746941d3e94b346314b9b060cf42bb939f",
+        "src/open_whisper/fa_attention.cpp": "7d7c41b8f5e303c7f3acdd7c9cacfb70ddfb0bcb6a2c4f1f35eb1bd5cab0863e",
+        "src/open_whisper/fa_attention.hpp": "3d1765d5057938cba5317f4094249da4c939f5d00ba6ba96112132599d2bd58c",
+        "src/open_whisper/fa_guards.hpp": "699308d27b9e0ab01a8ded9d044a798ce566774e7b6400c44ce113aeef7cdbe3",
+        "src/open_whisper/frontend.cpp": "4153c71303a22e6f5b45d4d54ba7be859608fd13396b3feb86f80b2223e8fef4",
+        "src/open_whisper/frontend.hpp": "3872a4697627c4a3d0b492e3211a17c49ca44825b2a7aa4aaef402c753e98930",
+        "src/open_whisper/generation_hf.cpp": "7b56b6d238931847f290f6b2a4a3cbc0a7fee6c36f4e1be329cc0ed56b50e5ba",
+        "src/open_whisper/generation_hf.hpp": "579af576c2e1b7da16940547a91f7ca79c3ffddfac68e0b267de52f820460f83",
+        "src/open_whisper/guards.cpp": "f816fad1a0f0db521dc53cd1bcc318f9f77110016de0b7433eff1dd226c49479",
+        "src/open_whisper/host_ops.cpp": "257596a1a62184e816492b7f3bc41ec9b9905e92a522458b5cbf3847fc4850a0",
+        "src/open_whisper/host_ops.hpp": "3567a1cc25c4cc2231908c2899dbc93bd9baaf098e6391fed0bf1601e53a3ef1",
+        "src/open_whisper/kernels.cpp": "84805746e0f52778933c406bc6e58557d83f68234db8b45c25ddf78ee456dccc",
+        "src/open_whisper/kernels.hpp": "01df4b0c907e5a0e407512e5721f984139ad7cc8b8e2ada11c5f5257a9d4877e",
+        "src/open_whisper/LICENSE": "0349a7f0f3df36d868684874555b90c2800d3bb93b8a47eb245030c502555058",
+        "src/open_whisper/npu_decoder_projections.cpp": "9d879a2ff3db23c975c1c06b0dc7c7adbf0ca66b71123a375572aa2f915573f1",
+        "src/open_whisper/npu_decoder_projections.hpp": "dd493089a2dd6a2d9e4539d9be92f7ef91b4bfde0b36282e9409baf0a5993262",
+        "src/open_whisper/npu_decoder_attention.cpp": "62ea356c8fc2b6c28f63ca5a729b68d8cf505e73bfc12b05b800f6fbe6f435bb",
+        "src/open_whisper/npu_decoder_attention.hpp": "471c78eabfbe96dbda3a2d6a0e919148d1fb6590f7025cb3a52ed90f318b35ae",
+        "src/open_whisper/npu_adaptive.cpp": "b167241679eb597fefb41170f4521757f25679a1ad55371b78017053f92a6e12",
+        "src/open_whisper/npu_adaptive.hpp": "f29820f9509d182680e191b54bcb1746188d9e7db12b4f14eae14a54d2126d6e",
+        "src/open_whisper/npu_alignment.cpp": "95c2ee95a2a0927663615e7031fc266031f98a26110dc6c2dacdc0a873802511",
+        "src/open_whisper/npu_alignment.hpp": "a57e3dc7c995e0af001ab31b12dc77b2ec2adcc86c77825b7937a23029693ede",
+        "src/open_whisper/npu_device.cpp": "094d6d484de4bd509d3cdb0a7100ec3012e8ec3067eec05c1f224e30c0f55d98",
+        "src/open_whisper/npu_device.hpp": "0a94103f9f1b283c34a4c3e51970c1774be77e1562157179050072701612d309",
+        "src/open_whisper/tensor.hpp": "78d0d7a6d3e887f20cebc26e8eea339b77266408500d83f676998411a15d3783",
+        "src/open_whisper/weights.cpp": "22a005c37b78998b0dc51c94a06b04cd15c4a13f7a8f243ff83207cab946d648",
+        "src/open_whisper/weights.hpp": "736963380967e35e9770bb1189df74e9dd656502f5f0bce51c6dc4e779267ac2",
+        "src/open_whisper/worker.cpp": "eaf7f93c3c5576554f35a6ea95904e000fcb65d4f0e081109a178dd1a3e8061d",
+        "src/open_whisper/resident_cache.hpp": "819b80b0b573f6c758ac977f9040903bc551e993bae577d19f35984a8c53fe78",
+        "src/open_whisper/resident_greedy.cpp": "5f55a87350f6d27b618ff472c072827f96cc2d8630488cac33ab9b0183d1859d",
+        "src/open_whisper/resident_greedy.hpp": "97db73ce4a0c9dae2b00afa999000a2b9f2a77943f6bd16f3882bd5effe9798f",
+        "src/open_whisper/npu_sampled.cpp": "6ae83defda341b10d72a48645504e4355649efbe2979632eea4188af6693ad19",
+        "src/open_whisper/npu_sampled.hpp": "a0f88787099fe9d655bdc6a988dbecc3f23f2752c6ba9cfca3c628ddda4611b8"
+      }
     }
   ]
 }

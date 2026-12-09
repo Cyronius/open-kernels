@@ -28,7 +28,7 @@ def main():
     def git(*cmd):
         return subprocess.check_output(["git", "-C", str(args.upstream), *cmd])
     expected = set(git("ls-tree", "-r", "--name-only", args.commit, "--", *PATHS).decode().splitlines())
-    actual = {p.relative_to(ROOT).as_posix() for name in PATHS
+    actual = {p.relative_to(ROOT).as_posix() for name in (*PATHS, "src/open_whisper")
               for p in ([ROOT / name] if (ROOT / name).is_file() else (ROOT / name).rglob("*"))
               if p.is_file()}
     local = {name for name in changed if not any(name == p or name.startswith(p + "/") for p in PATHS)}

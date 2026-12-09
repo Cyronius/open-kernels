@@ -292,10 +292,12 @@ def q4_chunk_bytes(raw: np.ndarray, r0: int, c0: int, gguf_type: str = "Q4_1") -
 
 def q8_chunk_bytes(raw: np.ndarray, r0: int, c0: int) -> np.ndarray:
     """One 9216 B f32-scale q8 chunk covering rows r0..r0+31, cols c0..c0+255."""
-    v = unpack_q8_0(raw)[1]
+    first_block, offset = divmod(c0, BLK)
+    last_block = (c0 + 255) // BLK + 1
+    _, v = unpack_q8_0(raw[r0:r0 + 32, first_block:last_block])
     out = np.empty(CH_Q8, np.uint8)
     out[0:1024] = _chunk_d32(raw, r0, c0)
-    out[1024:] = _codes_to_int8(v, r0, c0)
+    out[1024:] = _codes_to_int8(v, 0, offset)
     return out
 
 
@@ -372,41 +374,23 @@ def pack_q8_pool(raw: np.ndarray, rs: int) -> np.ndarray:
 
 
 def pack_q8_pool_lmhead(raw: np.ndarray) -> np.ndarray:
-    """GGUF Q8_0 raw blocks uint8[n, nb, 34] -> the lm_head pool's supertile
-    order (pools.cpp lmhead_q8): pool chunk k <- file chunk
-    (4*(k//32) + (k%4))*8 + ((k%32)//4) -- a band is 32 pool chunks = 128 rows
-    x 2048 K, quarter = k%4 (rows), k-tile = k//4."""
-    n, nb, _ = raw.shape
-    k = nb * BLK
-    assert k % 256 == 0 and n % 128 == 0
-    ncol = k // 256
-    nch = n * k // (32 * 256)
-    file_chunks = np.empty((nch, CH_Q8), np.uint8)
-    for f in range(nch):
-        file_chunks[f] = q8_chunk_bytes(raw, 32 * (f // ncol), 256 * (f % ncol))
-    out = np.empty((nch, CH_Q8), np.uint8)
-    for p in range(nch):
-        s, r = divmod(p, 32)
-        fch = (4 * s + r % 4) * 8 + r // 4
-        out[p] = file_chunks[fch]
-    return out.reshape(-1)
+    """Pack 128-row bands as four 32-row chunks for each successive 256-wide K tile."""
+    return pack_q8_pool(raw, rs=4)
 
 
 def dequant_pool_lmhead(pool: np.ndarray, n: int, k: int, scale_dtype=None) -> np.ndarray:
     """Supertile-order 9216 B chunks -> f32[n, k]. scale_dtype narrows the f32
     scales (bfloat16 = what the kernel's RNE convert sees)."""
-    nch = len(pool) // CH_Q8
+    nch, _, rows, cols = chunk_geometry(n, k, rs=4)
     chunks = np.frombuffer(pool, np.uint8).reshape(nch, CH_Q8)
-    ncol = k // 256
     w = np.empty((n, k), np.float32)
-    for p in range(nch):
-        s, r = divmod(p, 32)
-        fch = (4 * s + r % 4) * 8 + r // 4
-        b = chunks[p].copy()          # pool chunk p holds file chunk fch
+    for p, (row, col) in enumerate(zip(rows, cols)):
+        b = chunks[p]
         if scale_dtype is not None:
+            b = b.copy()
             narrow = b[0:1024].view(np.float32).astype(scale_dtype).astype(np.float32)
             b[0:1024] = narrow.view(np.uint8).reshape(1024)
-        w[32 * (fch // ncol):32 * (fch // ncol) + 32, 256 * (fch % ncol):256 * (fch % ncol) + 256] = dequant_q8_chunk(b)
+        w[row:row + 32, col:col + 256] = dequant_q8_chunk(b)
     return w
 
 
